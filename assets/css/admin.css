@@ -1,0 +1,25 @@
+/* wp2ai Connector — admin screen styles. Enqueued by WP2AI_Admin::enqueue_admin_assets() */
+.wp2ai-wrap .wp2ai-shell { max-width: 980px; margin-top: 16px; }
+.wp2ai-wrap .wp2ai-card { background: #fff; border: 1px solid #dcdcde; border-radius: 14px; padding: 24px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+.wp2ai-wrap .wp2ai-hero { display: flex; gap: 18px; align-items: flex-start; gap: 16px; }
+.wp2ai-wrap .wp2ai-hero-logo { height: 36px; width: auto; flex: 0 0 auto; }
+.wp2ai-wrap .wp2ai-hero-title { margin: 0 0 6px; font-size: 30px; line-height: 1.2; font-weight: 600; }
+.wp2ai-wrap .wp2ai-muted { color: #50575e; margin: 0; font-size: 14px; line-height: 1.5; }
+.wp2ai-wrap .wp2ai-subheadline { font-size: 16px; margin-bottom: 8px; }
+.wp2ai-wrap .wp2ai-microcopy { font-size: 13px; margin-top: 8px; }
+.wp2ai-wrap .wp2ai-status-row { display: flex; justify-content: space-between; gap: 24px; align-items: center; flex-wrap: wrap; }
+.wp2ai-wrap .wp2ai-status-chip { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 10px 14px; font-weight: 700; }
+.wp2ai-wrap .wp2ai-status-chip.is-connected { background: #ecf8f1; color: #0a7f3f; }
+.wp2ai-wrap .wp2ai-status-chip.is-disconnected { background: #f6f7f7; color: #1d2327; }
+.wp2ai-wrap .wp2ai-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.wp2ai-wrap .wp2ai-button-link { text-decoration: none; }
+.wp2ai-wrap .wp2ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.wp2ai-wrap .wp2ai-step { background: #f8f9fa; border-radius: 12px; padding: 18px; }
+.wp2ai-wrap .wp2ai-step h3 { margin-top: 0; margin-bottom: 8px; font-size: 17px; }
+.wp2ai-wrap .wp2ai-help { font-size: 13px; color: #50575e; margin-top: 10px; }
+
+@media (max-width: 782px) {
+    .wp2ai-wrap .wp2ai-hero { align-items: flex-start; }
+    .wp2ai-wrap .wp2ai-hero-logo { height: 28px; }
+    .wp2ai-wrap .wp2ai-hero-title { font-size: 26px; }
+}
