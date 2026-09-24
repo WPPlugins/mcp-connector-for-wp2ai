@@ -257,6 +257,59 @@ class WP2AI_REST_API
     );
 
     /**
+     * Postmeta keys Bricks stores its element list under, one per template area.
+     *
+     * Confirmed against Bricks 2.4.1 (functions.php: BRICKS_DB_PAGE_HEADER,
+     * BRICKS_DB_PAGE_CONTENT, BRICKS_DB_PAGE_FOOTER). A regular page only ever
+     * carries 'content'; 'header' and 'footer' are written exclusively on
+     * bricks_template posts whose _bricks_template_type is header or footer
+     * (Ajax::save_post, ajax.php:3104-3169).
+     */
+    const BRICKS_AREA_META_KEYS = array(
+        'header'  => '_bricks_page_header_2',
+        'content' => '_bricks_page_content_2',
+        'footer'  => '_bricks_page_footer_2',
+    );
+
+    /**
+     * Newest builder release each builder's extraction has been verified
+     * against, as major.minor. Data saved by a newer release may use shapes
+     * this plugin has never seen, which caps the extraction confidence at
+     * 'partial' (see extraction_confidence()).
+     */
+    const EXTRACTION_VERIFIED_VERSIONS = array(
+        'elementor' => '4.3',
+        'bricks'    => '2.4',
+    );
+
+    /**
+     * What the last builder projection saw, filled while it walks and read
+     * right after by extraction_confidence(). Reset by each top-level
+     * build_*_projected_html() call; null before any projection ran.
+     *
+     * @var array|null
+     */
+    private $projection_report = null;
+
+    /**
+     * Which path produced the last extract_content_text() result for a
+     * builder page: 'projection', or 'fallback' when the projection came out
+     * empty and the flat text extractor was used instead.
+     *
+     * @var string|null
+     */
+    private $last_extraction_path = null;
+
+    /**
+     * The post the current Elementor projection is analysing, set by
+     * build_elementor_projected_html(). Resolves the V3 post-title dynamic tag
+     * (el_v3_dynamic_text()); null when the caller did not name the post.
+     *
+     * @var int|null
+     */
+    private $projection_post_id = null;
+
+    /**
      * Flag set to true only during wp2ai save operations (patch-content and
      * apply-revision). Used by fix_block_json_escapes() to gate the filter.
      */
@@ -1043,7 +1096,61 @@ class WP2AI_REST_API
             $response['residual_content_warning'] = $residual_content_warning;
         }
 
+        $content_source_warning = $this->content_source_warning($post_id, $editor_type);
+        if ($content_source_warning !== null) {
+            $response['content_source_warning'] = $content_source_warning['message'];
+            if ($content_source_warning['source_id'] !== null) {
+                $response['content_source_id'] = $content_source_warning['source_id'];
+            }
+        }
+
         return new WP_REST_Response($response, 200);
+    }
+
+    /**
+     * Explains, for get_blocks, when the blocks of a page are not what its URL
+     * displays.
+     *
+     * Two cases, same principle as residual_content_warning:
+     *   - the page is WordPress' "Posts page" (Settings > Reading,
+     *     page_for_posts): WordPress renders the blog archive at its URL, never
+     *     the page's own content;
+     *   - its displayed content comes from another document — the Elementor
+     *     archive template resolve_content_source() finds, which is also what
+     *     the sync analyses (content_source_id).
+     * Editing the page's own blocks then changes nothing a visitor sees; the
+     * caller is told which post to edit instead, when there is one.
+     *
+     * @param int    $post_id     Post ID.
+     * @param string $editor_type Builder slug.
+     * @return array{message: string, source_id: int|null}|null
+     */
+    private function content_source_warning($post_id, $editor_type)
+    {
+        $is_posts_page = ((int) get_option('page_for_posts') === (int) $post_id) && (int) $post_id > 0;
+        $source        = $this->resolve_content_source((int) $post_id, $editor_type);
+        $source_id     = isset($source['source_id']) ? $source['source_id'] : null;
+
+        if (!$is_posts_page && $source_id === null) {
+            return null;
+        }
+
+        $message = $is_posts_page
+            ? 'This page is the WordPress "Posts page" (Settings > Reading): its URL displays the blog archive, not the blocks listed above. '
+            : '';
+
+        if ($source_id !== null) {
+            $title    = (string) get_the_title($source_id);
+            $message .= "What visitors see at this page's URL comes from the Elementor archive template {$source_id}"
+                      . ($title !== '' ? " (\"{$title}\")" : '')
+                      . ", which is also what wp2ai analyses for this page. Editing the blocks above has no visible effect: "
+                      . "call get_blocks and edit_blocks with wp_post_id {$source_id} to change the displayed content — "
+                      . 'a template edit applies everywhere that template is used.';
+        } else {
+            $message .= "Editing them has no visible effect: the listing is rendered by the theme's archive template.";
+        }
+
+        return array('message' => $message, 'source_id' => $source_id);
     }
 
     // ─── Endpoint: POST /blocks/{post_id} ────────────────────────────────────
@@ -1104,8 +1211,8 @@ class WP2AI_REST_API
             $elementor_data = json_decode($raw, true);
         }
         if ($editor_type === 'bricks') {
-            $raw = get_post_meta($post_id, '_bricks_page_content_2', true);
-            $bricks_data = is_string($raw) ? json_decode($raw, true) : null;
+            // Bricks stores a PHP array, not JSON — see get_bricks_elements().
+            $bricks_data = $this->get_bricks_elements($post_id, 'content');
         }
 
         $applied = array();
@@ -1457,11 +1564,12 @@ class WP2AI_REST_API
                 }
 
                 if ($editor_type === 'bricks' && is_array($bricks_data)) {
-                    // Same convention as Elementor: JSON_UNESCAPED_UNICODE avoids \uXXXX
-                    // sequences whose backslashes get stripped by WordPress without wp_slash().
-                    $bricks_json = wp_json_encode($bricks_data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-                    if ($bricks_json !== false) {
-                        update_metadata('post', $revision_id, '_bricks_page_content_2', wp_slash($bricks_json));
+                    // Stored as the array Bricks reads. A refused or altered write
+                    // leaves a revision without the edit: drop it and say so.
+                    $outcome = $this->put_bricks_elements($revision_id, $bricks_data, 'content');
+                    if ($outcome !== 'stored') {
+                        wp_delete_post_revision($revision_id);
+                        return $this->bricks_write_error($outcome, 'revision');
                     }
                 } else {
                     $current_bricks = get_post_meta($post_id, '_bricks_page_content_2', true);
@@ -1507,7 +1615,7 @@ class WP2AI_REST_API
                     // from — see the section above build_builder_projected_html().
                     $projected_html = null;
                     if ($editor_type === 'elementor' && is_array($elementor_data)) {
-                        $projected_html = $this->build_builder_projected_html($elementor_data, 'elementor');
+                        $projected_html = $this->build_builder_projected_html($elementor_data, 'elementor', $post_id);
                     } elseif ($editor_type === 'bricks' && is_array($bricks_data)) {
                         $projected_html = $this->build_builder_projected_html($bricks_data, 'bricks');
                     }
@@ -1547,29 +1655,33 @@ class WP2AI_REST_API
 
             // Persist builder meta
             if ($editor_type === 'elementor' && is_array($elementor_data)) {
-                // Same encoding convention as the create_revision path above:
-                // JSON_UNESCAPED_UNICODE keeps UTF-8 chars (é, è, ê…) literal instead of
-                // emitting \uXXXX sequences, and wp_slash() compensates the wp_unslash()
-                // that update_post_meta() applies internally.
-                $el_json = wp_json_encode($elementor_data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-                // Guard against encode failure: wp_slash(false) returns false and
-                // update_post_meta() would then store an empty string, wiping the page.
-                if ($el_json !== false) {
-                    update_post_meta($post_id, '_elementor_data', wp_slash($el_json));
+                // Stored exactly as built — the untouched rest of the page is not
+                // re-sanitized by Elementor's REST callback — and read back; see
+                // put_elementor_data(). An encode failure writes nothing.
+                $el_outcome = $this->put_elementor_data($post_id, $elementor_data);
+                if ($el_outcome === 'encode_failed' || $el_outcome === 'blocked') {
+                    return $this->elementor_write_error($el_outcome);
+                }
 
-                    // Elementor caches the rendered HTML of every element in
-                    // _elementor_element_cache and only invalidates it inside
-                    // Document::save() — a method this plugin bypasses by writing
-                    // _elementor_data directly. Without this deletion the front-end
-                    // keeps serving the HTML from before the correction until the
-                    // cache TTL expires, while _elementor_data already holds the new
-                    // content: get_blocks and the Elementor canvas show the edit, the
-                    // rendered page does not.
-                    // Unlike _elementor_css this deletion carries no risk: it only
-                    // forces a re-render from the existing _elementor_data and changes
-                    // no stylesheet filename, so no cached HTML can end up pointing at
-                    // a CSS file that no longer exists.
-                    delete_post_meta($post_id, '_elementor_element_cache');
+                // Elementor caches the rendered HTML of every element in
+                // _elementor_element_cache and only invalidates it inside
+                // Document::save() — a method this plugin bypasses by writing
+                // _elementor_data directly. Without this deletion the front-end
+                // keeps serving the HTML from before the correction until the
+                // cache TTL expires, while _elementor_data already holds the new
+                // content: get_blocks and the Elementor canvas show the edit, the
+                // rendered page does not.
+                // Unlike _elementor_css this deletion carries no risk: it only
+                // forces a re-render from the existing _elementor_data and changes
+                // no stylesheet filename, so no cached HTML can end up pointing at
+                // a CSS file that no longer exists.
+                delete_post_meta($post_id, '_elementor_element_cache');
+
+                // Something rewrote the value on save: the cache above is already
+                // invalidated so the page renders what was stored, and the caller
+                // is told the edit did not land as built.
+                if ($el_outcome === 'altered') {
+                    return $this->elementor_write_error($el_outcome);
                 }
                 // _elementor_css is deliberately NOT deleted here: edit_blocks only
                 // changes widget text, styles are unaffected. Deleting it forces
@@ -1579,9 +1691,9 @@ class WP2AI_REST_API
                 // the user's responsibility — same rationale as the apply-revision path.
             }
             if ($editor_type === 'bricks' && is_array($bricks_data)) {
-                $bricks_json = wp_json_encode($bricks_data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-                if ($bricks_json !== false) {
-                    update_post_meta($post_id, '_bricks_page_content_2', wp_slash($bricks_json));
+                $outcome = $this->put_bricks_elements($post_id, $bricks_data, 'content');
+                if ($outcome !== 'stored') {
+                    return $this->bricks_write_error($outcome, 'live post');
                 }
             }
         }
@@ -1887,8 +1999,8 @@ class WP2AI_REST_API
             case 'elementor':
                 return $this->enumerate_elementor_blocks($this->get_elementor_json($post_id));
             case 'bricks':
-                $json = (string) get_post_meta($post_id, '_bricks_page_content_2', true);
-                return $this->enumerate_bricks_blocks($json);
+                // Bricks stores a PHP array, not JSON — see get_bricks_elements().
+                return $this->enumerate_bricks_blocks($this->get_bricks_elements($post_id, 'content'));
             default:
                 return $this->enumerate_classic_blocks($post_content);
         }
@@ -2173,6 +2285,39 @@ class WP2AI_REST_API
     }
 
     /**
+     * Dedicated repeater entries for widgets whose repeater text the generic
+     * introspection does not reliably reach — the repeater counterpart of
+     * el_widget_text_fields(). Confirmed against Elementor 4.3.1:
+     *
+     *   nested-accordion  items[].item_title (TEXT). The repeater control's
+     *                     type is 'nested-elements-repeater', not 'repeater'
+     *                     (modules/nested-accordion/widgets/nested-accordion.php:
+     *                     121-157), so el_introspect_widget_schema() never
+     *                     collects it. Item content is not here: it lives in
+     *                     the widget's child containers, which every walk
+     *                     already descends into.
+     *   nested-tabs       tabs[].tab_title (TEXT). Same 'nested-elements-repeater'
+     *                     control type, same miss (modules/nested-tabs/widgets/
+     *                     nested-tabs.php:117-173); tab content lives in child
+     *                     containers like the accordion's.
+     *   icon-list         icon_list[].text (TEXT) (includes/widgets/icon-list.php:
+     *                     139-182). A plain 'repeater' that introspection does
+     *                     read — but only when introspection runs at all; the
+     *                     flat fallback map carries no repeater, so the list
+     *                     text vanished whenever it did not.
+     *
+     * @return array<string, array<string, string[]>> widgetType => [repeater => sub fields].
+     */
+    private function el_widget_repeater_fields()
+    {
+        return array(
+            'nested-accordion' => array('items' => array('item_title')),
+            'nested-tabs'      => array('tabs' => array('tab_title')),
+            'icon-list'      => array('icon_list' => array('text')),
+        );
+    }
+
+    /**
      * Resolves the editorial text schema of an Elementor widget type.
      *
      * Introspects Elementor's own control definitions instead of relying on a
@@ -2220,6 +2365,18 @@ class WP2AI_REST_API
                 'fields'    => isset($map[$widget_type]) ? array($map[$widget_type]) : array(),
                 'repeaters' => array(),
             );
+        }
+
+        // Dedicated repeater entries fill what introspection misses, whatever
+        // path produced the schema above. Never replaces a repeater that
+        // introspection did describe.
+        $dedicated = $this->el_widget_repeater_fields();
+        if (isset($dedicated[$widget_type])) {
+            foreach ($dedicated[$widget_type] as $repeater_key => $sub_fields) {
+                if (!isset($schema['repeaters'][$repeater_key])) {
+                    $schema['repeaters'][$repeater_key] = $sub_fields;
+                }
+            }
         }
 
         $cache[$widget_type] = $schema;
@@ -2446,23 +2603,23 @@ class WP2AI_REST_API
     {
         if (!is_array($elements)) return;
 
-        foreach ($elements as $el) {
-            if (!is_array($el)) continue;
-
-            // Recurse into child elements (sections, containers, columns)
-            if (!empty($el['elements']) && is_array($el['elements'])) {
-                $this->collect_el_block_entries($el['elements'], $result);
-            }
-
-            if (($el['elType'] ?? '') !== 'widget') continue;
+        // The widgets the page renders, from the same collector as the text
+        // projection and the CTA / media detection: V3 global widgets through
+        // their library post, V4 components through their component post.
+        foreach ($this->el_rendered_widgets($elements) as $rendered) {
+            $el = $rendered['element'];
             if (empty($el['id']) || empty($el['settings'])) continue;
 
             $widget_type = isset($el['widgetType']) ? (string) $el['widgetType'] : '';
 
-            // Skip atomic widgets (Elementor 4.0+ Editor V4 — schema not public)
-            if (strpos($widget_type, 'a-') === 0 || strpos($widget_type, 'e-') === 0) continue;
+            // 'a-' prefixed widgets stay skipped. V4 atomic widgets ('e-') expose
+            // their primary text field, written as a typed prop — see
+            // el_atomic_prepare_write().
+            if (strpos($widget_type, 'a-') === 0) continue;
 
-            $entries = $this->el_widget_addressable_fields((string) $el['id'], $widget_type, $el['settings']);
+            $entries = (strpos($widget_type, 'e-') === 0)
+                ? $this->el_atomic_addressable_fields((string) $el['id'], $widget_type, $el['settings'])
+                : $this->el_widget_addressable_fields((string) $el['id'], $widget_type, $el['settings']);
 
             foreach ($entries as $entry) {
                 $preview = mb_strimwidth(
@@ -2470,7 +2627,7 @@ class WP2AI_REST_API
                     0, 120, '...'
                 );
 
-                $result[] = array(
+                $block = array(
                     'index'     => count($result),
                     'id'        => $entry['id'],
                     'type'      => $widget_type,
@@ -2478,32 +2635,71 @@ class WP2AI_REST_API
                     'preview'   => $preview,
                     'top_level' => true, // Elementor: all widgets are equally addressable
                 );
+                // Rendered here, stored in another post: edit it there.
+                if ($rendered['source'] !== 'page') {
+                    $block['editable_here'] = false;
+                    $block['edit_post_id']  = (int) $rendered['source_id'];
+                    $block['edit_note']     = ($rendered['source'] === 'global')
+                        ? 'Global widget: stored in its library post, shared by every page that uses it.'
+                        : 'V4 component: stored in its component post, shared by every instance.';
+                }
+                $restored = $this->suspected_lost_escapes($entry['value']);
+                if ($restored !== null) {
+                    $block['lost_escape_suspected'] = true;
+                    $block['restored_text']         = $restored;
+                }
+                $result[] = $block;
             }
         }
     }
 
     /**
-     * Enumerates Bricks Builder elements as a flat indexed list.
+     * Maps Bricks element names to their primary text-bearing settings field.
      *
-     * @param string $json Raw _bricks_page_content_2 JSON.
-     * @return array
+     * Single source of truth for the three surfaces that address a Bricks
+     * element by ID — enumerate_bricks_blocks() (GET /blocks),
+     * bricks_resolve_field() (field written by edit_blocks replace) and
+     * build_bricks_location_map() (apply_content_patch) — which used to carry
+     * three copies of one wrong map. Confirmed against Bricks 2.4.1:
+     *   heading     text   (heading.php:30-35)
+     *   text-basic  text   (text-basic.php:17-22)
+     *   text        text   — "Rich text" keeps its HTML in 'text', not
+     *                        'content' (text.php:33-36); an edit written to
+     *                        'content' was stored and never rendered
+     *   text-link   text   (text-link.php:28-31)
+     *   button      text   (button.php:18-22)
+     *   icon-box    content — an editor control; the element has no
+     *                        'heading' setting (icon-box.php:256-262)
+     * There is no 'rich-text' element in Bricks (elements.php:34-130).
+     *
+     * @return array<string,string> element name => settings field.
      */
+    private function bricks_element_text_fields()
+    {
+        return array(
+            'heading'    => 'text',
+            'text-basic' => 'text',
+            'text'       => 'text',
+            'text-link'  => 'text',
+            'button'     => 'text',
+            'icon-box'   => 'content',
+        );
+    }
+
     /**
-     * Bricks element types described by the hardcoded maps.
+     * Bricks element types described by the hardcoded map.
      *
      * Used solely as an exclusion list by bricks_introspect_field(): a type named
-     * here is resolved from the hardcoded maps and introspection never looks at
-     * it, even if it would return something different.
-     *
-     * Must stay in sync with the three maps in enumerate_bricks_blocks(),
-     * bricks_resolve_field() and build_bricks_location_map().
+     * here is resolved from bricks_element_text_fields() and introspection never
+     * looks at it, even if it would return something different.
      *
      * @return array List of element names.
      */
     private function bricks_hardcoded_types()
     {
-        return array('heading', 'text-basic', 'text', 'rich-text', 'button', 'icon-box');
+        return array_keys($this->bricks_element_text_fields());
     }
+
 
     /**
      * Discovers the primary text field of a Bricks element type at runtime.
@@ -2648,24 +2844,27 @@ class WP2AI_REST_API
         return $this->bricks_introspect_field($type);
     }
 
-    private function enumerate_bricks_blocks($json)
+    /**
+     * Enumerates Bricks Builder elements as a flat indexed list.
+     *
+     * @param array $elements Stored Bricks element list (get_bricks_elements()).
+     * @return array
+     */
+    private function enumerate_bricks_blocks($elements)
     {
-        $elements = json_decode($json, true);
         if (!is_array($elements)) {
             return array();
         }
 
-        $element_fields = array(
-            'heading'    => 'text',
-            'icon-box'   => 'heading',
-            'text-basic' => 'text',
-            'text'       => 'content',
-            'rich-text'  => 'content',
-            'button'     => 'text',
-        );
+        $element_fields = $this->bricks_element_text_fields();
 
+        // What the page renders, from the same collector as the text
+        // projection and the CTA / media detection: render order (orphan
+        // elements, never rendered, are not listed), component definitions
+        // with their slots, inlined 'template' elements.
         $result = array();
-        foreach ($elements as $el) {
+        foreach ($this->bricks_rendered_elements($elements) as $rendered) {
+            $el = $rendered['element'];
             if (!is_array($el) || empty($el['id']) || empty($el['name'])) continue;
 
             $type = (string) $el['name'];
@@ -2675,13 +2874,13 @@ class WP2AI_REST_API
             $field = $this->bricks_field_for_type($element_fields, $type);
             if ($field === null) continue;
 
-            $raw_value = isset($el['settings'][$field]) ? (string) $el['settings'][$field] : '';
+            $raw_value = isset($el['settings'][$field]) && is_scalar($el['settings'][$field]) ? (string) $el['settings'][$field] : '';
             $preview   = mb_strimwidth(
                 (string) preg_replace('/\s+/', ' ', trim(wp_strip_all_tags(html_entity_decode($raw_value, ENT_QUOTES | ENT_HTML5, 'UTF-8')))),
                 0, 120, '...'
             );
 
-            $result[] = array(
+            $block = array(
                 'index'     => count($result),
                 'id'        => (string) $el['id'],
                 'type'      => $type,
@@ -2689,6 +2888,22 @@ class WP2AI_REST_API
                 'preview'   => $preview,
                 'top_level' => true,
             );
+            // Rendered here, stored elsewhere: say where it must be edited.
+            if ($rendered['source'] === 'template') {
+                $block['editable_here'] = false;
+                $block['edit_post_id']  = (int) $rendered['source_id'];
+                $block['edit_note']     = "Bricks template element: stored in template post {$rendered['source_id']}, shared by every page that includes it.";
+            } elseif ($rendered['source'] === 'component') {
+                $block['editable_here'] = false;
+                $block['edit_target']   = 'bricks_component:' . $rendered['source_id'];
+                $block['edit_note']     = 'Bricks component: stored in the site-wide components list, not in a post — edit it in the Bricks builder.';
+            }
+            $restored = $this->suspected_lost_escapes($raw_value);
+            if ($restored !== null) {
+                $block['lost_escape_suspected'] = true;
+                $block['restored_text']         = $restored;
+            }
+            $result[] = $block;
         }
         return $result;
     }
@@ -2861,11 +3076,32 @@ class WP2AI_REST_API
                 // an arbitrary key would corrupt _elementor_data while reporting
                 // a success. A composite ID carries its own path.
                 $el_target = $this->el_split_block_id($id);
+
+                // V4 atomic widget: typed prop validated by Elementor, or refusal.
+                $atomic = $this->el_atomic_prepare_write(
+                    $elementor_data,
+                    $el_target['widget_id'],
+                    $el_target['composite'] ? $el_target['path'] : null,
+                    $content
+                );
+                if ($atomic !== null) {
+                    if (isset($atomic['error'])) {
+                        return array('success' => false, 'reason' => $atomic['error']);
+                    }
+                    $result = $this->patch_elementor_widget($elementor_data, $el_target['widget_id'], $atomic['field'], $atomic['prop']);
+                    return $result
+                        ? array('success' => true, 'field' => 'elementor_data', 'data' => $result)
+                        : array('success' => false, 'reason' => "Widget '{$el_target['widget_id']}' was not found in _elementor_data.");
+                }
+
                 $field     = $this->el_resolve_field($elementor_data, $id);
                 if ($field === null) {
+                    $elsewhere = $this->rendered_elsewhere_hint($editor_type, $elementor_data, $el_target['widget_id']);
                     return array(
                         'success' => false,
-                        'reason'  => "Cannot determine the text field for block '{$id}': either the widget does not exist in _elementor_data, or its widget type carries no editable text field. Call GET /blocks to get the current list of editable fields and their IDs.",
+                        'reason'  => ($elsewhere !== null)
+                            ? $elsewhere
+                            : "Cannot determine the text field for block '{$id}': either the widget does not exist in _elementor_data, or its widget type carries no editable text field. Call GET /blocks to get the current list of editable fields and their IDs.",
                     );
                 }
                 // Sanitise before writing, exactly as the gutenberg case above does.
@@ -2896,7 +3132,8 @@ class WP2AI_REST_API
                 // is deliberate and documented there; it does not apply here.)
                 $result = $this->patch_bricks_element($bricks_data, $id, $field, wp_kses_post($content));
                 if (!$result) {
-                    return array('success' => false, 'reason' => "Element '{$id}' not found in _bricks_page_content_2.");
+                    $elsewhere = $this->rendered_elsewhere_hint($editor_type, $bricks_data, $id);
+                    return array('success' => false, 'reason' => ($elsewhere !== null) ? $elsewhere : "Element '{$id}' not found in _bricks_page_content_2.");
                 }
                 return array('success' => true, 'field' => 'bricks_data', 'data' => $result);
 
@@ -3937,6 +4174,490 @@ class WP2AI_REST_API
     }
 
     /**
+     * Writable fields of Elementor V4 atomic widgets, by kind.
+     *
+     * Confirmed against Elementor 4.3.1 (modules/atomic-widgets/elements/*):
+     *   e-heading   title (escaped-html), tag (string, enum h1-h6), link (link)
+     *   e-paragraph paragraph (escaped-html), link (link)
+     *   e-button    text (escaped-html), link (link)
+     * The three widgets declare the same Link_Prop_Type bound to the same
+     * Link_Control (atomic-heading.php:74, atomic-paragraph.php:75,
+     * atomic-button.php:62), so one link write serves all three.
+     * The first 'text' field of a widget is its primary text: the one GET /blocks
+     * and the location map expose, and the one a bare widget ID addresses.
+     * Any other atomic widget (e-image, e-svg, e-divider, e-youtube, containers…)
+     * or field stays refused: there is no plain-text write to map onto it.
+     *
+     * @return array<string, array<string, string>> widgetType => field => kind.
+     */
+    private function el_atomic_write_fields()
+    {
+        return array(
+            'e-heading'   => array('title' => 'text', 'tag' => 'heading_tag', 'link' => 'link'),
+            'e-paragraph' => array('paragraph' => 'text', 'link' => 'link'),
+            'e-button'    => array('text' => 'text', 'link' => 'link'),
+        );
+    }
+
+    /**
+     * Text an Elementor V3 dynamic tag renders, for the one tag resolvable
+     * from the analysed post alone: Elementor Pro's post-title, whose render
+     * is wp_kses_post(get_the_title()) (elementor-pro 4.3.0
+     * modules/dynamic-tags/tags/post-title.php). Its before / after / fallback
+     * settings are applied as Tag::get_content() does (Elementor 4.3.1
+     * core/dynamic-tags/tag.php:30-57). The tag text is parsed the way
+     * Manager::tag_text_to_tag_data() does (core/dynamic-tags/manager.php:113-127).
+     *
+     * Every other tag, or this one when the analysed post is unknown, returns
+     * null: the field stays unresolved.
+     *
+     * @param mixed $tag_text Stored __dynamic__ value, e.g.
+     *                        [elementor-tag id="…" name="post-title" settings="%7B%7D"].
+     * @return string|null
+     */
+    private function el_v3_dynamic_text($tag_text)
+    {
+        if (!is_string($tag_text) || $this->projection_post_id === null || !function_exists('get_the_title')) {
+            return null;
+        }
+        if (!preg_match('/name="(.*?(?="))"/', $tag_text, $name) || $name[1] !== 'post-title') {
+            return null;
+        }
+
+        $settings = array();
+        if (preg_match('/settings="(.*?(?="]))/', $tag_text, $raw)) {
+            $decoded  = json_decode(urldecode($raw[1]), true);
+            $settings = is_array($decoded) ? $decoded : array();
+        }
+        $setting = function ($key) use ($settings) {
+            return (isset($settings[$key]) && is_string($settings[$key])) ? $settings[$key] : '';
+        };
+
+        $value = wp_kses_post((string) get_the_title($this->projection_post_id));
+        if ($value !== '') {
+            if ($setting('before') !== '') $value = wp_kses_post($setting('before')) . $value;
+            if ($setting('after') !== '')  $value .= wp_kses_post($setting('after'));
+        } elseif ($setting('fallback') !== '') {
+            $value = wp_kses_post($setting('fallback'));
+        }
+        return $value;
+    }
+
+    /**
+     * Visible text of an Elementor Pro V3 form widget.
+     *
+     * Read from Elementor Pro 4.3.0 modules/forms, in render order:
+     *   - each row of 'form_fields' (a form-fields-repeater control,
+     *     widgets/form.php:565-598) prints field_label, except for the hidden,
+     *     html and step types (widgets/form.php:2458-2467);
+     *   - select, radio and checkbox rows list field_options, one option per
+     *     line, "label|value" showing only the label
+     *     (classes/form-base.php:100-146, 153-165);
+     *   - an acceptance row prints acceptance_text (fields/acceptance.php:64-66),
+     *     an html row its field_html (widgets/form.php:2472-2473);
+     *   - the submit button prints button_text when it is not empty
+     *     (widgets/form.php:2534-2535).
+     * Placeholders and values are attributes, not text. Elementor omits a
+     * setting equal to its control default, so an absent form_fields or
+     * button_text renders the default (the Name / Email / Message fields,
+     * "Send"): that default is read from the live control, and counted as
+     * assumed when Elementor cannot be introspected. A field bound to a
+     * dynamic tag is left out and counted as unresolved.
+     *
+     * Shared by the projection and the flat fallback so both read the same.
+     *
+     * @param array $settings Widget settings.
+     * @return array{texts: string[], unresolved: int, assumed: bool}
+     */
+    private function el_v3_form_texts($settings)
+    {
+        $out     = array('texts' => array(), 'unresolved' => 0, 'assumed' => false);
+        $dynamic = (isset($settings['__dynamic__']) && is_array($settings['__dynamic__'])) ? $settings['__dynamic__'] : array();
+
+        $rows = $this->el_v3_setting_or_default('form', $settings, 'form_fields', $out['assumed']);
+        foreach (is_array($rows) ? $rows : array() as $row) {
+            if (!is_array($row)) continue;
+            $field_type = (isset($row['field_type']) && is_string($row['field_type']) && $row['field_type'] !== '') ? $row['field_type'] : 'text';
+            $row_dyn    = (isset($row['__dynamic__']) && is_array($row['__dynamic__'])) ? $row['__dynamic__'] : array();
+
+            $candidates = array();
+            if (!in_array($field_type, array('hidden', 'html', 'step'), true)) {
+                $candidates[] = 'field_label';
+            }
+            if ($field_type === 'acceptance') {
+                $candidates[] = 'acceptance_text';
+            }
+            if ($field_type === 'html') {
+                $candidates[] = 'field_html';
+            }
+            foreach ($candidates as $key) {
+                if (!empty($row_dyn[$key])) {
+                    $out['unresolved']++;
+                    continue;
+                }
+                if (isset($row[$key]) && is_string($row[$key]) && trim($row[$key]) !== '') {
+                    $out['texts'][] = $row[$key];
+                }
+            }
+
+            if (in_array($field_type, array('select', 'radio', 'checkbox'), true)
+                && isset($row['field_options']) && is_string($row['field_options'])) {
+                $labels = array();
+                foreach (preg_split('/\r\n|\r|\n/', $row['field_options']) as $option) {
+                    $pipe  = strpos($option, '|');
+                    $label = trim($pipe !== false ? substr($option, 0, $pipe) : $option);
+                    if ($label !== '') $labels[] = $label;
+                }
+                if (!empty($labels)) {
+                    $out['texts'][] = implode(', ', $labels);
+                }
+            }
+        }
+
+        if (!empty($dynamic['button_text'])) {
+            $out['unresolved']++;
+        } else {
+            $button = $this->el_v3_setting_or_default('form', $settings, 'button_text', $out['assumed']);
+            if (is_string($button) && trim($button) !== '') {
+                $out['texts'][] = $button;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * A V3 widget setting, or the control default Elementor renders when the
+     * key is absent (it omits a setting equal to its default). Sets $assumed
+     * when the default cannot be read from the live control.
+     *
+     * @param string $widget_type Elementor widgetType.
+     * @param array  $settings    Widget settings.
+     * @param string $key         Setting / control name.
+     * @param bool  &$assumed     Set to true when the default is unknowable.
+     * @return mixed|null
+     */
+    private function el_v3_setting_or_default($widget_type, $settings, $key, &$assumed)
+    {
+        if (array_key_exists($key, $settings)) {
+            return $settings[$key];
+        }
+        $default = $this->el_widget_control_default($widget_type, $key);
+        if ($default === null) {
+            $assumed = true;
+        }
+        return $default;
+    }
+
+    /**
+     * Default value of one control of an Elementor widget type, read from the
+     * live control stack. Null when Elementor cannot be introspected or the
+     * control does not exist. Only real answers are cached.
+     *
+     * @param string $widget_type Elementor widgetType.
+     * @param string $name        Control name.
+     * @return mixed|null
+     */
+    private function el_widget_control_default($widget_type, $name)
+    {
+        static $cache = array();
+
+        if (isset($cache[$widget_type]) && array_key_exists($name, $cache[$widget_type])) {
+            return $cache[$widget_type][$name];
+        }
+        if (!$this->el_introspection_available()) {
+            return null;
+        }
+
+        try {
+            $widget = \Elementor\Plugin::$instance->widgets_manager->get_widget_types($widget_type);
+            if (empty($widget) || !method_exists($widget, 'get_controls')) {
+                return null;
+            }
+            $controls = $widget->get_controls();
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if (!is_array($controls) || !isset($controls[$name]) || !is_array($controls[$name])
+            || !array_key_exists('default', $controls[$name])) {
+            return null;
+        }
+
+        $cache[$widget_type][$name] = $controls[$name]['default'];
+        return $controls[$name]['default'];
+    }
+
+    /**
+     * Visible text of an Elementor Pro V4 atomic form widget.
+     *
+     * Shapes read from Elementor Pro 4.3.0 (modules/atomic-form):
+     *   - e-form-label, e-form-submit-button: 'text' is an escaped-html prop
+     *     (label/label.php:52-71, submit-button/submit-button.php:58-75),
+     *     rendered as the element's content (label.html.twig,
+     *     submit-button.html.twig);
+     *   - e-form-select: 'options' is a list of key-value props
+     *     (select/select.php:65-71); the template shows option.key and
+     *     submits option.value (select.html.twig).
+     * Input, textarea and checkbox carry no text of their own: placeholder,
+     * name and value are attributes.
+     *
+     * Shared by the projection and the flat fallback so both read the same.
+     *
+     * @param string $type      Atomic widget type.
+     * @param array  $settings  Widget settings.
+     * @param array  $overrides V4 component overrides in scope.
+     * @return array{texts: string[], unresolved: bool}
+     */
+    private function el_atomic_form_texts($type, $settings, $overrides = array())
+    {
+        $out = array('texts' => array(), 'unresolved' => false);
+
+        if ($type === 'e-form-label' || $type === 'e-form-submit-button') {
+            if (!isset($settings['text'])) {
+                return $out;
+            }
+            $text = $this->el_atomic_value($settings['text'], $overrides);
+            if (is_string($text)) {
+                if ($text !== '') $out['texts'][] = $text;
+            } else {
+                $out['unresolved'] = true; // dynamic tag
+            }
+            return $out;
+        }
+
+        if ($type === 'e-form-select' && isset($settings['options'])) {
+            $options = $this->el_atomic_value($settings['options'], $overrides);
+            $labels  = array();
+            foreach (is_array($options) ? $options : array() as $option) {
+                if (is_array($option) && isset($option['key']) && is_string($option['key']) && trim($option['key']) !== '') {
+                    $labels[] = trim($option['key']);
+                }
+            }
+            if (!empty($labels)) {
+                $out['texts'][] = implode(', ', $labels);
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Finds a widget element by ID anywhere in an Elementor tree.
+     *
+     * @param array  $elements  Elementor elements.
+     * @param string $widget_id Widget ID.
+     * @return array|null
+     */
+    private function el_find_widget($elements, $widget_id)
+    {
+        foreach ((array) $elements as $el) {
+            if (!is_array($el)) continue;
+            if (($el['elType'] ?? '') === 'widget' && (string) ($el['id'] ?? '') === (string) $widget_id) {
+                return $el;
+            }
+            if (!empty($el['elements']) && is_array($el['elements'])) {
+                $found = $this->el_find_widget($el['elements'], $widget_id);
+                if ($found !== null) return $found;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Prepares a write to an Elementor V4 atomic widget: the typed prop to store
+     * for the addressed field, or the reason it is refused.
+     *
+     * Atomic settings are typed {"$$type", "value"} props; writing a plain string
+     * in their place broke the field in the Elementor editor and made the page
+     * unsaveable there (verified on Elementor 4.3.1). The value built here is
+     * never trusted on its own: it goes through Elementor's own
+     * Props_Parser::parse() against the widget's live props schema — the check
+     * the editor's save runs — and what that returns is what gets stored. When
+     * Elementor's schema is not reachable, or rejects every candidate, the write
+     * is refused rather than guessed.
+     *
+     * Text is filtered to the inline tags Elementor declares for that very prop
+     * (Escaped_Html_Prop_Type::get_allowed_html_tags_for_prop()), then wrapped
+     * in the first text type the schema accepts (escaped-html in 4.3.1; html and
+     * string for older 4.x). A heading tag must be h1-h6. A link to a post of
+     * this site becomes a 'query' destination — how the editor stores a picked
+     * post — any other URL a 'url' destination; isTargetBlank and tag are kept
+     * from the existing link. A field bound to a dynamic tag or exposed as a
+     * component override is refused: replacing it would silently drop the binding.
+     *
+     * @param array       $elements  Decoded _elementor_data tree.
+     * @param string      $widget_id Target widget ID.
+     * @param string|null $field     Addressed field, null for the primary text.
+     * @param string      $raw       Value to write.
+     * @return array|null null when the widget is not atomic (V3 path applies);
+     *                    ['field' => string, 'prop' => array] to write, or
+     *                    ['error' => string] when refused.
+     */
+    private function el_atomic_prepare_write($elements, $widget_id, $field, $raw)
+    {
+        $widget = $this->el_find_widget($elements, $widget_id);
+        $type   = $widget !== null ? (string) ($widget['widgetType'] ?? '') : '';
+        if (strpos($type, 'e-') !== 0) {
+            return null;
+        }
+
+        $map = $this->el_atomic_write_fields();
+        if (!isset($map[$type])) {
+            return array('error' => "Widget '{$widget_id}' is an Elementor V4 atomic widget ('{$type}') with no writable text field supported yet: edit it in the Elementor editor.");
+        }
+
+        if ($field === null || $field === '') {
+            $field = (string) array_search('text', $map[$type], true);
+        }
+        if (!isset($map[$type][$field])) {
+            return array('error' => "Field '{$field}' of atomic widget '{$widget_id}' ('{$type}') is not writable. Writable fields: " . implode(', ', array_keys($map[$type])) . '.');
+        }
+
+        $existing = (isset($widget['settings'][$field]) && is_array($widget['settings'][$field])) ? $widget['settings'][$field] : null;
+        if ($existing !== null && isset($existing['$$type']) && in_array($existing['$$type'], array('dynamic', 'overridable'), true)) {
+            return array('error' => "Field '{$field}' of atomic widget '{$widget_id}' is bound to a " . ($existing['$$type'] === 'dynamic' ? 'dynamic tag' : 'component override') . ': edit it in the Elementor editor.');
+        }
+
+        $raw        = (string) $raw;
+        $candidates = array();
+
+        switch ($map[$type][$field]) {
+            case 'text':
+                $allowed = null;
+                if (class_exists('\Elementor\Modules\AtomicWidgets\PropTypes\Escaped_Html_Prop_Type')) {
+                    $allowed = \Elementor\Modules\AtomicWidgets\PropTypes\Escaped_Html_Prop_Type::get_allowed_html_tags_for_prop($type, $field);
+                }
+                $kses = array();
+                foreach ((array) $allowed as $tag) {
+                    $kses[$tag] = ($tag === 'a') ? array('href' => true, 'target' => true) : array();
+                }
+                // Script-capable elements go with their content first, so wp_kses
+                // does not leave their code behind as visible text.
+                $clean = trim(wp_kses($this->sanitize_written_markup($raw), $kses));
+                if (trim(wp_strip_all_tags($clean)) === '') {
+                    return array('error' => "Refusing to write an empty text to atomic widget '{$widget_id}'.");
+                }
+                foreach (array('escaped-html', 'html', 'string') as $text_type) {
+                    $candidates[] = array('$$type' => $text_type, 'value' => $clean);
+                }
+                break;
+
+            case 'heading_tag':
+                $tag = strtolower(trim(wp_strip_all_tags($raw)));
+                if (!preg_match('/^h[1-6]$/', $tag)) {
+                    return array('error' => "Heading tag '{$tag}' is not one of h1-h6.");
+                }
+                $candidates[] = array('$$type' => 'string', 'value' => $tag);
+                break;
+
+            case 'link':
+                $url   = trim(wp_strip_all_tags($raw));
+                $probe = strtolower((string) preg_replace('#[\s\x00-\x1f]+#', '', html_entity_decode($url, ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+                if ($url === '' || preg_match('#^(?:javascript|vbscript|data):#', $probe)) {
+                    return array('error' => "Refusing link '{$url}' for atomic widget '{$widget_id}': empty or script-bearing URL.");
+                }
+                $kept = ($existing !== null && ($existing['$$type'] ?? '') === 'link' && isset($existing['value']) && is_array($existing['value']))
+                    ? $existing['value']
+                    : array();
+                unset($kept['destination']);
+
+                $post_id = function_exists('url_to_postid') ? (int) url_to_postid($url) : 0;
+                if ($post_id > 0) {
+                    $candidates[] = array('$$type' => 'link', 'value' => array_merge($kept, array(
+                        'destination' => array('$$type' => 'query', 'value' => array(
+                            'id'    => array('$$type' => 'number', 'value' => $post_id),
+                            'label' => array('$$type' => 'string', 'value' => (string) get_the_title($post_id)),
+                        )),
+                    )));
+                }
+                $candidates[] = array('$$type' => 'link', 'value' => array_merge($kept, array(
+                    'destination' => array('$$type' => 'url', 'value' => $url),
+                )));
+                break;
+        }
+
+        foreach ($candidates as $candidate) {
+            $parsed = $this->el_atomic_parse_prop($type, $field, $candidate);
+            if ($parsed !== null) {
+                return array('field' => $field, 'prop' => $parsed);
+            }
+        }
+
+        return array('error' => "Elementor's own validation did not accept the value for '{$field}' of atomic widget '{$widget_id}' ('{$type}'), or its widget schema is not available in this request: nothing was written.");
+    }
+
+    /**
+     * Runs one prop through Elementor's own Props_Parser (validate + sanitize)
+     * against the live schema of an atomic widget type.
+     *
+     * @param string $widget_type Atomic widget type.
+     * @param string $field       Prop key.
+     * @param array  $prop        Typed prop.
+     * @return array|null The prop exactly as Elementor would store it, or null
+     *                    when invalid or when Elementor cannot be consulted.
+     */
+    private function el_atomic_parse_prop($widget_type, $field, array $prop)
+    {
+        if (!$this->el_introspection_available()
+            || !class_exists('\Elementor\Modules\AtomicWidgets\Parsers\Props_Parser')) {
+            return null;
+        }
+
+        try {
+            $widget = \Elementor\Plugin::$instance->widgets_manager->get_widget_types($widget_type);
+            if (empty($widget) || !method_exists($widget, 'get_props_schema')) {
+                return null;
+            }
+            $schema = $widget::get_props_schema();
+            if (!is_array($schema) || !isset($schema[$field])) {
+                return null;
+            }
+
+            $result = \Elementor\Modules\AtomicWidgets\Parsers\Props_Parser::make(array($field => $schema[$field]))
+                ->parse(array($field => $prop));
+            if (!$result->is_valid()) {
+                return null;
+            }
+            $value = $result->unwrap();
+            return (is_array($value) && isset($value[$field]) && is_array($value[$field])) ? $value[$field] : null;
+        } catch (\Throwable $e) {
+            return null;
+        }
+    }
+
+    /**
+     * Lists the exposed text field of an Elementor V4 atomic widget, in the
+     * shape el_widget_addressable_fields() uses for V3 widgets. Each mapped
+     * widget exposes one field, so it keeps the bare widget ID. A field bound to
+     * a dynamic tag or an override is not listed: it cannot be written.
+     *
+     * @param string $widget_id   Widget ID.
+     * @param string $widget_type Atomic widgetType.
+     * @param array  $settings    Widget settings.
+     * @return array List of ['id', 'field', 'value'].
+     */
+    private function el_atomic_addressable_fields($widget_id, $widget_type, $settings)
+    {
+        $map = $this->el_atomic_write_fields();
+        if (!isset($map[$widget_type])) {
+            return array();
+        }
+
+        $field = (string) array_search('text', $map[$widget_type], true);
+        $prop  = (is_array($settings) && isset($settings[$field])) ? $settings[$field] : null;
+        if (is_array($prop) && isset($prop['$$type']) && in_array($prop['$$type'], array('dynamic', 'overridable'), true)) {
+            return array();
+        }
+        $value = $this->el_atomic_value($prop);
+
+        return array(array(
+            'id'    => (string) $widget_id,
+            'field' => $field,
+            'value' => is_string($value) ? $value : '',
+        ));
+    }
+
+    /**
      * Recursively walks Elementor elements to find a widget's type by ID.
      *
      * @param array       $elements    Elementor elements.
@@ -3997,11 +4718,7 @@ class WP2AI_REST_API
      */
     private function bricks_resolve_field($elements, $element_id)
     {
-        $element_fields = array(
-            'heading' => 'text', 'text-basic' => 'text',
-            'text' => 'content', 'rich-text' => 'content', 'button' => 'text',
-            'icon-box' => 'heading',
-        );
+        $element_fields = $this->bricks_element_text_fields();
         foreach ($elements as $el) {
             if (!is_array($el) || ($el['id'] ?? '') !== $element_id) continue;
             $type = (string) ($el['name'] ?? '');
@@ -5412,6 +6129,10 @@ class WP2AI_REST_API
             $el_json    = (string) $proposed_fields['elementor_data'];
             $el_decoded = json_decode($el_json, true);
             if (is_array($el_decoded)) {
+                // The strings this proposal changes are cleaned before they are
+                // stored; the rest of the page stays exactly as the user built it.
+                $live_el           = json_decode($this->get_elementor_json($post_id), true);
+                $el_decoded        = $this->sanitize_changed_markup($el_decoded, is_array($live_el) ? $live_el : array());
                 $projected_el_data = $el_decoded;
                 $el_encoded = wp_json_encode($el_decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                 if ($el_encoded !== false) {
@@ -5429,13 +6150,18 @@ class WP2AI_REST_API
         }
 
         if (!empty($proposed_fields['bricks_data'])) {
-            $bricks_json    = (string) $proposed_fields['bricks_data'];
-            $bricks_decoded = json_decode($bricks_json, true);
+            // JSON on the wire (the MCP sends a string), the PHP array Bricks
+            // reads in storage — see put_bricks_elements().
+            $bricks_decoded = is_array($proposed_fields['bricks_data'])
+                ? $proposed_fields['bricks_data']
+                : json_decode((string) $proposed_fields['bricks_data'], true);
             if (is_array($bricks_decoded)) {
+                $bricks_decoded        = $this->sanitize_changed_markup($bricks_decoded, $this->get_bricks_elements($post_id, 'content'));
                 $projected_bricks_data = $bricks_decoded;
-                $bricks_encoded = wp_json_encode($bricks_decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-                if ($bricks_encoded !== false) {
-                    update_metadata('post', $revision_id, '_bricks_page_content_2', wp_slash($bricks_encoded));
+                $outcome = $this->put_bricks_elements($revision_id, $bricks_decoded, 'content');
+                if ($outcome !== 'stored') {
+                    wp_delete_post_revision($revision_id);
+                    return $this->bricks_write_error($outcome, 'revision');
                 }
             }
         } elseif (!empty($revision_data)) {
@@ -5489,7 +6215,7 @@ class WP2AI_REST_API
             // evaluate_content dry_run derives its structural verdicts from — see
             // the section above build_builder_projected_html().
             $projected_html = ($projected_el_data !== null)
-                ? $this->build_builder_projected_html($projected_el_data, 'elementor')
+                ? $this->build_builder_projected_html($projected_el_data, 'elementor', $post_id)
                 : $this->build_builder_projected_html($projected_bricks_data, 'bricks');
 
             if ($projected_html !== null) {
@@ -5837,10 +6563,30 @@ class WP2AI_REST_API
                 $el_decoded = json_decode( $repaired, true );
             }
             if ( is_array( $el_decoded ) ) {
-                $el_json = wp_json_encode( $el_decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
-                if ( $el_json !== false ) {
-                    update_post_meta( $parent_id, '_elementor_data', wp_slash( $el_json ) );
+                // What the revision changes is cleaned before the live write —
+                // covering revisions created before this cleaning existed — while the
+                // untouched rest of the page is left exactly as the user built it.
+                $live_el    = json_decode( $this->get_elementor_json( $parent_id ), true );
+                $live_el    = is_array( $live_el ) ? $live_el : array();
+                // Strings a pre-0.6.67 revision stored with lost escapes keep their
+                // live value instead of re-corrupting the page.
+                $el_decoded = $this->keep_live_over_lost_escapes( $el_decoded, $live_el );
+                $el_decoded = $this->sanitize_changed_markup( $el_decoded, $live_el );
 
+                // Stored exactly as built, so Elementor's REST sanitizer does not
+                // rewrite the untouched rest of the page, and read back — see
+                // put_elementor_data(). An encode failure writes nothing, as before.
+                $el_outcome = $this->put_elementor_data( $parent_id, $el_decoded );
+                if ( $el_outcome === 'blocked' ) {
+                    $error = $this->elementor_write_error( $el_outcome )->get_data();
+                    return new WP_REST_Response( array_merge( is_array( $error ) ? $error : array(), array(
+                        'wp_revision_id' => $revision_id,
+                        'wp_post_id'     => $parent_id,
+                        'fields_applied' => $fields_changed,
+                        'seo_applied'    => !empty($seo_title) || !empty($seo_desc),
+                    ) ), 409 );
+                }
+                if ( $el_outcome === 'stored' || $el_outcome === 'altered' ) {
                     // Elementor caches the rendered HTML of every element in
                     // _elementor_element_cache and only invalidates it inside
                     // Document::save() — a method this plugin bypasses by writing
@@ -5854,6 +6600,18 @@ class WP2AI_REST_API
                     // a CSS file that no longer exists.
                     delete_post_meta( $parent_id, '_elementor_element_cache' );
                 }
+                // Rewritten by something else on save: the render cache is already
+                // invalidated above, and the caller is told the edit did not land
+                // as built.
+                if ( $el_outcome === 'altered' ) {
+                    $error = $this->elementor_write_error( $el_outcome )->get_data();
+                    return new WP_REST_Response( array_merge( is_array( $error ) ? $error : array(), array(
+                        'wp_revision_id' => $revision_id,
+                        'wp_post_id'     => $parent_id,
+                        'fields_applied' => $fields_changed,
+                        'seo_applied'    => !empty($seo_title) || !empty($seo_desc),
+                    ) ), 409 );
+                }
                 // If wp_json_encode fails: leave live _elementor_data untouched.
             }
             // If both decode attempts failed: leave live _elementor_data untouched
@@ -5862,8 +6620,9 @@ class WP2AI_REST_API
 
         $bricks_data = get_metadata('post', $revision_id, '_bricks_page_content_2', true);
         if (!empty($bricks_data)) {
-            // Same decode → re-encode → wp_slash pattern as Elementor above.
-            $bricks_decoded = json_decode( $bricks_data, true );
+            // Revisions written from 0.6.133 on hold the PHP array Bricks reads;
+            // revisions still pending from earlier versions hold a JSON string.
+            $bricks_decoded = is_array( $bricks_data ) ? $bricks_data : json_decode( (string) $bricks_data, true );
             if ( ! is_array( $bricks_decoded ) ) {
                 // No repair fallback for Bricks yet, unlike Elementor above.
                 // repair_elementor_json()'s transformation is textual and would
@@ -5895,9 +6654,27 @@ class WP2AI_REST_API
                 ), 422);
             }
 
-            $bricks_json = wp_json_encode( $bricks_decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
-            if ( $bricks_json !== false ) {
-                update_post_meta( $parent_id, '_bricks_page_content_2', wp_slash( $bricks_json ) );
+            // Same as Elementor above: only what the revision changes is cleaned.
+            $live_bricks    = $this->get_bricks_elements( $parent_id, 'content' );
+            $bricks_decoded = $this->keep_live_over_lost_escapes( $bricks_decoded, $live_bricks );
+            $bricks_decoded = $this->sanitize_changed_markup( $bricks_decoded, $live_bricks );
+
+            // Nothing to apply when the revision only carries a snapshot of the
+            // live elements; otherwise write the array and fail loudly if Bricks
+            // did not store it as sent. The post fields and SEO metas above are
+            // already applied and are reported back.
+            if ( serialize( $bricks_decoded ) !== serialize( $this->get_bricks_elements( $parent_id, 'content' ) ) ) {
+                $outcome = $this->put_bricks_elements( $parent_id, $bricks_decoded, 'content' );
+                if ( $outcome !== 'stored' ) {
+                    $error = $this->bricks_write_error( $outcome, 'live post' )->get_data();
+                    return new WP_REST_Response( array_merge( is_array( $error ) ? $error : array(), array(
+                        'success'        => false,
+                        'wp_revision_id' => $revision_id,
+                        'wp_post_id'     => $parent_id,
+                        'fields_applied' => $fields_changed,
+                        'seo_applied'    => !empty($seo_title) || !empty($seo_desc),
+                    ) ), 409 );
+                }
             }
         }
 
@@ -7269,6 +8046,9 @@ class WP2AI_REST_API
                     $editor_type,
                     $content_source['json'] ?: null
                 );
+                // Rated immediately: it reads what the projection just recorded.
+                $builder_version       = $this->builder_content_version($post->ID, $editor_type, $content_source['source_id']);
+                $extraction_confidence = $this->extraction_confidence($editor_type, $builder_version);
                 // ─────────────────────────────────────────────────────────────────────────
 
                 // --- SEO metadata ---
@@ -7587,6 +8367,16 @@ class WP2AI_REST_API
                     // Set when e.g. the WP Posts page renders via a Posts Archive template.
                     // MCP edit operations must target this ID, not the post ID.
                     'content_source_id' => $content_source['source_id'],
+                    // extraction_confidence: how faithfully content_raw reflects the
+                    // page for this builder and the builder version that saved it —
+                    // 'high' | 'partial' | 'low' (see extraction_confidence()). Lets
+                    // the server suspend content-derived rules instead of raising
+                    // false alerts when the extraction is not trustworthy.
+                    'extraction_confidence'      => $extraction_confidence,
+                    // extraction_builder_version: version of the builder that saved
+                    // the content (Elementor: _elementor_version; Bricks: running
+                    // theme version). Null for editors without one.
+                    'extraction_builder_version' => $builder_version,
                     // has_default_category_only: true when the post has no editorial category
                     // (only assigned to the default "Uncategorized" / "Non classé" category).
                     // Used by evaluate_content to trigger the category_not_set rule.
@@ -8037,6 +8827,13 @@ class WP2AI_REST_API
                 // Request-scoped only — no DB writes, no side effects.
                 $revision_el_data     = get_metadata('post', $preview_revision_id, '_elementor_data', true);
                 $revision_bricks_data = get_metadata('post', $preview_revision_id, '_bricks_page_content_2', true);
+                // Bricks only renders an array (Database::get_data). A revision
+                // created before 0.6.133 holds a JSON string: hand Bricks the
+                // decoded list, or nothing, rather than a value it renders empty.
+                if (is_string($revision_bricks_data) && $revision_bricks_data !== '') {
+                    $decoded              = json_decode($revision_bricks_data, true);
+                    $revision_bricks_data = is_array($decoded) ? $decoded : '';
+                }
 
                 if (!empty($revision_el_data) || !empty($revision_bricks_data)) {
                     add_filter(
@@ -8161,7 +8958,16 @@ class WP2AI_REST_API
 
         // Bricks Builder: stores page data in '_bricks_page_content_2'
         if (!empty(get_post_meta($post_id, '_bricks_page_content_2', true))) {
-            return 'bricks';
+            // Same caveat as Elementor above: switching a page back to the
+            // WordPress editor sets _bricks_editor_mode to 'wordpress' and leaves
+            // the Bricks data in place. Helpers::render_with_bricks() returns
+            // false on exactly that value and renders post_content instead
+            // (Bricks 2.4.1 helpers.php:2925-2929); an absent or any other value
+            // still renders with Bricks. Mirrored exactly, so the page falls
+            // through to the post_content detectors below.
+            if (get_post_meta($post_id, '_bricks_editor_mode', true) !== 'wordpress') {
+                return 'bricks';
+            }
         }
 
         // Beaver Builder: detected by meta key but renders its content into
@@ -8210,6 +9016,8 @@ class WP2AI_REST_API
      */
     private function extract_content_text($post_id, $post_content, $builder, $source_json = null)
     {
+        $this->last_extraction_path = null;
+
         switch ($builder) {
             case 'elementor':
                 // Use pre-resolved source JSON when provided (e.g. Posts Archive template);
@@ -8224,29 +9032,31 @@ class WP2AI_REST_API
                 // projection is the same one the edit_blocks dry run sends.
                 $elements  = json_decode($json, true);
                 $projected = is_array($elements)
-                    ? $this->build_elementor_projected_html($elements)
+                    ? $this->build_elementor_projected_html($elements, $post_id)
                     : '';
 
                 // Unparseable JSON, or a tree the projection found nothing in:
                 // fall back to the flat extraction rather than sync an empty
                 // content_raw over a page that has content.
+                $this->last_extraction_path = ($projected !== '') ? 'projection' : 'fallback';
                 return ($projected !== '')
                     ? $projected
                     : $this->extract_elementor_text($json);
 
             case 'bricks':
-                // Full JSON extraction — post_content is empty or minimal HTML.
-                $json = (string) get_post_meta($post_id, '_bricks_page_content_2', true);
+                // post_content is empty or minimal HTML: the content lives in
+                // the element list, read as the array Bricks stores.
+                $elements = $this->get_bricks_elements($post_id, 'content');
 
                 // Same projection-first rule as Elementor above, same fallback.
-                $elements  = json_decode($json, true);
-                $projected = is_array($elements)
+                $projected = !empty($elements)
                     ? $this->build_bricks_projected_html($elements)
                     : '';
 
+                $this->last_extraction_path = ($projected !== '') ? 'projection' : 'fallback';
                 return ($projected !== '')
                     ? $projected
-                    : $this->extract_bricks_text($json);
+                    : $this->extract_bricks_text((string) wp_json_encode($elements));
 
             case 'gutenberg':
             case 'beaver_builder':
@@ -8324,65 +9134,96 @@ class WP2AI_REST_API
     }
 
     /**
-     * Recursive helper: walks an Elementor element tree and collects text values.
+     * Returns the library post ID an Elementor global widget points at.
      *
-     * Tree structure: section → column → widget (leaf nodes carrying text in settings).
+     * Global widgets are an Elementor Pro feature: Elementor core 4.3.1 has
+     * neither the 'global' widget type nor any 'templateID' key, so the stored
+     * shape cannot be confirmed from core. Pro's Global_Widget::get_raw_data()
+     * drops 'settings' and writes 'templateID' at the element's top level;
+     * 'settings.templateID', the location this plugin historically read, is
+     * accepted as well.
+     *
+     * @param array $element Stored element.
+     * @return int Template post ID, 0 when none.
+     */
+    private function el_global_template_id($element)
+    {
+        if (!is_array($element)) {
+            return 0;
+        }
+        if (!empty($element['templateID']) && is_numeric($element['templateID'])) {
+            return (int) $element['templateID'];
+        }
+        if (!empty($element['settings']['templateID']) && is_numeric($element['settings']['templateID'])) {
+            return (int) $element['settings']['templateID'];
+        }
+        return 0;
+    }
+
+    /**
+     * Collects the text values of an Elementor tree, flattened.
+     *
+     * The safety net behind build_elementor_projected_html(), used only when the
+     * projection comes out empty. It reads the same widgets as the projection —
+     * el_rendered_widgets() in text mode: V3 global widgets through their
+     * library post, V4 components through their component post with the
+     * instance's overrides, V4 collection-loop cards left out — and applies the
+     * same rules: V4 atomic text read from its typed props, fields bound to a
+     * dynamic tag (V3 __dynamic__, V4 dynamic props) left out.
      *
      * @param array  $elements Elementor elements array.
      * @param array &$parts    Collected text fragments (passed by reference).
+     * @param array &$visited  Kept for signature compatibility; the collector
+     *                         guards its own references.
      */
     private function collect_elementor_text($elements, &$parts, &$visited = array())
     {
         if (!is_array($elements)) {
             return;
         }
-        foreach ($elements as $element) {
-            if (!is_array($element)) {
-                continue;
-            }
-            // Recurse into child elements
-            if (!empty($element['elements']) && is_array($element['elements'])) {
-                $this->collect_elementor_text($element['elements'], $parts, $visited);
-            }
-            // Only widgets carry text in their settings
-            if (!isset($element['elType']) || $element['elType'] !== 'widget') {
-                continue;
-            }
-            if (empty($element['settings']) || !is_array($element['settings'])) {
-                continue;
-            }
-            $s    = $element['settings'];
-            $type = isset($element['widgetType']) ? (string) $element['widgetType'] : '';
 
-            // Global widget — not a control at all. Text and settings live in a
-            // separate elementor_library post referenced by templateID. Follow
-            // the reference and extract recursively, guarding against circular
-            // references via the $visited set.
-            if ($type === 'global') {
-                if (!empty($s['templateID'])) {
-                    $tmpl_id = (int) $s['templateID'];
-                    if (!isset($visited[$tmpl_id])) {
-                        $visited[$tmpl_id] = true;
-                        $tmpl_json = $this->get_elementor_json($tmpl_id);
-                        if (!empty($tmpl_json)) {
-                            $tmpl_elements = json_decode($tmpl_json, true);
-                            if (is_array($tmpl_elements)) {
-                                $this->collect_elementor_text($tmpl_elements, $parts, $visited);
-                            }
-                        }
+        $atomic_fields = $this->el_atomic_write_fields();
+
+        foreach ($this->el_rendered_widgets($elements, true) as $entry) {
+            $element = $entry['element'];
+            $type    = isset($element['widgetType']) ? (string) $element['widgetType'] : '';
+            $s       = (isset($element['settings']) && is_array($element['settings'])) ? $element['settings'] : array();
+            if (empty($s)) continue;
+
+            // V4 atomic widget: text fields are typed props.
+            if (strpos($type, 'e-') === 0) {
+                foreach ((isset($atomic_fields[$type]) ? $atomic_fields[$type] : array()) as $field => $kind) {
+                    if ($kind !== 'text' || !isset($s[$field])) continue;
+                    $value = $this->el_atomic_value($s[$field], $entry['overrides']);
+                    if (is_string($value) && $value !== '') {
+                        $parts[] = $value;
                     }
+                }
+                $form = $this->el_atomic_form_texts($type, $s, $entry['overrides']);
+                foreach ($form['texts'] as $text) {
+                    $parts[] = $text;
                 }
                 continue;
             }
 
-            $schema = $this->el_widget_schema($type);
+            if ($type === 'form') {
+                $form = $this->el_v3_form_texts($s);
+                foreach ($form['texts'] as $text) {
+                    $parts[] = $text;
+                }
+                continue;
+            }
+
+            $dynamic = (isset($s['__dynamic__']) && is_array($s['__dynamic__'])) ? $s['__dynamic__'] : array();
+            $schema  = $this->el_widget_schema($type);
 
             // This function only concatenates text for analysis, so flat fields
             // and every row of every repeater are flattened together: neither
             // the field name nor the row index carries meaning here.
             foreach ($schema['fields'] as $field) {
-                if (!empty($s[$field]) && is_string($s[$field])) {
-                    $parts[] = $s[$field];
+                $value = !empty($dynamic[$field]) ? $this->el_v3_dynamic_text($dynamic[$field]) : (isset($s[$field]) ? $s[$field] : null);
+                if (!empty($value) && is_string($value)) {
+                    $parts[] = $value;
                 }
             }
 
@@ -8392,8 +9233,11 @@ class WP2AI_REST_API
                 foreach ($s[$repeater_key] as $row) {
                     if (!is_array($row)) continue;
                     foreach ($sub_fields as $sub_field) {
-                        if (!empty($row[$sub_field]) && is_string($row[$sub_field])) {
-                            $parts[] = $row[$sub_field];
+                        $value = !empty($row['__dynamic__'][$sub_field])
+                            ? $this->el_v3_dynamic_text($row['__dynamic__'][$sub_field])
+                            : (isset($row[$sub_field]) ? $row[$sub_field] : null);
+                        if (!empty($value) && is_string($value)) {
+                            $parts[] = $value;
                         }
                     }
                 }
@@ -8401,12 +9245,12 @@ class WP2AI_REST_API
 
             // Generic fallback for widgets the engine could not describe at all:
             // third-party widgets whose controls introspection could not reach,
-            // or any widget when Elementor itself is unavailable. Unchanged from
-            // the previous default branch.
+            // or any widget when Elementor itself is unavailable.
             if (empty($schema['fields']) && empty($schema['repeaters'])) {
                 foreach (array('title', 'description', 'content', 'text', 'editor', 'caption') as $key) {
-                    if (!empty($s[$key]) && is_string($s[$key])) {
-                        $parts[] = $s[$key];
+                    $value = !empty($dynamic[$key]) ? $this->el_v3_dynamic_text($dynamic[$key]) : (isset($s[$key]) ? $s[$key] : null);
+                    if (!empty($value) && is_string($value)) {
+                        $parts[] = $value;
                     }
                 }
             }
@@ -8574,6 +9418,621 @@ class WP2AI_REST_API
         }
 
         return $json;
+    }
+
+    /**
+     * Reads a Bricks element list for one template area.
+     *
+     * Bricks does NOT store JSON. Its builder posts JSON, Ajax::decode() turns
+     * it into a PHP array, and that array goes straight into update_post_meta()
+     * (ajax.php:367-373, 3165, 3226) — WordPress serialises it, so get_post_meta()
+     * hands back an array. Bricks' own reader, Database::get_data(), accepts
+     * nothing else (database.php:1289-1291). Casting that value to string, as
+     * the extraction used to, yields the literal "Array" and an empty projection
+     * for every Bricks page.
+     *
+     * A JSON string is still accepted as a fallback, for data written by an
+     * import tool or by an older version of this plugin.
+     *
+     * @param int    $post_id Post ID (page or bricks_template).
+     * @param string $area    'content', 'header' or 'footer'.
+     * @return array Element list, empty when absent or unreadable.
+     */
+    private function get_bricks_elements($post_id, $area = 'content')
+    {
+        $keys = self::BRICKS_AREA_META_KEYS;
+        if (!isset($keys[$area])) {
+            return array();
+        }
+
+        $raw = get_post_meta((int) $post_id, $keys[$area], true);
+
+        if (is_array($raw)) {
+            return $raw;
+        }
+
+        if (is_string($raw) && $raw !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                return $decoded;
+            }
+        }
+
+        return array();
+    }
+
+    /**
+     * Writes a Bricks element list the way Bricks itself does, then checks
+     * that the write actually landed.
+     *
+     * Stored as the PHP array, wp_slash()ed first because update_metadata()
+     * unslashes the value (Bricks does the same: ajax.php:370,
+     * helpers.php:3873). Works on a post or a revision ID.
+     *
+     * Bricks guards these keys on every write, and a connector request runs
+     * with no logged-in user. The write therefore runs as the site's first
+     * administrator for its duration only, with the value pinned against
+     * Bricks' sanitize callback and Bricks' code protections re-applied to
+     * wp2ai's own changes — the reasons are detailed in the body below. The
+     * value is read back and compared, so a caller can never report a Bricks
+     * edit as saved when it was not.
+     *
+     * @param int    $object_id Post or revision ID.
+     * @param array  $elements  Element list to store.
+     * @param string $area      'content', 'header' or 'footer'.
+     * @return string 'stored' | 'blocked' (nothing written) | 'altered' (the
+     *                site stored something else than what was built).
+     */
+    private function put_bricks_elements($object_id, array $elements, $area = 'content')
+    {
+        $keys = self::BRICKS_AREA_META_KEYS;
+        $key  = isset($keys[$area]) ? $keys[$area] : $keys['content'];
+
+        $before = get_metadata('post', (int) $object_id, $key, true);
+
+        // Bricks' own code protections, applied to what wp2ai changes (see
+        // bricks_guard_changed_elements()): Bricks' sanitizer is bypassed below.
+        $reference_id = function_exists('wp_is_post_revision') ? (int) wp_is_post_revision((int) $object_id) : 0;
+        $elements     = $this->bricks_guard_changed_elements(
+            $elements,
+            $this->get_bricks_elements($reference_id > 0 ? $reference_id : (int) $object_id, $area)
+        );
+
+        // IDENTITY — Bricks only lets a user with builder access write its area
+        // keys (Ajax::update_bricks_postmeta, ajax.php:3969-3995), and connector
+        // requests have no user: the write runs as the site's first
+        // administrator, switched in right before it and restored right after,
+        // even when the write throws.
+        //
+        // VALUE — as that administrator, Bricks' sanitize_post_meta callback
+        // (Ajax::sanitize_bricks_postmeta → Helpers::security_check_elements_before_save)
+        // re-inserts the site owner's code, SVG-code and query-editor elements
+        // from get_post_meta() after wp_slash()ing them, once update_metadata()
+        // has already unslashed the value: an untouched owner code element
+        // `echo "a \ b";` was stored as `echo \"a \\ b\";` (verified on Bricks
+        // 2.4.1 with code execution disabled, its default). Whether it runs at
+        // all depends on get_the_ID() — inert in a plain REST request, active as
+        // soon as a global post is set. So, as for Elementor
+        // (put_elementor_data()), a one-shot callback at the last priority on
+        // both sanitize_meta hooks returns exactly the value built here, for this
+        // single write; every other write of Bricks data keeps Bricks' checks.
+        $admin = $this->first_administrator_id();
+        if ($admin === 0) {
+            return 'blocked';
+        }
+
+        $pending = true;
+        $pin = function ($value, $meta_key = '') use (&$pending, $elements, $key) {
+            if (!$pending || $meta_key !== $key) {
+                return $value;
+            }
+            $pending = false;
+            return $elements;
+        };
+        $subtype = function_exists('get_object_subtype') ? (string) get_object_subtype('post', (int) $object_id) : '';
+        $hooks   = array('sanitize_post_meta_' . $key);
+        if ($subtype !== '') {
+            $hooks[] = 'sanitize_post_meta_' . $key . '_for_' . $subtype;
+        }
+
+        $previous_user = get_current_user_id();
+        wp_set_current_user($admin);
+        foreach ($hooks as $hook) {
+            add_filter($hook, $pin, PHP_INT_MAX, 2);
+        }
+        try {
+            update_metadata('post', (int) $object_id, $key, wp_slash($elements));
+        } finally {
+            foreach ($hooks as $hook) {
+                remove_filter($hook, $pin, PHP_INT_MAX);
+            }
+            wp_set_current_user($previous_user);
+        }
+
+        $after = get_metadata('post', (int) $object_id, $key, true);
+
+        if (serialize($after) === serialize($elements)) {
+            return 'stored';
+        }
+        return (serialize($after) === serialize($before)) ? 'blocked' : 'altered';
+    }
+
+    /**
+     * Writes an Elementor tree on a post exactly as wp2ai built it, and checks
+     * that it landed.
+     *
+     * WHY THE VALUE IS PINNED
+     * update_metadata() runs every value through sanitize_meta() before
+     * storing it. During a REST request — which every connector call is —
+     * Elementor registers _elementor_data with a sanitize_callback
+     * (Elementor_Post_Meta::sanitize_elementor_data, hooked on
+     * sanitize_post_meta__elementor_data_for_{post type}) that, for a user
+     * without unfiltered_html, runs kses over the WHOLE page tree
+     * (modules/wp-rest/classes/elementor-post-meta.php:68-99). Connector calls
+     * have no user, so every wp2ai write stripped the site owner's untouched
+     * scripts and iframes — a tracking snippet in an HTML widget came back as
+     * bare text.
+     *
+     * The tree handed to this method is already the one to store: the live
+     * tree with only wp2ai's own changes, which were cleaned by
+     * sanitize_written_markup() / sanitize_changed_markup() when wp2ai built
+     * them. So for this single write, a callback at the last priority on both
+     * sanitize_meta hooks returns that exact value, whichever callbacks ran
+     * before it — Elementor's, or any other plugin's. It is a one-shot filter,
+     * added right before the write and removed right after it: every other
+     * write of _elementor_data, on any path that is not this one, keeps the
+     * full protection of whatever sanitizer the site runs.
+     *
+     * The value is then read back. Anything else that altered or refused the
+     * write is reported instead of silently accepted, as for Bricks.
+     *
+     * @param int   $object_id Post (or revision) ID.
+     * @param array $tree      Elementor element tree to store.
+     * @return string 'stored' | 'blocked' | 'altered' | 'encode_failed'
+     */
+    private function put_elementor_data($object_id, array $tree)
+    {
+        $json = wp_json_encode($tree, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($json === false) {
+            return 'encode_failed';
+        }
+
+        $object_id = (int) $object_id;
+        $before    = get_metadata('post', $object_id, '_elementor_data', true);
+        $subtype   = function_exists('get_object_subtype') ? (string) get_object_subtype('post', $object_id) : '';
+
+        $pending = true;
+        $pin = function ($value, $meta_key = '') use (&$pending, $json) {
+            if (!$pending || $meta_key !== '_elementor_data') {
+                return $value;
+            }
+            $pending = false;
+            return $json;
+        };
+
+        $hooks = array('sanitize_post_meta__elementor_data');
+        if ($subtype !== '') {
+            $hooks[] = 'sanitize_post_meta__elementor_data_for_' . $subtype;
+        }
+
+        foreach ($hooks as $hook) {
+            add_filter($hook, $pin, PHP_INT_MAX, 2);
+        }
+        try {
+            update_metadata('post', $object_id, '_elementor_data', wp_slash($json));
+        } finally {
+            foreach ($hooks as $hook) {
+                remove_filter($hook, $pin, PHP_INT_MAX);
+            }
+        }
+
+        $after = get_metadata('post', $object_id, '_elementor_data', true);
+        if ($after === $json) {
+            return 'stored';
+        }
+        return ($after === $before) ? 'blocked' : 'altered';
+    }
+
+    /**
+     * Error response for an Elementor write that did not land as built.
+     *
+     * @param string $outcome Outcome from put_elementor_data().
+     * @return WP_REST_Response
+     */
+    private function elementor_write_error($outcome)
+    {
+        return $this->error_response(
+            'elementor_write_failed',
+            ($outcome === 'blocked')
+                ? 'Elementor data was not saved on the live post: another plugin refused the write. The live page is unchanged.'
+                : "Elementor data was not saved as built on the live post ({$outcome}): another plugin rewrote the value on save.",
+            409
+        );
+    }
+
+    /**
+     * Applies Bricks' own code protections to the elements wp2ai changes.
+     *
+     * put_bricks_elements() keeps Bricks' sanitize callback from rewriting the
+     * value, so the protections that callback applies to a user without code
+     * execution (Helpers::security_check_elements_before_save, Bricks 2.4.1
+     * helpers.php:3857-3990) are reproduced here — on wp2ai's changes only:
+     *   - code-bearing settings (code / executeCode / signature on 'code' and
+     *     'svg' elements, the query editor on any element) keep their live value
+     *     — or are dropped on an element that has no live counterpart;
+     *   - an {echo:…} dynamic-data tag that the live value does not already carry
+     *     is removed.
+     * Elements identical to their live version — the site owner's content — are
+     * returned untouched. Markup is cleaned separately by sanitize_written_markup().
+     *
+     * @param array $new  Element list about to be written.
+     * @param array $live Live element list of the same post and area.
+     * @return array
+     */
+    private function bricks_guard_changed_elements(array $new, array $live)
+    {
+        $live_by_id = array();
+        foreach ($live as $el) {
+            if (is_array($el) && isset($el['id']) && is_scalar($el['id'])) {
+                $live_by_id[(string) $el['id']] = $el;
+            }
+        }
+
+        foreach ($new as $i => $el) {
+            if (!is_array($el)) continue;
+            $old = (isset($el['id']) && is_scalar($el['id']) && isset($live_by_id[(string) $el['id']]))
+                ? $live_by_id[(string) $el['id']]
+                : null;
+            if ($old === $el) continue;
+
+            $name         = isset($el['name']) ? (string) $el['name'] : '';
+            $settings     = (isset($el['settings']) && is_array($el['settings'])) ? $el['settings'] : array();
+            $old_settings = ($old !== null && isset($old['settings']) && is_array($old['settings'])) ? $old['settings'] : array();
+
+            $code_keys = array();
+            if ($name === 'code') $code_keys = array('code', 'executeCode', 'signature');
+            if ($name === 'svg')  $code_keys = array('code', 'signature');
+            foreach ($code_keys as $k) {
+                if (array_key_exists($k, $old_settings)) {
+                    $settings[$k] = $old_settings[$k];
+                } else {
+                    unset($settings[$k]);
+                }
+            }
+            foreach (array('useQueryEditor', 'queryEditor') as $k) {
+                if (isset($settings['query']) && is_array($settings['query'])) {
+                    if (isset($old_settings['query']) && is_array($old_settings['query']) && array_key_exists($k, $old_settings['query'])) {
+                        $settings['query'][$k] = $old_settings['query'][$k];
+                    } else {
+                        unset($settings['query'][$k]);
+                    }
+                }
+            }
+
+            $new[$i]['settings'] = $this->strip_new_echo_tags($settings, $old_settings);
+        }
+
+        return $new;
+    }
+
+    /**
+     * Removes {echo:…} dynamic-data tags from strings that differ from their
+     * live counterpart, unless that counterpart already carries the same tag.
+     *
+     * @param mixed $value Value about to be written.
+     * @param mixed $live  Live value at the same position.
+     * @return mixed
+     */
+    private function strip_new_echo_tags($value, $live)
+    {
+        if (is_array($value)) {
+            foreach ($value as $k => $v) {
+                $value[$k] = $this->strip_new_echo_tags($v, (is_array($live) && array_key_exists($k, $live)) ? $live[$k] : null);
+            }
+            return $value;
+        }
+        if (!is_string($value) || $value === $live || strpos($value, '{echo:') === false) {
+            return $value;
+        }
+        return (string) preg_replace_callback('/\{echo:[^}]*\}/', function ($m) use ($live) {
+            return (is_string($live) && strpos($live, $m[0]) !== false) ? $m[0] : '';
+        }, $value);
+    }
+
+    /**
+     * For an ID that GET /blocks lists on this page but that is stored in
+     * another document, the refusal message naming where to edit it.
+     *
+     * @param string $editor_type 'elementor' or 'bricks'.
+     * @param array  $data        Page builder tree.
+     * @param string $id          Widget / element ID.
+     * @return string|null
+     */
+    private function rendered_elsewhere_hint($editor_type, $data, $id)
+    {
+        $entries = ($editor_type === 'elementor') ? $this->el_rendered_widgets($data) : $this->bricks_rendered_elements($data);
+        foreach ($entries as $entry) {
+            if ((string) ($entry['element']['id'] ?? '') !== (string) $id || $entry['source'] === 'page') continue;
+            if ($entry['source'] === 'component' && $editor_type === 'bricks') {
+                return "'{$id}' is rendered on this page but belongs to Bricks component '{$entry['source_id']}', stored in the site-wide components list: edit it in the Bricks builder.";
+            }
+            return "'{$id}' is rendered on this page but stored in post {$entry['source_id']} (a template, global widget or component shared by other pages): "
+                 . "call edit_blocks on post {$entry['source_id']} instead, knowing the change applies everywhere it is used.";
+        }
+        return null;
+    }
+
+    /**
+     * Returns the ID of the site's first administrator (lowest ID), or 0.
+     *
+     * @return int
+     */
+    private function first_administrator_id()
+    {
+        $ids = get_users(array(
+            'role'    => 'administrator',
+            'number'  => 1,
+            'orderby' => 'ID',
+            'order'   => 'ASC',
+            'fields'  => 'ID',
+        ));
+        return !empty($ids) ? (int) $ids[0] : 0;
+    }
+
+    /**
+     * Error response for a Bricks write that did not land as sent.
+     *
+     * @param string $outcome 'blocked' or 'altered', from put_bricks_elements().
+     * @param string $target  What was being written ('live post', 'revision').
+     * @return WP_REST_Response
+     */
+    private function bricks_write_error($outcome, $target)
+    {
+        $reason = ($outcome === 'blocked')
+            ? 'The write was refused even as the site administrator (or the site has no administrator): another plugin, or Bricks itself, blocked it. The page is unchanged.'
+            : 'Another plugin rewrote the value on save, so the page does not hold the edit as built.';
+
+        return $this->error_response(
+            'bricks_write_blocked',
+            "Bricks data was not saved on the {$target}. {$reason}",
+            409
+        );
+    }
+
+    /**
+     * Removes dangerous markup from content wp2ai is about to write — a string,
+     * or every string of a builder tree.
+     *
+     * Applied where wp2ai builds what it writes (patch-content, create-revision,
+     * apply-revision), for revisions and live posts alike. It does not rely on
+     * the builders' own sanitizers: Elementor's runs only on REST writes to the
+     * live post of an Elementor-enabled post type — not on revisions, not from
+     * wp-cli or cron (register_meta sanitize_callback on rest_api_init,
+     * modules/wp-rest/classes/elementor-post-meta.php) — and Bricks' only for
+     * users without unfiltered_html.
+     *
+     * Deliberately targeted rather than wp_kses_post(): kses rewrites HTML
+     * comments and everything it does not know, which corrupts Gutenberg block
+     * delimiters and the HTML carried in their JSON attributes. Only what can run
+     * code or load foreign content is removed:
+     *   - script, style, iframe, frame, frameset, object, embed, applet, with
+     *     their content, and any leftover tag of these or of base / meta / link;
+     *   - on* event-handler and srcdoc attributes;
+     *   - javascript:, vbscript: and non-image data: URLs in href / src /
+     *     action / formaction / xlink:href.
+     * Everything else — comments, block delimiters, ordinary markup — is kept
+     * byte for byte.
+     *
+     * @param mixed $value String, or array walked recursively; other types are
+     *                     returned unchanged.
+     * @return mixed
+     */
+    private function sanitize_written_markup($value)
+    {
+        if (is_array($value)) {
+            foreach ($value as $key => $item) {
+                $value[$key] = $this->sanitize_written_markup($item);
+            }
+            return $value;
+        }
+
+        if (!is_string($value) || strpos($value, '<') === false) {
+            return $value;
+        }
+
+        $paired = 'script|style|iframe|frame|frameset|object|embed|applet';
+        $single = $paired . '|base|meta|link';
+
+        // Repeat until stable, so a tag rebuilt by a removal (<scr<script></script>ipt>)
+        // is caught on the next pass.
+        do {
+            $before = $value;
+            $value  = (string) preg_replace('#<(' . $paired . ')\b[^>]*>.*?</\1\s*>#is', '', $value);
+            $value  = (string) preg_replace('#</?(' . $single . ')\b[^>]*>#i', '', $value);
+        } while ($value !== $before);
+
+        return (string) preg_replace_callback(
+            '#<[a-z][^>]*>#i',
+            function ($m) {
+                $tag = $m[0];
+
+                // Event handlers and srcdoc, whatever their quoting (including the
+                // backslash-escaped quotes of HTML carried inside block JSON).
+                $tag = (string) preg_replace(
+                    '#\s(?:on[a-z]+|srcdoc)\s*=\s*(?:\\\\?"[^"]*\\\\?"|\'[^\']*\'|[^\s>]+)#i',
+                    '',
+                    $tag
+                );
+
+                // Script-bearing URL schemes, checked on the entity-decoded,
+                // whitespace-stripped value so encoded variants are caught too.
+                return (string) preg_replace_callback(
+                    '#(\s(?:href|src|action|formaction|xlink:href)\s*=\s*)(\\\\?"[^"]*\\\\?"|\'[^\']*\'|[^\s>]+)#i',
+                    function ($a) {
+                        $url = html_entity_decode(trim($a[2], "\"'\\"), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                        $url = strtolower((string) preg_replace('#[\s\x00-\x1f]+#', '', $url));
+                        if (preg_match('#^(?:javascript|vbscript):#', $url)
+                            || (strpos($url, 'data:') === 0 && strpos($url, 'data:image/') !== 0)) {
+                            return '';
+                        }
+                        return $a[0];
+                    },
+                    $tag
+                );
+            },
+            $value
+        );
+    }
+
+    /**
+     * Restores the \uXXXX escapes a string lost when its JSON went through
+     * update_metadata() without wp_slash() — "passionnu00e9s" for
+     * "passionnés". Surrogate pairs (emoji) are restored too. Returns the
+     * string unchanged when it holds no such sequence.
+     *
+     * @param string $value String from builder data.
+     * @return string
+     */
+    private function restore_lost_unicode_escapes($value)
+    {
+        if (!is_string($value) || !preg_match('/u[0-9a-fA-F]{4}/', $value)) {
+            return $value;
+        }
+
+        // Re-escape as a JSON string literal, give the bare uXXXX sequences their
+        // backslash back — a sequence already escaped (\uXXXX, \\uXXXX) is left
+        // alone by the lookbehind — and let json_decode() rebuild the text.
+        $json = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (!is_string($json)) {
+            return $value;
+        }
+        $json    = (string) preg_replace('/(?<!\\\\)u([0-9a-fA-F]{4})/', '\\\\u$1', $json);
+        $decoded = json_decode($json);
+
+        return is_string($decoded) ? $decoded : $value;
+    }
+
+    /**
+     * Flags, for get_blocks, a stored text that most likely lost its \uXXXX
+     * escapes to the unslashed writes of earlier versions: a letter directly
+     * followed by uXXXX in the ranges wp_json_encode() escapes accented letters
+     * and typographic punctuation into (u0080-u00ff, u2000-u20ff).
+     * Only a flag with the restored text for the caller to confirm and write
+     * back — never corrected silently, a heuristic has no live value to prove it.
+     *
+     * @param string $value Stored text.
+     * @return string|null Restored text when the pattern is found, else null.
+     */
+    private function suspected_lost_escapes($value)
+    {
+        if (!is_string($value) || !preg_match('/\p{L}u(?:00[89a-fA-F][0-9a-fA-F]|20[0-9a-fA-F]{2})/u', $value)) {
+            return null;
+        }
+        $restored = $this->restore_lost_unicode_escapes($value);
+        return ($restored !== $value) ? $restored : null;
+    }
+
+    /**
+     * Keeps the live value of every string of a builder tree that differs from
+     * it only by escapes lost to the unslashed revision writes of earlier
+     * versions.
+     *
+     * Before 0.6.67 / 0.6.68, patch-content and create-revision stored the
+     * revision's builder JSON — including the snapshot of the untouched live
+     * data — through update_metadata() without wp_slash(), which unslashes:
+     * every é became u00e9, and validating the revision wrote that onto the
+     * live page. A revision created then and applied now would do the same, as
+     * the corrupted string differs from the live one and reads as a change.
+     * A string whose restored form equals the live value is that corruption,
+     * not an edit, so the live value is kept. A string the revision really
+     * changed carries the same damage; since 0.6.67 revisions are written with
+     * literal UTF-8 (JSON_UNESCAPED_UNICODE), so a letter followed by
+     * u00XX / u20XX in revision data can only be a lost escape, and it is
+     * restored (suspected_lost_escapes()). Anything else is left as it is.
+     *
+     * @param mixed $new  Tree from the revision.
+     * @param mixed $live Live tree at the same position.
+     * @return mixed
+     */
+    private function keep_live_over_lost_escapes($new, $live)
+    {
+        if (is_string($new)) {
+            if (is_string($live) && $new !== $live && $this->restore_lost_unicode_escapes($new) === $live) {
+                return $live;
+            }
+            $restored = $this->suspected_lost_escapes($new);
+            return ($restored !== null) ? $restored : $new;
+        }
+        if (!is_array($new)) {
+            return $new;
+        }
+
+        $live       = is_array($live) ? $live : array();
+        $live_by_id = array();
+        foreach ($live as $item) {
+            if (is_array($item) && isset($item['id']) && is_scalar($item['id'])) {
+                $live_by_id[(string) $item['id']] = $item;
+            }
+        }
+
+        foreach ($new as $key => $item) {
+            if (is_array($item) && isset($item['id']) && is_scalar($item['id']) && !empty($live_by_id)) {
+                $counterpart = isset($live_by_id[(string) $item['id']]) ? $live_by_id[(string) $item['id']] : null;
+            } else {
+                $counterpart = array_key_exists($key, $live) ? $live[$key] : null;
+            }
+            $new[$key] = $this->keep_live_over_lost_escapes($item, $counterpart);
+        }
+
+        return $new;
+    }
+
+    /**
+     * Applies sanitize_written_markup() to the strings of a builder tree that
+     * differ from the live tree — the part wp2ai is writing — and to nothing else.
+     *
+     * Builder payloads are whole trees: next to the widget a patch changes they
+     * carry every untouched widget of the page, including markup the site owner
+     * placed deliberately (an HTML widget's tracking script, a video iframe in a
+     * rich text). Cleaning those would silently rewrite content wp2ai never
+     * touched, so they are compared to the live value and kept when identical.
+     *
+     * Element lists are aligned on their 'id' (Elementor widgets, Bricks
+     * elements), so an insertion or deletion does not shift the comparison;
+     * other arrays are aligned on their keys. A string with no live counterpart
+     * is new, and is cleaned.
+     *
+     * @param mixed $new  Tree about to be written.
+     * @param mixed $live Live tree at the same position (null when none).
+     * @return mixed
+     */
+    private function sanitize_changed_markup($new, $live)
+    {
+        if (is_string($new)) {
+            return ($new === $live) ? $new : $this->sanitize_written_markup($new);
+        }
+        if (!is_array($new)) {
+            return $new;
+        }
+
+        $live      = is_array($live) ? $live : array();
+        $live_by_id = array();
+        foreach ($live as $item) {
+            if (is_array($item) && isset($item['id']) && is_scalar($item['id'])) {
+                $live_by_id[(string) $item['id']] = $item;
+            }
+        }
+
+        foreach ($new as $key => $item) {
+            if (is_array($item) && isset($item['id']) && is_scalar($item['id']) && !empty($live_by_id)) {
+                $counterpart = isset($live_by_id[(string) $item['id']]) ? $live_by_id[(string) $item['id']] : null;
+            } else {
+                $counterpart = array_key_exists($key, $live) ? $live[$key] : null;
+            }
+            $new[$key] = $this->sanitize_changed_markup($item, $counterpart);
+        }
+
+        return $new;
     }
 
     /**
@@ -8885,11 +10344,24 @@ class WP2AI_REST_API
                 $option_values = $this->heading_tag_option_values($control['options']);
                 if (!in_array('h1', $option_values, true) || !in_array('h2', $option_values, true)) continue;
 
+                // Bricks 2.4.1 declares no 'default' on this control: the
+                // effective default is the 'placeholder' (theme style tag, else
+                // 'h3') and the element's own $tag property (heading.php:11,
+                // 36-54), which the renderer falls back to.
+                $default = null;
+                foreach (array('default', 'placeholder') as $default_key) {
+                    if (isset($control[$default_key]) && is_string($control[$default_key]) && $control[$default_key] !== '') {
+                        $default = $control[$default_key];
+                        break;
+                    }
+                }
+                if ($default === null && isset($element->tag) && is_string($element->tag)) {
+                    $default = $element->tag;
+                }
+
                 $cache = array(
                     'field'   => $key,
-                    'default' => (isset($control['default']) && is_string($control['default']))
-                        ? $control['default']
-                        : null,
+                    'default' => $default,
                 );
                 return $cache;
             }
@@ -9153,26 +10625,185 @@ class WP2AI_REST_API
     }
 
     /**
+     * Starts a fresh projection report.
+     */
+    private function projection_report_reset()
+    {
+        $this->projection_report = array(
+            'elements'          => 0,       // widgets / elements examined
+            'unknown'           => 0,       // elements of a type the extraction does not know
+            'unknown_types'     => array(),
+            'headings'          => 0,       // heading elements met
+            'headings_resolved' => 0,       // ... whose level was resolved
+            'unresolved'        => 0,       // values or references left unresolved
+            'assumed'           => false,   // a builder default had to be assumed
+        );
+    }
+
+    /**
+     * Records one observation in the current projection report.
+     *
+     * @param string $key  'element', 'unknown', 'heading', 'heading_resolved',
+     *                     'unresolved' or 'assumed'.
+     * @param string $type Element type, for 'unknown'.
+     */
+    private function note_projection($key, $type = '')
+    {
+        if ($this->projection_report === null) {
+            return;
+        }
+
+        switch ($key) {
+            case 'element':          $this->projection_report['elements']++; break;
+            case 'heading':          $this->projection_report['headings']++; break;
+            case 'heading_resolved': $this->projection_report['headings_resolved']++; break;
+            case 'unresolved':       $this->projection_report['unresolved']++; break;
+            case 'assumed':          $this->projection_report['assumed'] = true; break;
+            case 'unknown':
+                $this->projection_report['unknown']++;
+                if ($type !== '') $this->projection_report['unknown_types'][$type] = true;
+                break;
+        }
+    }
+
+    /**
+     * Whether Elementor's widget registry can be introspected in this request.
+     *
+     * @return bool
+     */
+    private function el_introspection_available()
+    {
+        return did_action('elementor/loaded')
+            && class_exists('\Elementor\Plugin')
+            && !empty(\Elementor\Plugin::$instance)
+            && !empty(\Elementor\Plugin::$instance->widgets_manager);
+    }
+
+    /**
+     * Rates how faithfully the content sent for a post reflects the page, for
+     * this builder and the builder version that saved it.
+     *
+     *   high    — every element was understood: the structural rules can be
+     *             trusted on this content.
+     *   partial — the page is projected, but something was not: an unknown
+     *             element type, a dynamic value or reference left unresolved,
+     *             an assumed builder default, or data saved by a builder
+     *             release newer than the one the extraction was verified on.
+     *   low     — the content does not represent the page: nothing could be
+     *             projected from builder data that exists, most elements are
+     *             unknown, headings exist but none could be resolved, or the
+     *             builder stores its content as shortcodes whose structure is
+     *             not extracted at all (Divi, WPBakery).
+     *
+     * Must be called right after extract_content_text() for the same post.
+     *
+     * @param string      $editor_type     Builder slug from detect_builder().
+     * @param string|null $builder_version Version that saved the data, when known.
+     * @return string 'high' | 'partial' | 'low'
+     */
+    private function extraction_confidence($editor_type, $builder_version)
+    {
+        if ($editor_type === 'divi' || $editor_type === 'wpbakery') {
+            return 'low';
+        }
+        if ($editor_type !== 'elementor' && $editor_type !== 'bricks') {
+            // Gutenberg, Beaver Builder, classic: post_content already is the
+            // rendered HTML the rules read.
+            return 'high';
+        }
+
+        $report = $this->projection_report;
+
+        if ($this->last_extraction_path !== 'projection' || $report === null) {
+            return 'low';
+        }
+
+        if ($report['elements'] > 0 && $report['unknown'] * 2 > $report['elements']) {
+            return 'low';
+        }
+        if ($report['headings'] > 0 && $report['headings_resolved'] === 0) {
+            return 'low';
+        }
+
+        $partial = $report['unknown'] > 0
+            || $report['unresolved'] > 0
+            || $report['assumed']
+            || $report['headings_resolved'] < $report['headings'];
+
+        $verified = self::EXTRACTION_VERIFIED_VERSIONS;
+        if (is_string($builder_version) && preg_match('/^(\d+)\.(\d+)/', $builder_version, $m)
+            && version_compare($m[1] . '.' . $m[2], $verified[$editor_type], '>')) {
+            $partial = true;
+        }
+
+        return $partial ? 'partial' : 'high';
+    }
+
+    /**
+     * Returns the version of the builder that saved a post's content, when it
+     * can be known.
+     *
+     * Elementor stamps every saved document with _elementor_version
+     * (core/base/document.php:1443-1446). Bricks 2.4.1 writes no per-post
+     * version, so the running theme version is the best available answer.
+     *
+     * @param int      $post_id        Post ID.
+     * @param string   $editor_type    Builder slug.
+     * @param int|null $source_post_id Content source, when not the post itself.
+     * @return string|null
+     */
+    private function builder_content_version($post_id, $editor_type, $source_post_id = null)
+    {
+        if ($editor_type === 'elementor') {
+            $version = (string) get_post_meta($source_post_id !== null ? (int) $source_post_id : (int) $post_id, '_elementor_version', true);
+            if ($version === '' && defined('ELEMENTOR_VERSION')) {
+                $version = (string) ELEMENTOR_VERSION;
+            }
+            return $version !== '' ? $version : null;
+        }
+
+        if ($editor_type === 'bricks') {
+            return defined('BRICKS_VERSION') ? (string) BRICKS_VERSION : null;
+        }
+
+        return null;
+    }
+
+    /**
      * Builds the projected pseudo-HTML for an Elementor tree.
      *
      * Walks in document order: a widget contributes its own fragments before the
      * walk descends into any nested elements, which is what keeps a heading
      * ahead of the body text the edge function attributes to it.
      *
-     * Theme Builder templates referenced by 'global' widgets are not followed —
-     * this projects the patched page, not the chrome around it, and resolving a
-     * templateID would mean reading another post's meta mid-projection. Same
-     * page-only scope extract_elementor_text() applies for its own reasons.
+     * Handles both generations of Elementor data found in _elementor_data:
+     *   - V3 widgets (elType 'widget', settings as plain values), described by
+     *     the introspected control schema;
+     *   - V4 atomic widgets (widgetType prefixed 'e-', settings stored as
+     *     {"$$type", "value"} props), read by append_el_atomic_fragments().
+     *     Atomic containers (elType 'e-div-block', 'e-flexbox', ...) carry
+     *     their children in 'elements' like V3 containers and are walked
+     *     through.
      *
-     * @param array $elements Decoded _elementor_data tree.
+     * Theme Builder templates are not followed — this projects the page, not
+     * the chrome around it. Same page-only scope extract_elementor_text()
+     * applies for its own reasons.
+     *
+     * @param array    $elements Decoded _elementor_data tree.
+     * @param int|null $post_id  The post analysed, for the V3 post-title
+     *                           dynamic tag; null leaves it unresolved.
      * @return string Pseudo-HTML.
      */
-    private function build_elementor_projected_html($elements)
+    private function build_elementor_projected_html($elements, $post_id = null)
     {
+        $this->projection_report_reset();
+        $this->projection_post_id = ($post_id !== null && (int) $post_id > 0) ? (int) $post_id : null;
+
         $control = $this->el_heading_tag_control();
         $parts   = array();
+        $visited = array();
 
-        $this->walk_elementor_projected_html($elements, $control, $parts, 0);
+        $this->walk_elementor_projected_html($elements, $control, $parts, 0, $visited, array());
 
         return implode("\n", array_filter($parts, 'strlen'));
     }
@@ -9180,12 +10811,14 @@ class WP2AI_REST_API
     /**
      * Recursive helper for build_elementor_projected_html().
      *
-     * @param array      $elements Element list at the current level.
-     * @param array|null $control  Discovered heading tag control, or null.
-     * @param array     &$parts    Collected fragments (by reference).
-     * @param int        $depth    Recursion depth (capped, malformed trees).
+     * @param array      $elements  Element list at the current level.
+     * @param array|null $control   Discovered heading tag control, or null.
+     * @param array     &$parts     Collected fragments (by reference).
+     * @param int        $depth     Recursion depth (capped, malformed trees).
+     * @param array     &$visited   Referenced document IDs being expanded.
+     * @param array      $overrides V4 component overrides in scope, by key.
      */
-    private function walk_elementor_projected_html($elements, $control, &$parts, $depth)
+    private function walk_elementor_projected_html($elements, $control, &$parts, $depth, &$visited = array(), $overrides = array())
     {
         if (!is_array($elements) || $depth > 32) {
             return;
@@ -9194,14 +10827,480 @@ class WP2AI_REST_API
         foreach ($elements as $element) {
             if (!is_array($element)) continue;
 
-            if (isset($element['elType']) && (string) $element['elType'] === 'widget') {
+            $el_type     = isset($element['elType']) ? (string) $element['elType'] : '';
+            $widget_type = isset($element['widgetType']) ? (string) $element['widgetType'] : '';
+
+            // A V4 collection loop (e-collection-loop) keeps its card template
+            // inline: the e-collection-loop-item subtree is rendered once per
+            // queried post, its headings and excerpts bound to that post through
+            // dynamic tags. It is other posts' content, indexed on its own, so it
+            // is not this page's text — and projecting it counted every dynamic
+            // prop as unresolved. The empty-state block is shown only when the
+            // query returns nothing (display:none otherwise). Both are left out,
+            // which matches V3, where loop-grid renders a separate loop-item
+            // document this walk never reads. Verified on memoriaservices.com/
+            // conseils/ (archive template 1138: 6 rendered items, hidden empty state).
+            // The same rule leaves out the other blocks the page holds but does
+            // not show: see el_type_is_not_page_text().
+            if ($this->el_type_is_not_page_text($el_type)) {
+                continue;
+            }
+
+            if ($el_type === 'widget' && $widget_type === 'global') {
+                // A global widget is a reference to the widget saved in its
+                // elementor_library post. Project that widget in place, so a
+                // global heading keeps its level instead of disappearing.
+                $tmpl_id = $this->el_global_template_id($element);
+                $data    = null;
+                if ($tmpl_id > 0 && !isset($visited[$tmpl_id])) {
+                    $data = json_decode($this->get_elementor_json($tmpl_id), true);
+                    if (is_array($data)) {
+                        $visited[$tmpl_id] = true;
+                        $this->walk_elementor_projected_html($data, $control, $parts, $depth + 1, $visited, $overrides);
+                        unset($visited[$tmpl_id]);
+                    }
+                }
+                if (!is_array($data)) {
+                    $this->note_projection('unresolved');
+                }
+            } elseif ($el_type === 'widget' && strpos($widget_type, 'e-') === 0) {
+                $this->append_el_atomic_fragments($element, $control, $parts, $depth, $visited, $overrides);
+            } elseif ($el_type === 'widget') {
                 $this->append_el_widget_fragments($element, $control, $parts);
             }
 
             if (!empty($element['elements']) && is_array($element['elements'])) {
-                $this->walk_elementor_projected_html($element['elements'], $control, $parts, $depth + 1);
+                $this->walk_elementor_projected_html($element['elements'], $control, $parts, $depth + 1, $visited, $overrides);
             }
         }
+    }
+
+    /**
+     * Unwraps an Elementor V4 atomic prop into a plain PHP value.
+     *
+     * Every atomic setting is stored as {"$$type": <type>, "value": <value>}
+     * (atomic-widgets/prop-types/concerns/has-generate.php), object props
+     * nesting further wrapped props inside 'value' (object-prop-type.php).
+     * Unwrapping is recursive, so an image comes out as
+     * ['src' => ['id' => 12, 'alt' => '...'], 'size' => 'full'].
+     *
+     * Text has had five stored shapes over the 4.x releases, and raw postmeta
+     * can still hold any of them — Elementor migrates a document only when it
+     * is loaded (prop-type-migrations/migrations-orchestrator.php):
+     *   string / html / escaped-html -> the string itself
+     *   html-v2 -> {content: string|null, children: []}
+     *   html-v3 -> {content: {"$$type":"string",...}|null, children: [...]}
+     *
+     * Returns null for what only resolves at render time: a 'dynamic' value
+     * (a dynamic tag).
+     *
+     * @param mixed $prop      Stored prop.
+     * @param array $overrides Component overrides in scope (override_key => prop).
+     * @param int   $depth     Nesting guard.
+     * @return mixed
+     */
+    private function el_atomic_value($prop, $overrides = array(), $depth = 0)
+    {
+        if (!is_array($prop) || $depth > 16) {
+            return $prop;
+        }
+
+        if (!array_key_exists('$$type', $prop)) {
+            // A plain list or map (e.g. the 'classes' id list): unwrap members.
+            $out = array();
+            foreach ($prop as $k => $v) {
+                $out[$k] = $this->el_atomic_value($v, $overrides, $depth + 1);
+            }
+            return $out;
+        }
+
+        $type  = (string) $prop['$$type'];
+        $value = array_key_exists('value', $prop) ? $prop['value'] : null;
+
+        switch ($type) {
+            case 'dynamic':
+                return null;
+
+            case 'overridable':
+                // {override_key, origin_value} (overridable-prop-type.php:50-63):
+                // a component instance may replace it by key.
+                $key = (is_array($value) && isset($value['override_key']))
+                    ? $this->el_atomic_value($value['override_key'], array(), $depth + 1)
+                    : null;
+                if (is_scalar($key) && array_key_exists((string) $key, $overrides)) {
+                    return $this->el_atomic_value($overrides[(string) $key], $overrides, $depth + 1);
+                }
+                return $this->el_atomic_value(
+                    (is_array($value) && isset($value['origin_value'])) ? $value['origin_value'] : null,
+                    $overrides,
+                    $depth + 1
+                );
+
+            case 'html-v2':
+                return (is_array($value) && isset($value['content']) && is_string($value['content'])) ? $value['content'] : null;
+
+            case 'html-v3':
+                if (!is_array($value) || !isset($value['content'])) return null;
+                $content = $this->el_atomic_value($value['content'], $overrides, $depth + 1);
+                return is_string($content) ? $content : null;
+        }
+
+        return $this->el_atomic_value($value, $overrides, $depth + 1);
+    }
+
+    /**
+     * Resolves an atomic 'link' prop to the href Elementor renders.
+     *
+     * link.destination is a union of 'url' (a string: external, or internal
+     * when it points at the site) and 'query' ({id, label}: an internal post)
+     * (link-prop-type.php:38-48, query-prop-type.php:18-24). Link_Transformer
+     * turns a numeric destination into get_permalink()
+     * (props-resolver/transformers/settings/link-transformer.php:25-29).
+     *
+     * @param mixed $link      Stored link prop.
+     * @param array $overrides Component overrides in scope.
+     * @return string|null
+     */
+    private function el_atomic_link_href($link, $overrides = array())
+    {
+        $link = $this->el_atomic_value($link, $overrides);
+        if (!is_array($link) || !isset($link['destination'])) {
+            return null;
+        }
+
+        $destination = $link['destination'];
+        if (is_array($destination) && isset($destination['id'])) {
+            $destination = $destination['id'];
+        }
+
+        if (is_numeric($destination)) {
+            $permalink = function_exists('get_permalink') ? get_permalink((int) $destination) : false;
+            return (is_string($permalink) && $permalink !== '') ? $permalink : null;
+        }
+
+        if (is_string($destination)) {
+            $destination = trim($destination);
+            return ($destination !== '' && strpos($destination, '{') === false) ? $destination : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Appends one Elementor V4 atomic widget's fragments.
+     *
+     * Settings keys confirmed against Elementor 4.3.1
+     * (modules/atomic-widgets/elements/*):
+     *   e-heading   title (escaped-html), tag h1-h6 default 'h2', link
+     *   e-paragraph paragraph (escaped-html), link
+     *   e-button    text (escaped-html), link
+     *   e-image     image {src: {id | url, alt}, size}, link
+     *   e-svg       svg: svg-src {id | url} or icon {value, library}
+     *   e-component component_instance {component_id, overrides}
+     * escaped-html is sanitised against a per-widget inline-tag allowlist
+     * (escaped-html-prop-type.php:10-33), so it is passed through as markup.
+     *
+     * Tabs, accordion items and list items keep no text of their own: they
+     * hold child e-paragraph widgets (atomic-tab.php:159-167,
+     * atomic-accordion.php:206-216), which the walk reaches as it descends.
+     *
+     * @param array      $element   Widget element.
+     * @param array|null $control   V3 heading control, passed down to components.
+     * @param array     &$parts     Collected fragments (by reference).
+     * @param int        $depth     Current walk depth.
+     * @param array     &$visited   Referenced document IDs being expanded.
+     * @param array      $overrides Component overrides in scope.
+     */
+    private function append_el_atomic_fragments($element, $control, &$parts, $depth, &$visited, $overrides)
+    {
+        $type     = (string) $element['widgetType'];
+        $settings = (isset($element['settings']) && is_array($element['settings'])) ? $element['settings'] : array();
+        $href     = isset($settings['link']) ? $this->el_atomic_link_href($settings['link'], $overrides) : null;
+
+        $this->note_projection('element');
+
+        switch ($type) {
+            case 'e-heading':
+                // atomic-heading.php:64-67: enum h1-h6, default h2 when the key
+                // is absent. Only a dynamic tag stays unresolved.
+                $raw   = array_key_exists('tag', $settings) ? $this->el_atomic_value($settings['tag'], $overrides) : 'h2';
+                $level = $this->normalize_heading_tag($raw);
+                $title = isset($settings['title']) ? $this->el_atomic_value($settings['title'], $overrides) : null;
+                $this->note_projection('heading');
+                $this->note_projection(is_int($level) ? 'heading_resolved' : 'unresolved');
+                if (is_string($title)) {
+                    $this->append_projected_linked($parts, is_int($level) ? 'h' . $level : 'p', $title, true, $href);
+                } elseif (isset($settings['title'])) {
+                    $this->note_projection('unresolved'); // dynamic title
+                }
+                return;
+
+            case 'e-paragraph':
+                $text = isset($settings['paragraph']) ? $this->el_atomic_value($settings['paragraph'], $overrides) : null;
+                if (is_string($text)) {
+                    $this->append_projected_linked($parts, 'p', $text, true, $href);
+                } elseif (isset($settings['paragraph'])) {
+                    $this->note_projection('unresolved');
+                }
+                return;
+
+            case 'e-button':
+                $text = isset($settings['text']) ? $this->el_atomic_value($settings['text'], $overrides) : null;
+                if (is_string($text)) {
+                    $this->append_projected_linked($parts, 'p', $text, true, $href);
+                } elseif (isset($settings['text'])) {
+                    $this->note_projection('unresolved');
+                }
+                return;
+
+            case 'e-image':
+                $image = isset($settings['image']) ? $this->el_atomic_value($settings['image'], $overrides) : null;
+                $src   = (is_array($image) && isset($image['src']) && is_array($image['src'])) ? $image['src'] : array();
+                $id    = (!empty($src['id']) && is_numeric($src['id'])) ? (int) $src['id'] : 0;
+                $url   = ($id > 0 && function_exists('wp_get_attachment_url')) ? (string) wp_get_attachment_url($id) : '';
+                if ($url === '' && !empty($src['url']) && is_string($src['url'])) {
+                    $url = $src['url'];
+                }
+                if ($url === '') {
+                    return;
+                }
+                $alt = (isset($src['alt']) && is_string($src['alt']) && $src['alt'] !== '')
+                    ? $src['alt']
+                    : ($id > 0 ? (string) get_post_meta($id, '_wp_attachment_image_alt', true) : '');
+                $img = $this->projected_img_tag($url, $alt);
+                if ($href !== null) {
+                    $img = '<a href="' . $this->projected_escape_attr($href) . '">' . $img . '</a>';
+                }
+                $parts[] = '<figure>' . $img . '</figure>';
+                return;
+
+            case 'e-svg':
+                // Only an svg-src (a file) has something to point at; an icon
+                // from a library is decorative markup (svg-src-prop-type.php,
+                // icon-prop-type.php).
+                if (!isset($settings['svg']) || !is_array($settings['svg'])
+                    || !isset($settings['svg']['$$type']) || $settings['svg']['$$type'] !== 'svg-src') {
+                    return;
+                }
+                $svg = $this->el_atomic_value($settings['svg'], $overrides);
+                $id  = (is_array($svg) && !empty($svg['id']) && is_numeric($svg['id'])) ? (int) $svg['id'] : 0;
+                $url = ($id > 0 && function_exists('wp_get_attachment_url')) ? (string) wp_get_attachment_url($id) : '';
+                if ($url === '' && is_array($svg) && !empty($svg['url']) && is_string($svg['url'])) {
+                    $url = $svg['url'];
+                }
+                if ($url !== '') {
+                    $parts[] = '<figure>' . $this->projected_img_tag($url, '') . '</figure>';
+                }
+                return;
+
+            case 'e-component':
+                $this->append_el_component_fragments($settings, $control, $parts, $depth, $visited, $overrides);
+                return;
+
+            case 'e-form-label':
+            case 'e-form-submit-button':
+            case 'e-form-select':
+                $form = $this->el_atomic_form_texts($type, $settings, $overrides);
+                foreach ($form['texts'] as $text) {
+                    $this->append_projected_linked($parts, 'p', $text, true, null);
+                }
+                if ($form['unresolved']) {
+                    $this->note_projection('unresolved');
+                }
+                return;
+        }
+
+        // Atomic widgets with no text of their own (atomic-widgets/module.php
+        // registrations, and the Elementor Pro 4.3.0 form fields whose only
+        // strings are attributes: placeholder, name, value); anything else is
+        // a type this extraction has never seen — third-party, Pro, or newer
+        // than 4.3.1.
+        if (!in_array($type, array('e-divider', 'e-youtube', 'e-self-hosted-video', 'e-form', 'e-collection-loop',
+                                   'e-form-input', 'e-form-textarea', 'e-form-checkbox'), true)) {
+            $this->note_projection('unknown', $type);
+        }
+    }
+
+    /**
+     * Resolves an e-component instance: the component post it renders and the
+     * overrides in scope inside it (the enclosing ones plus the instance's own,
+     * keyed by override_key). Overrides stay wrapped: el_atomic_value()
+     * unwraps them where the overridable prop is read, in the definition's own
+     * context. Shared by the projection and el_rendered_widgets().
+     *
+     * @param array $settings  e-component widget settings.
+     * @param array $overrides Overrides already in scope.
+     * @return array{0: int, 1: array} [component post ID or 0, scoped overrides].
+     */
+    private function el_component_scope($settings, array $overrides)
+    {
+        $instance = isset($settings['component_instance']) ? $settings['component_instance'] : null;
+        $value    = (is_array($instance) && isset($instance['value']) && is_array($instance['value'])) ? $instance['value'] : array();
+
+        $component_id = isset($value['component_id']) ? $this->el_atomic_value($value['component_id']) : null;
+        if (!is_numeric($component_id) || (int) $component_id <= 0) {
+            return array(0, $overrides);
+        }
+
+        $scoped = $overrides;
+        $list   = isset($value['overrides']) ? $value['overrides'] : array();
+        if (is_array($list) && isset($list['$$type']) && isset($list['value'])) {
+            $list = $list['value'];
+        }
+        foreach ((is_array($list) ? $list : array()) as $item) {
+            if (is_array($item) && isset($item['$$type']) && $item['$$type'] === 'override' && isset($item['value'])) {
+                $item = $item['value'];
+            }
+            if (!is_array($item) || !isset($item['override_key']) || !array_key_exists('override_value', $item)) continue;
+            $key = $this->el_atomic_value($item['override_key']);
+            if (is_scalar($key)) {
+                $scoped[(string) $key] = $item['override_value'];
+            }
+        }
+
+        return array((int) $component_id, $scoped);
+    }
+
+    /**
+     * Lists the Elementor widgets a document actually renders, following the
+     * same references as the text projection: a V3 global widget renders the
+     * widget saved in its library post (el_global_template_id()), a V4
+     * e-component renders its component post with the instance's overrides
+     * (el_component_scope()). Every other element is walked through its
+     * 'elements', whatever its elType.
+     *
+     * Unlike the text projection, collection-loop cards are kept: their
+     * buttons and images are rendered on the page, which is what CTA and media
+     * detection ask about.
+     *
+     * Each entry is ['element' => widget, 'overrides' => V4 overrides in scope,
+     * 'source' => 'page'|'global'|'component', 'source_id' => library /
+     * component post ID or null] — the post an edit to that widget must target.
+     *
+     * @param array $elements  Decoded _elementor_data tree.
+     * @param bool  $text_only Leave out V4 collection-loop card templates, as
+     *                         the text projection does.
+     * @return array List of entries.
+     */
+    private function el_rendered_widgets($elements, $text_only = false)
+    {
+        $out     = array();
+        $visited = array();
+        $this->el_collect_widgets($elements, array('source' => 'page', 'source_id' => null, 'text_only' => (bool) $text_only), array(), $out, $visited, 0);
+        return $out;
+    }
+
+    /**
+     * Whether an Elementor V4 element subtree is left out of the page text.
+     *
+     *   - e-collection-loop-item: the loop's card template, rendered once per
+     *     queried post with that post's content — other posts' text;
+     *   - e-collection-loop-empty-state: shown only when the query returns
+     *     nothing (display:none otherwise);
+     *   - e-form-success-message, e-form-error-message: shown only after a
+     *     form submission; their base style is display:none (Elementor 4.3.1
+     *     atomic-form/form-message/form-message.php:92, "Hidden by default").
+     *
+     * Shared by the projection walk and el_rendered_widgets() in text mode.
+     *
+     * @param string $el_type Element elType.
+     * @return bool
+     */
+    private function el_type_is_not_page_text($el_type)
+    {
+        return in_array($el_type, array(
+            'e-collection-loop-item', 'e-collection-loop-empty-state',
+            'e-form-success-message', 'e-form-error-message',
+        ), true);
+    }
+
+    /**
+     * Recursive helper for el_rendered_widgets().
+     */
+    private function el_collect_widgets($elements, array $ctx, array $overrides, array &$out, array &$visited, $depth)
+    {
+        if (!is_array($elements) || $depth > 32) {
+            return;
+        }
+
+        foreach ($elements as $el) {
+            if (!is_array($el)) continue;
+
+            $el_type     = isset($el['elType']) ? (string) $el['elType'] : '';
+            $widget_type = isset($el['widgetType']) ? (string) $el['widgetType'] : '';
+
+            // Text mode: what the projection leaves out as not page text (loop
+            // card templates, blocks hidden by default) is left out here too.
+            if (!empty($ctx['text_only']) && $this->el_type_is_not_page_text($el_type)) {
+                continue;
+            }
+
+            if ($el_type === 'widget' && $widget_type === 'global') {
+                $tmpl_id = $this->el_global_template_id($el);
+                if ($tmpl_id > 0 && !isset($visited['g' . $tmpl_id])) {
+                    $data = json_decode($this->get_elementor_json($tmpl_id), true);
+                    if (is_array($data)) {
+                        $visited['g' . $tmpl_id] = true;
+                        $this->el_collect_widgets($data, array('source' => 'global', 'source_id' => $tmpl_id) + $ctx, $overrides, $out, $visited, $depth + 1);
+                        unset($visited['g' . $tmpl_id]);
+                    }
+                }
+                continue;
+            }
+
+            if ($el_type === 'widget' && $widget_type === 'e-component') {
+                list($component_id, $scoped) = $this->el_component_scope(isset($el['settings']) ? $el['settings'] : array(), $overrides);
+                if ($component_id > 0 && !isset($visited['c' . $component_id])) {
+                    $data = json_decode($this->get_elementor_json($component_id), true);
+                    if (is_array($data)) {
+                        $visited['c' . $component_id] = true;
+                        $this->el_collect_widgets($data, array('source' => 'component', 'source_id' => $component_id) + $ctx, $scoped, $out, $visited, $depth + 1);
+                        unset($visited['c' . $component_id]);
+                    }
+                }
+                continue;
+            }
+
+            if ($el_type === 'widget') {
+                $out[] = array('element' => $el, 'overrides' => $overrides, 'source' => $ctx['source'], 'source_id' => $ctx['source_id']);
+            }
+
+            if (!empty($el['elements']) && is_array($el['elements'])) {
+                $this->el_collect_widgets($el['elements'], $ctx, $overrides, $out, $visited, $depth + 1);
+            }
+        }
+    }
+
+    /**
+     * Expands an Elementor V4 component instance.
+     *
+     * The instance stores component_instance = {component_id, overrides?}
+     * (modules/components/prop-types/component-instance-prop-type.php:14-38).
+     * The definition is an 'elementor_component' post (documents/component.php)
+     * whose _elementor_data is read like any other document. Each override
+     * {override_key, override_value} replaces the 'overridable' prop carrying
+     * the same key (override-prop-type.php:47-49, overridable-prop-type.php).
+     */
+    private function append_el_component_fragments($settings, $control, &$parts, $depth, &$visited, $overrides)
+    {
+        list($component_id, $scoped) = $this->el_component_scope($settings, $overrides);
+        if ($component_id === 0) {
+            $this->note_projection('unresolved');
+            return;
+        }
+        if (isset($visited[$component_id])) {
+            return;
+        }
+
+        $data = json_decode($this->get_elementor_json($component_id), true);
+        if (!is_array($data)) {
+            $this->note_projection('unresolved'); // definition unreadable
+            return;
+        }
+
+        $visited[$component_id] = true;
+        $this->walk_elementor_projected_html($data, $control, $parts, $depth + 1, $visited, $scoped);
+        unset($visited[$component_id]);
     }
 
     /**
@@ -9231,37 +11330,106 @@ class WP2AI_REST_API
         $schema = $this->el_widget_schema($type);
         $kinds  = $this->el_widget_field_kinds($type);
 
+        $this->note_projection('element');
+
+        // The Elementor Pro form keeps its fields in a 'form-fields-repeater'
+        // control the generic introspection does not walk, and its flat text
+        // controls are the form's internal name and post-submit messages, not
+        // page text. Read by its own reader instead.
+        if ($type === 'form') {
+            $form = $this->el_v3_form_texts($settings);
+            foreach ($form['texts'] as $text) {
+                $this->append_projected_linked($parts, 'p', $text, $this->projected_field_is_rich(array(), '', $text), null);
+            }
+            for ($i = 0; $i < $form['unresolved']; $i++) {
+                $this->note_projection('unresolved');
+            }
+            if ($form['assumed']) {
+                $this->note_projection('assumed');
+            }
+            return;
+        }
+
+        // An empty schema is a real answer ("no editorial text") only when
+        // introspection could run. Without it, a type absent from the
+        // hardcoded maps is simply unknown, unless it is a core widget known
+        // to carry no text.
+        if (empty($schema['fields']) && empty($schema['repeaters']) && !$this->el_introspection_available()
+            && !in_array($type, array('image', 'spacer', 'divider', 'video', 'google_maps', 'icon', 'social-icons',
+                                      'menu-anchor', 'html', 'shortcode', 'image-gallery', 'image-carousel',
+                                      'sidebar', 'read-more', 'audio'), true)) {
+            $this->note_projection('unknown', $type);
+        }
+
         // Heading widgets: resolve the level once, then wrap the widget's text
         // under it. Elementor omits a setting whose value equals the control
         // default, so the introspected default IS the effective value when the
         // key is absent from settings.
         $heading_tag = null;
-        if ($type === 'heading' && $control !== null) {
-            $raw   = array_key_exists($control['field'], $settings)
-                ? $settings[$control['field']]
-                : $control['default'];
-            $level = $this->normalize_heading_tag($raw);
+        if ($type === 'heading') {
+            $level = false;
+            if ($control !== null) {
+                $raw   = array_key_exists($control['field'], $settings)
+                    ? $settings[$control['field']]
+                    : $control['default'];
+                $level = $this->normalize_heading_tag($raw);
+            }
             if (is_int($level)) {
                 $heading_tag = 'h' . $level;
+                $this->note_projection('heading');
+                $this->note_projection('heading_resolved');
+            } elseif ($level === false) {
+                // Control undiscoverable or tag unresolvable: a heading whose
+                // level is lost. A tag resolved to div/span/p is no heading.
+                $this->note_projection('heading');
+                $this->note_projection('unresolved');
             }
         }
 
         $emitted_heading = false;
 
-        foreach ($schema['fields'] as $field) {
-            if (empty($settings[$field]) || !is_string($settings[$field])) continue;
+        // Image first: image and image-box render it above their text.
+        $this->append_el_v3_image($settings, $parts);
 
-            $is_rich = $this->projected_field_is_rich($kinds, $field, $settings[$field]);
+        // The widget's own link (heading, button, icon-box, image-box, ...)
+        // wraps its first text fragment, which is the element Elementor
+        // renders inside the <a>.
+        // On the image widget that link belongs to the image (link_to), already
+        // emitted above — linking the caption too would count it twice.
+        $href        = ($type === 'image') ? null : $this->el_v3_link_href(isset($settings['link']) ? $settings['link'] : null);
+        $parts_count = count($parts);
+
+        // A V3 field bound to a dynamic tag keeps a stale static value in its
+        // own key, while the tag lives under __dynamic__[field] and replaces
+        // it at render time (Controls_Stack::parse_dynamic_settings). The stale
+        // value is never projected: the post-title tag is resolved to the
+        // analysed post's title, any other tag counts as unresolved — the same
+        // as a dynamic V4 prop.
+        $dynamic = (isset($settings['__dynamic__']) && is_array($settings['__dynamic__'])) ? $settings['__dynamic__'] : array();
+
+        foreach ($schema['fields'] as $field) {
+            $value = isset($settings[$field]) ? $settings[$field] : null;
+            if (!empty($dynamic[$field])) {
+                $value = $this->el_v3_dynamic_text($dynamic[$field]);
+                if ($value === null) {
+                    $this->note_projection('unresolved');
+                    continue;
+                }
+            }
+            if (empty($value) || !is_string($value)) continue;
+
+            $is_rich = $this->projected_field_is_rich($kinds, $field, $value);
 
             // Only the first text field of a heading widget becomes the heading
             // itself; any secondary field stays a paragraph.
             $tag = ($heading_tag !== null && !$emitted_heading) ? $heading_tag : 'p';
-            $fragment = $this->wrap_projected_fragment($settings[$field], $tag, $is_rich);
 
-            if ($fragment !== '') {
-                if ($tag === $heading_tag) $emitted_heading = true;
-                $parts[] = $fragment;
-            }
+            // A rich value that already carries its own anchor is not wrapped
+            // again: nested anchors would count the same link twice.
+            $link = (count($parts) === $parts_count && stripos($value, '<a ') === false) ? $href : null;
+            $this->append_projected_linked($parts, $tag, $value, $is_rich, $link);
+
+            if (count($parts) > $parts_count && $tag === $heading_tag) $emitted_heading = true;
         }
 
         foreach ($schema['repeaters'] as $repeater_key => $sub_fields) {
@@ -9269,32 +11437,125 @@ class WP2AI_REST_API
 
             foreach ($settings[$repeater_key] as $row) {
                 if (!is_array($row)) continue;
+
+                // Row-level link (icon-list items): wraps the row's first text.
+                $row_href  = $this->el_v3_link_href(isset($row['link']) ? $row['link'] : null);
+                $row_start = count($parts);
+
                 foreach ($sub_fields as $sub_field) {
-                    if (empty($row[$sub_field]) || !is_string($row[$sub_field])) continue;
-                    $fragment = $this->wrap_projected_fragment(
-                        $row[$sub_field],
+                    // Repeater rows carry their own __dynamic__ map.
+                    $value = isset($row[$sub_field]) ? $row[$sub_field] : null;
+                    if (!empty($row['__dynamic__'][$sub_field])) {
+                        $value = $this->el_v3_dynamic_text($row['__dynamic__'][$sub_field]);
+                        if ($value === null) {
+                            $this->note_projection('unresolved');
+                            continue;
+                        }
+                    }
+                    if (empty($value) || !is_string($value)) continue;
+                    $link = (count($parts) === $row_start && stripos($value, '<a ') === false) ? $row_href : null;
+                    $this->append_projected_linked(
+                        $parts,
                         'p',
-                        $this->projected_field_is_rich($kinds, $sub_field, $row[$sub_field])
+                        $value,
+                        $this->projected_field_is_rich($kinds, $sub_field, $value),
+                        $link
                     );
-                    if ($fragment !== '') $parts[] = $fragment;
                 }
             }
         }
     }
 
     /**
+     * Resolves an Elementor V3 URL control to the href it renders.
+     *
+     * Stored shape: {url, is_external, nofollow, custom_attributes}
+     * (includes/controls/url.php:45-51). The url is kept as typed — absolute or
+     * relative, internal or external — which is how evaluate_content already
+     * reads Gutenberg hrefs. A dynamic link lives under __dynamic__ and leaves
+     * 'url' empty; a value still carrying a {token} is not a real URL.
+     * Shared with V4 and Bricks through append_projected_linked().
+     *
+     * @param mixed $link Stored URL control.
+     * @return string|null
+     */
+    private function el_v3_link_href($link)
+    {
+        if (!is_array($link) || !isset($link['url']) || !is_string($link['url'])) {
+            return null;
+        }
+        $url = trim($link['url']);
+        return ($url !== '' && strpos($url, '{') === false) ? $url : null;
+    }
+
+    /**
+     * Projects an Elementor V3 image setting as <figure><img></figure>.
+     *
+     * Covers every widget whose 'image' is a MEDIA control {id, url, alt?}
+     * (includes/controls/media.php:46-51): image, image-box, testimonial ....
+     * The alt comes from the value for "insert from URL" images, else from the
+     * attachment (media.php:478-495). On the image widget, link_to 'custom'
+     * links to 'link', 'file' to the image itself (widgets/image.php:131-222).
+     *
+     * @param array  $settings Widget settings.
+     * @param array &$parts    Collected fragments (by reference).
+     */
+    private function append_el_v3_image($settings, &$parts)
+    {
+        $image = (isset($settings['image']) && is_array($settings['image'])) ? $settings['image'] : array();
+        $id    = (!empty($image['id']) && is_numeric($image['id'])) ? (int) $image['id'] : 0;
+
+        $src = '';
+        if (!empty($image['url']) && is_string($image['url'])) {
+            $src = $image['url'];
+        } elseif ($id > 0 && function_exists('wp_get_attachment_url')) {
+            $src = (string) wp_get_attachment_url($id);
+        }
+        if ($src === '' || strpos($src, '{') !== false) {
+            return;
+        }
+
+        if (isset($image['alt']) && is_string($image['alt']) && $image['alt'] !== '') {
+            $alt = $image['alt'];
+        } else {
+            $alt = $id > 0 ? (string) get_post_meta($id, '_wp_attachment_image_alt', true) : '';
+        }
+
+        $img     = $this->projected_img_tag($src, $alt);
+        $link_to = isset($settings['link_to']) ? (string) $settings['link_to'] : '';
+        $href    = null;
+        if ($link_to === 'custom') {
+            $href = $this->el_v3_link_href(isset($settings['link']) ? $settings['link'] : null);
+        } elseif ($link_to === 'file') {
+            $href = $src;
+        }
+        if ($href !== null) {
+            $img = '<a href="' . $this->projected_escape_attr($href) . '">' . $img . '</a>';
+        }
+
+        $parts[] = '<figure>' . $img . '</figure>';
+    }
+
+    /**
      * Builds the projected pseudo-HTML for a Bricks tree.
      *
-     * Bricks stores a flat list in document order and links children by ID, so a
-     * single pass over that list is the document order the edge function needs.
+     * STORED SHAPE (confirmed against Bricks 2.4.1)
+     * A flat list of {id, name, parent, children, settings} entries. Bricks does
+     * NOT render that list in array order: Frontend::render_data() renders only
+     * the root elements (empty 'parent') in list order, and each element then
+     * renders its 'children' ID list in that order (frontend.php:934-973,
+     * 807-841). The projection walks the same way, so its document order is the
+     * rendered order, not the storage order.
      *
-     * The per-type field list below deliberately mirrors the switch in
-     * extract_bricks_text() rather than calling into it: that function returns
-     * one flattened string with no structure and no field boundaries, which is
-     * exactly what this projection must not produce. Keeping a private copy is
-     * what lets extract_bricks_text() stay untouched for its own callers.
+     * Headings, rich text, buttons, links, images, SVG files, the repeater-based
+     * elements (list, accordion, tabs, testimonials, pricing tables), component
+     * instances and 'template' references are all projected. Links resolve the
+     * way Element::set_link_attributes() resolves them (base.php:2433-2665): an
+     * internal postId becomes its permalink, an external url is kept as typed,
+     * so evaluate_content can tell internal from external by domain as it does
+     * for Gutenberg.
      *
-     * @param array $elements Decoded _bricks_page_content_2 tree.
+     * @param array $elements Decoded Bricks element list.
      * @return string Pseudo-HTML.
      */
     private function build_bricks_projected_html($elements)
@@ -9303,103 +11564,633 @@ class WP2AI_REST_API
             return '';
         }
 
+        $this->projection_report_reset();
+
         $control = $this->bricks_heading_tag_control();
-        $parts   = array();
+        if ($control === null) {
+            // Bricks classes unavailable (theme inactive in this request). The
+            // heading control is confirmed from the Bricks 2.4.1 source: key
+            // 'tag', element default 'h3' (heading.php:11, 39-54). A theme style
+            // can change that default, which only introspection can see.
+            $control = array('field' => 'tag', 'default' => 'h3', 'assumed' => true);
+        }
 
-        $element_fields = array(
-            'heading'     => array('text'),
-            'text-basic'  => array('text'),
-            'text'        => array('content', 'text'),
-            'rich-text'   => array('content', 'text'),
-            'button'      => array('text'),
-            'image'       => array('caption'),
-            'icon-box'    => array('heading', 'text'),
-            'testimonial' => array('content', 'name', 'title'),
-        );
-        $generic_fields = array('text', 'content', 'heading', 'title', 'description', 'caption');
+        $parts = array();
 
-        foreach ($elements as $element) {
-            if (!is_array($element) || empty($element['name'])) continue;
-
-            $type     = (string) $element['name'];
-            $settings = (isset($element['settings']) && is_array($element['settings']))
-                ? $element['settings']
-                : array();
-
-            if (empty($settings)) continue;
-
-            $kinds = $this->bricks_element_field_kinds($type);
-
-            // Accordion rows carry their text in an 'items' repeater.
-            if ($type === 'accordion') {
-                if (!empty($settings['items']) && is_array($settings['items'])) {
-                    foreach ($settings['items'] as $item) {
-                        if (!is_array($item)) continue;
-                        foreach (array('title', 'content') as $item_key) {
-                            if (empty($item[$item_key]) || !is_string($item[$item_key])) continue;
-                            $fragment = $this->wrap_projected_fragment(
-                                $item[$item_key],
-                                'p',
-                                $this->projected_field_is_rich($kinds, $item_key, $item[$item_key])
-                            );
-                            if ($fragment !== '') $parts[] = $fragment;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            $heading_tag = null;
-            if ($type === 'heading' && $control !== null) {
-                $raw   = array_key_exists($control['field'], $settings)
-                    ? $settings[$control['field']]
-                    : $control['default'];
-                $level = $this->normalize_heading_tag($raw);
-                if (is_int($level)) {
-                    $heading_tag = 'h' . $level;
-                }
-            }
-
-            $fields = isset($element_fields[$type]) ? $element_fields[$type] : $generic_fields;
-            $emitted_heading = false;
-
-            foreach ($fields as $field) {
-                if (empty($settings[$field]) || !is_string($settings[$field])) continue;
-
-                $tag = ($heading_tag !== null && !$emitted_heading) ? $heading_tag : 'p';
-                $fragment = $this->wrap_projected_fragment(
-                    $settings[$field],
-                    $tag,
-                    $this->projected_field_is_rich($kinds, $field, $settings[$field])
-                );
-
-                if ($fragment !== '') {
-                    if ($tag === $heading_tag) $emitted_heading = true;
-                    $parts[] = $fragment;
-                }
-            }
+        // Render order, components (with overrides and slots) and inlined
+        // templates all come from the shared collector.
+        foreach ($this->bricks_rendered_elements($elements) as $entry) {
+            $this->append_bricks_element_fragments($entry['element'], $control, $parts);
         }
 
         return implode("\n", array_filter($parts, 'strlen'));
     }
 
     /**
+     * Lists the Bricks elements a page actually renders, in render order, each
+     * with the document it really lives in.
+     *
+     * Single source of truth for everything that needs "what does this page
+     * show": the text projection, CTA and media detection, get_blocks and the
+     * location map. It follows the same rules as Bricks' renderer:
+     *   - root elements (empty 'parent') in list order, then each element's
+     *     'children' list (Frontend::render_data / render_children,
+     *     frontend.php:934-973, 807-841) — an element whose parent is missing is
+     *     never rendered and never listed;
+     *   - a component instance ('cid') renders its definition from the
+     *     'bricks_components' option, with the instance's property values —
+     *     or their defaults — written into the connected settings
+     *     (Helpers::get_component_instance, helpers.php:2213-2260);
+     *   - a 'slot' element inside that definition renders the page elements the
+     *     instance lists under slotChildren[slot id] (elements/slot.php:37-54);
+     *   - a 'template' element renders another template post's elements inline
+     *     (template.php:17-40).
+     *
+     * Each entry is ['element' => array, 'source' => 'page'|'template'|'component',
+     * 'source_id' => int|string|null]: 'template' carries the template post ID,
+     * 'component' the component id — where that element must be edited.
+     *
+     * @param array $elements Flat Bricks element list of the page (or area).
+     * @return array List of entries.
+     */
+    private function bricks_rendered_elements($elements)
+    {
+        $out     = array();
+        $visited = array();
+        $this->bricks_collect_list($elements, array('source' => 'page', 'source_id' => null), $out, $visited, 0, '', null);
+        return $out;
+    }
+
+    /**
+     * Walks one Bricks element list (page, template or component definition).
+     *
+     * @param array      $elements  Flat element list.
+     * @param array      $ctx       ['source', 'source_id'] of this list.
+     * @param array     &$out       Collected entries.
+     * @param array     &$visited   Templates / components being expanded (cycle guard).
+     * @param int        $ref_depth Depth of template / component references.
+     * @param string     $root_id   When set, walk only the subtree under this ID.
+     * @param array|null $slot      For a component definition: the instance, and
+     *                              the page list its slot children live in.
+     */
+    private function bricks_collect_list($elements, array $ctx, array &$out, array &$visited, $ref_depth, $root_id, $slot)
+    {
+        if (!is_array($elements) || $ref_depth > 8) {
+            return;
+        }
+
+        $by_id = array();
+        foreach ($elements as $el) {
+            if (is_array($el) && isset($el['id']) && is_scalar($el['id'])) {
+                $by_id[(string) $el['id']] = $el;
+            }
+        }
+
+        $roots = array();
+        if ($root_id !== '') {
+            if (isset($by_id[$root_id])) {
+                $roots[] = $by_id[$root_id];
+            }
+        } else {
+            // Same root test as Bricks itself: ! empty( $element['parent'] ),
+            // so 0, "0" and '' all mark a root element.
+            foreach ($elements as $el) {
+                if (is_array($el) && empty($el['parent'])) {
+                    $roots[] = $el;
+                }
+            }
+        }
+
+        $seen = array();
+        foreach ($roots as $root) {
+            $this->bricks_collect_element($root, $by_id, $ctx, $out, $visited, $seen, $ref_depth, 0, $slot);
+        }
+    }
+
+    /**
+     * Collects one Bricks element and what it renders.
+     */
+    private function bricks_collect_element($el, array $by_id, array $ctx, array &$out, array &$visited, array &$seen, $ref_depth, $tree_depth, $slot)
+    {
+        if (!is_array($el) || $tree_depth > 64) {
+            return;
+        }
+
+        $id = (isset($el['id']) && is_scalar($el['id'])) ? (string) $el['id'] : '';
+        if ($id !== '') {
+            if (isset($seen[$id])) return; // malformed parent/children cycle
+            $seen[$id] = true;
+        }
+
+        // Component instance: its content lives in the component definition.
+        if (!empty($el['cid']) && is_scalar($el['cid'])) {
+            $this->bricks_collect_component($el, $by_id, $ctx, $out, $visited, $ref_depth);
+            return;
+        }
+
+        $name = isset($el['name']) ? (string) $el['name'] : '';
+
+        // Slot inside a component definition: renders the instance's slot
+        // children, which live in the page (or area) list.
+        if ($name === 'slot' && is_array($slot)) {
+            $children = (isset($slot['instance']['slotChildren'][$id]) && is_array($slot['instance']['slotChildren'][$id]))
+                ? $slot['instance']['slotChildren'][$id]
+                : array();
+            $slot_seen = array();
+            foreach ($children as $child_id) {
+                if (is_scalar($child_id) && isset($slot['by_id'][(string) $child_id])) {
+                    $this->bricks_collect_element($slot['by_id'][(string) $child_id], $slot['by_id'], $slot['ctx'], $out, $visited, $slot_seen, $ref_depth, $tree_depth + 1, $slot['outer']);
+                }
+            }
+            return;
+        }
+
+        // 'template' element: the referenced template post renders inline.
+        if ($name === 'template') {
+            $tmpl_id = isset($el['settings']['template']) ? (int) $el['settings']['template'] : 0;
+            if ($tmpl_id > 0 && !isset($visited['tpl:' . $tmpl_id])) {
+                $tmpl = $this->get_bricks_elements($tmpl_id, 'content');
+                if (empty($tmpl)) $tmpl = $this->get_bricks_elements($tmpl_id, 'header');
+                if (empty($tmpl)) $tmpl = $this->get_bricks_elements($tmpl_id, 'footer');
+                $visited['tpl:' . $tmpl_id] = true;
+                $this->bricks_collect_list($tmpl, array('source' => 'template', 'source_id' => $tmpl_id), $out, $visited, $ref_depth + 1, '', null);
+                unset($visited['tpl:' . $tmpl_id]);
+            }
+            return;
+        }
+
+        $out[] = array('element' => $el, 'source' => $ctx['source'], 'source_id' => $ctx['source_id']);
+
+        if (!empty($el['children']) && is_array($el['children'])) {
+            foreach ($el['children'] as $child_id) {
+                if (is_scalar($child_id) && isset($by_id[(string) $child_id])) {
+                    $this->bricks_collect_element($by_id[(string) $child_id], $by_id, $ctx, $out, $visited, $seen, $ref_depth, $tree_depth + 1, $slot);
+                }
+            }
+        }
+    }
+
+    /**
+     * Expands a Bricks component instance.
+     *
+     * Definitions live in the 'bricks_components' option as
+     * {id, elements, properties} (database.php:1414; converter.php:61-78), and
+     * the definition's root element carries the component id. An instance
+     * stores its property values in 'properties' keyed by property id; each
+     * property writes its instance value — or its default — into the settings
+     * keys listed under 'connections' (Helpers::get_component_instance,
+     * helpers.php:2213-2260). The same substitution is applied here before the
+     * definition is walked.
+     */
+    private function bricks_collect_component($el, array $page_by_id, array $page_ctx, array &$out, array &$visited, $ref_depth)
+    {
+        $cid = (string) $el['cid'];
+        if (isset($visited['cid:' . $cid])) {
+            return;
+        }
+
+        $component = null;
+        $all       = get_option('bricks_components', array());
+        if (is_array($all)) {
+            foreach ($all as $candidate) {
+                if (is_array($candidate) && isset($candidate['id']) && (string) $candidate['id'] === $cid) {
+                    $component = $candidate;
+                    break;
+                }
+            }
+        }
+
+        // Bricks skips an instance whose component no longer exists
+        // (frontend.php:963-965) — nothing is rendered, nothing is collected.
+        if ($component === null || empty($component['elements']) || !is_array($component['elements'])) {
+            return;
+        }
+
+        $elements       = $component['elements'];
+        $instance_props = (isset($el['properties']) && is_array($el['properties'])) ? $el['properties'] : array();
+        $props          = (isset($component['properties']) && is_array($component['properties'])) ? $component['properties'] : array();
+
+        foreach ($props as $prop) {
+            if (!is_array($prop) || !isset($prop['id']) || !is_scalar($prop['id'])) continue;
+
+            $value = (isset($instance_props[$prop['id']]) && $instance_props[$prop['id']] !== '')
+                ? $instance_props[$prop['id']]
+                : (isset($prop['default']) ? $prop['default'] : '');
+
+            // A 'parent:' reference resolves against an enclosing instance at
+            // render time only — leave the definition's own value in place.
+            if (is_string($value) && strpos($value, 'parent:') === 0) continue;
+            if ($value === '') continue;
+
+            $connections = (isset($prop['connections']) && is_array($prop['connections'])) ? $prop['connections'] : array();
+            foreach ($connections as $target_id => $setting_keys) {
+                if (!is_array($setting_keys)) continue;
+                foreach ($elements as $i => $child) {
+                    if (!is_array($child) || !isset($child['id']) || (string) $child['id'] !== (string) $target_id) continue;
+                    foreach ($setting_keys as $setting_key) {
+                        if (is_string($setting_key) && $setting_key !== '') {
+                            $elements[$i]['settings'][$setting_key] = $value;
+                        }
+                    }
+                }
+            }
+        }
+
+        $slot = array('instance' => $el, 'by_id' => $page_by_id, 'ctx' => $page_ctx, 'outer' => null);
+
+        $visited['cid:' . $cid] = true;
+        $this->bricks_collect_list($elements, array('source' => 'component', 'source_id' => $cid), $out, $visited, $ref_depth + 1, $cid, $slot);
+        unset($visited['cid:' . $cid]);
+    }
+
+    /**
+     * Bricks elements that carry no editorial text of their own: layout
+     * wrappers, decorative or technical elements, and nestable parents whose
+     * text lives in child elements. Recognised, so they are not mistaken for
+     * unknown elements, but contribute no fragment.
+     *
+     * @return string[]
+     */
+    private function bricks_textless_elements()
+    {
+        return array(
+            'section', 'container', 'block', 'div', 'slot',
+            'accordion-nested', 'tabs-nested', 'slider-nested', 'nav-nested',
+            'dropdown', 'offcanvas', 'toggle', 'toggle-mode',
+            'icon', 'divider', 'video', 'audio', 'map', 'map-leaflet', 'map-connector',
+            'code', 'html', 'shortcode', 'logo', 'social-icons', 'back-to-top',
+            'image-gallery', 'carousel', 'slider', 'file', 'facebook-page', 'instagram-feed',
+            'nav-menu', 'search', 'sidebar', 'wordpress', 'pagination', 'breadcrumbs',
+            'query-results-summary', 'posts', 'related-posts', 'post-content',
+            'post-title', 'post-excerpt', 'post-meta', 'post-sharing', 'post-author',
+            'post-comments', 'post-taxonomy', 'post-navigation', 'post-reading-time',
+            'post-reading-progress-bar', 'post-toc', 'rating', 'countdown', 'counter',
+            'progress-bar', 'pie-chart', 'animated-typing', 'team-members',
+            'form', 'form-checkbox',
+        );
+    }
+
+    /**
+     * Repeater-based Bricks elements: repeater key => sub-fields, each flagged
+     * rich (editor control, HTML) or plain. Confirmed against Bricks 2.4.1:
+     * list.php:46-90, accordion.php:30-67, tabs.php:29-75,
+     * testimonials.php:56-91, pricing-tables.php:24 and its render keys.
+     *
+     * @return array<string, array{key: string, fields: array<string,bool>, link: string|null}>
+     */
+    private function bricks_repeater_elements()
+    {
+        return array(
+            'list'           => array('key' => 'items', 'link' => 'link',
+                                      'fields' => array('title' => false, 'meta' => false, 'description' => false)),
+            'accordion'      => array('key' => 'accordions', 'link' => null,
+                                      'fields' => array('title' => false, 'subtitle' => false, 'content' => true)),
+            'tabs'           => array('key' => 'tabs', 'link' => null,
+                                      'fields' => array('title' => false, 'content' => true)),
+            'testimonials'   => array('key' => 'items', 'link' => null,
+                                      'fields' => array('content' => false, 'name' => false, 'title' => false)),
+            'pricing-tables' => array('key' => 'pricingTables', 'link' => 'buttonLink',
+                                      'fields' => array('title' => false, 'subtitle' => false, 'features' => false,
+                                                        'buttonText' => false, 'additionalInfo' => false)),
+        );
+    }
+
+    /**
+     * Appends one Bricks element's own fragments (children are walked by the
+     * caller).
+     */
+    private function append_bricks_element_fragments($el, $control, &$parts)
+    {
+        $type     = isset($el['name']) ? (string) $el['name'] : '';
+        $settings = (isset($el['settings']) && is_array($el['settings'])) ? $el['settings'] : array();
+
+        if ($type === '') {
+            return;
+        }
+
+        $this->note_projection('element');
+
+        switch ($type) {
+            case 'heading':
+                $raw = array_key_exists($control['field'], $settings) ? $settings[$control['field']] : $control['default'];
+                if (!array_key_exists($control['field'], $settings) && !empty($control['assumed'])) {
+                    $this->note_projection('assumed');
+                }
+                if (is_string($raw) && strtolower(trim($raw)) === 'custom') {
+                    $raw = isset($settings['customTag']) ? $settings['customTag'] : null;
+                }
+                $level = $this->normalize_heading_tag($raw);
+                $tag   = is_int($level) ? 'h' . $level : 'p';
+                if ($level !== null) {
+                    $this->note_projection('heading');
+                    $this->note_projection(is_int($level) ? 'heading_resolved' : 'unresolved');
+                }
+                $text  = (isset($settings['text']) && is_string($settings['text'])) ? $settings['text'] : '';
+                $this->append_projected_linked($parts, $tag, $text, false, $this->resolve_bricks_link(isset($settings['link']) ? $settings['link'] : null));
+                return;
+
+            case 'text-basic':
+                // Tag options are div/p/span/figcaption/address/figure/custom
+                // (text-basic.php:24-41); only a custom h1-h6 carries structure.
+                $level = null;
+                if (isset($settings['tag']) && $settings['tag'] === 'custom' && isset($settings['customTag'])) {
+                    $level = $this->normalize_heading_tag($settings['customTag']);
+                }
+                $tag  = is_int($level) ? 'h' . $level : 'p';
+                $text = (isset($settings['text']) && is_string($settings['text'])) ? $settings['text'] : '';
+                $this->append_projected_linked($parts, $tag, $text, false, $this->resolve_bricks_link(isset($settings['link']) ? $settings['link'] : null));
+                return;
+
+            case 'text':
+                // "Rich text": HTML in 'text' (text.php:33-36).
+                if (isset($settings['text']) && is_string($settings['text'])) {
+                    $fragment = $this->wrap_projected_fragment($settings['text'], 'p', true);
+                    if ($fragment !== '') $parts[] = $fragment;
+                }
+                return;
+
+            case 'button':
+            case 'text-link':
+                $text = (isset($settings['text']) && is_string($settings['text'])) ? $settings['text'] : '';
+                $this->append_projected_linked($parts, 'p', $text, false, $this->resolve_bricks_link(isset($settings['link']) ? $settings['link'] : null));
+                return;
+
+            case 'icon-box':
+            case 'alert':
+                // 'content' is an editor control on both (icon-box.php:256-262, alert.php:16-37).
+                if (isset($settings['content']) && is_string($settings['content'])) {
+                    $fragment = $this->wrap_projected_fragment($settings['content'], 'p', true);
+                    if ($fragment !== '') $parts[] = $fragment;
+                }
+                return;
+
+            case 'image':
+                $this->append_bricks_image($settings, $parts);
+                return;
+
+            case 'svg':
+                $this->append_bricks_svg($settings, $parts);
+                return;
+
+        }
+
+        $repeaters = $this->bricks_repeater_elements();
+        if (isset($repeaters[$type])) {
+            $spec = $repeaters[$type];
+            $rows = (isset($settings[$spec['key']]) && is_array($settings[$spec['key']])) ? $settings[$spec['key']] : array();
+            foreach ($rows as $row) {
+                if (!is_array($row)) continue;
+                $link = ($spec['link'] !== null && isset($row[$spec['link']])) ? $this->resolve_bricks_link($row[$spec['link']]) : null;
+                $linked = false;
+                foreach ($spec['fields'] as $field => $is_rich) {
+                    if (!isset($row[$field]) || !is_string($row[$field])) continue;
+                    // A row's link wraps its first plain text, as rendered.
+                    if ($link !== null && !$linked && !$is_rich) {
+                        $this->append_projected_linked($parts, 'p', $row[$field], false, $link);
+                        $linked = true;
+                        continue;
+                    }
+                    $fragment = $this->wrap_projected_fragment($row[$field], 'p', $is_rich);
+                    if ($fragment !== '') $parts[] = $fragment;
+                }
+            }
+            return;
+        }
+
+        if (in_array($type, $this->bricks_textless_elements(), true)) {
+            return;
+        }
+
+        $this->note_projection('unknown', $type);
+
+        // Unknown element (third-party or newer than 2.4.1): the historical
+        // generic keys, kind decided by introspection when available.
+        $kinds = $this->bricks_element_field_kinds($type);
+        foreach (array('text', 'content', 'heading', 'title', 'description', 'caption') as $field) {
+            if (empty($settings[$field]) || !is_string($settings[$field])) continue;
+            $fragment = $this->wrap_projected_fragment(
+                $settings[$field],
+                'p',
+                $this->projected_field_is_rich($kinds, $field, $settings[$field])
+            );
+            if ($fragment !== '') $parts[] = $fragment;
+        }
+    }
+
+    /**
+     * Projects a Bricks image element as <figure><img></figure>.
+     *
+     * Stored shape: image = {id, filename, size, url} or {external, url, ...}
+     * (image.php:70-72, 1428-1444). With an id, Bricks renders through
+     * wp_get_attachment_image(), so the attachment's own alt applies unless
+     * 'altText' overrides it (image.php:188-194, 878-879). Caption: 'caption'
+     * none/attachment/custom with 'captionCustom' (image.php:206-219).
+     */
+    private function append_bricks_image($settings, &$parts)
+    {
+        $image = (isset($settings['image']) && is_array($settings['image'])) ? $settings['image'] : array();
+        $id    = !empty($image['id']) ? (int) $image['id'] : 0;
+
+        $src = '';
+        if ($id > 0 && function_exists('wp_get_attachment_url')) {
+            $src = (string) wp_get_attachment_url($id);
+        }
+        if ($src === '' && !empty($image['url']) && is_string($image['url'])) {
+            $src = $image['url'];
+        }
+        if ($src === '' || strpos($src, '{') !== false) {
+            return; // no image, or a dynamic-data source unresolvable here
+        }
+
+        if (isset($settings['altText']) && is_string($settings['altText'])) {
+            $alt = $settings['altText'];
+        } else {
+            $alt = $id > 0 ? (string) get_post_meta($id, '_wp_attachment_image_alt', true) : '';
+        }
+
+        $caption = '';
+        $source  = isset($settings['caption']) ? $settings['caption'] : 'none';
+        if ($source === 'custom' && isset($settings['captionCustom']) && is_string($settings['captionCustom'])) {
+            $caption = $settings['captionCustom'];
+        } elseif ($source === 'attachment' && $id > 0 && function_exists('wp_get_attachment_caption')) {
+            $caption = (string) wp_get_attachment_caption($id);
+        }
+
+        $img = $this->projected_img_tag($src, $alt);
+        if (isset($settings['link']) && $settings['link'] === 'url' && isset($settings['url'])) {
+            $href = $this->resolve_bricks_link($settings['url']);
+            if ($href !== null) {
+                $img = '<a href="' . $this->projected_escape_attr($href) . '">' . $img . '</a>';
+            }
+        }
+
+        $parts[] = '<figure>' . $img
+            . (trim($caption) !== '' ? '<figcaption>' . $this->projected_escape_html($caption) . '</figcaption>' : '')
+            . '</figure>';
+    }
+
+    /**
+     * Projects a Bricks SVG element when it points at a file.
+     *
+     * 'source' is '' / 'file' (default), 'dynamicData', 'code' or 'iconSet'
+     * (svg.php:21-32, 153); a file is {id, url} (svg.php:158-160). Inline code
+     * and icon sets are decorative markup with no file and contribute nothing.
+     */
+    private function append_bricks_svg($settings, &$parts)
+    {
+        $source = isset($settings['source']) ? (string) $settings['source'] : '';
+        if ($source !== '' && $source !== 'file') {
+            return;
+        }
+
+        $file = (isset($settings['file']) && is_array($settings['file'])) ? $settings['file'] : array();
+        $src  = '';
+        if (!empty($file['id']) && function_exists('wp_get_attachment_url')) {
+            $src = (string) wp_get_attachment_url((int) $file['id']);
+        }
+        if ($src === '' && !empty($file['url']) && is_string($file['url'])) {
+            $src = $file['url'];
+        }
+        if ($src === '') {
+            return;
+        }
+
+        $alt = !empty($file['id']) ? (string) get_post_meta((int) $file['id'], '_wp_attachment_image_alt', true) : '';
+        $parts[] = '<figure>' . $this->projected_img_tag($src, $alt) . '</figure>';
+    }
+
+    /**
+     * Resolves a Bricks link control to the href Bricks would render.
+     *
+     * Mirrors Element::set_link_attributes() (base.php:2433-2665):
+     *   internal + postId      → permalink (internal destination)
+     *   external + url         → the url as typed (external, or internal when
+     *                            it points at the site itself)
+     *   taxonomy + "tax::id"   → term link
+     *   media + mediaData.id   → attachment URL
+     * Dynamic-data URLs ({post_url}…), meta links and lightboxes resolve only at
+     * render time and return null: no href is better than a wrong one.
+     *
+     * @param mixed $link Stored link control value.
+     * @return string|null
+     */
+    private function resolve_bricks_link($link)
+    {
+        if (!is_array($link) || empty($link['type'])) {
+            return null;
+        }
+
+        $url = null;
+        switch ((string) $link['type']) {
+            case 'internal':
+                if (!empty($link['postId']) && function_exists('get_permalink')) {
+                    $permalink = get_permalink((int) $link['postId']);
+                    $url = is_string($permalink) ? $permalink : null;
+                }
+                break;
+
+            case 'external':
+                if (isset($link['url']) && is_string($link['url'])) {
+                    $url = trim($link['url']);
+                }
+                break;
+
+            case 'taxonomy':
+                if (!empty($link['term']) && is_string($link['term']) && strpos($link['term'], '::') !== false
+                    && function_exists('get_term_link')) {
+                    list($taxonomy, $term_id) = explode('::', $link['term'], 2);
+                    $term_link = get_term_link((int) $term_id, $taxonomy);
+                    $url = is_string($term_link) ? $term_link : null;
+                }
+                break;
+
+            case 'media':
+                if (!empty($link['mediaData']['id']) && function_exists('wp_get_attachment_url')) {
+                    $media = wp_get_attachment_url((int) $link['mediaData']['id']);
+                    $url = is_string($media) ? $media : null;
+                }
+                break;
+        }
+
+        if ($url === null || $url === '' || strpos($url, '{') !== false) {
+            return null;
+        }
+        return $url;
+    }
+
+    /**
+     * Appends a fragment, wrapping its content in an anchor when a link
+     * resolved: <tag><a href="…">text</a></tag>, the shape Gutenberg produces
+     * and the one evaluate_content's href scan reads links from.
+     *
+     * @param array      &$parts  Collected fragments (by reference).
+     * @param string      $tag    'h1'…'h6' or 'p'.
+     * @param string      $value  Fragment text.
+     * @param bool        $is_rich Whether $value already carries markup.
+     * @param string|null $href   Resolved link, or null.
+     */
+    private function append_projected_linked(&$parts, $tag, $value, $is_rich, $href)
+    {
+        $fragment = $this->wrap_projected_fragment($value, $tag, $is_rich);
+        if ($fragment === '') {
+            return;
+        }
+
+        if ($href !== null) {
+            $open     = '<' . $tag . '>';
+            $inner    = substr($fragment, strlen($open), -strlen('</' . $tag . '>'));
+            $fragment = $open . '<a href="' . $this->projected_escape_attr($href) . '">' . $inner . '</a></' . $tag . '>';
+        }
+
+        $parts[] = $fragment;
+    }
+
+    /**
+     * Builds a projected <img> tag.
+     */
+    private function projected_img_tag($src, $alt)
+    {
+        return '<img src="' . $this->projected_escape_attr($src) . '" alt="' . $this->projected_escape_attr((string) $alt) . '">';
+    }
+
+    /**
+     * Escapes a value placed inside a double-quoted attribute of the
+     * projection: the three structural characters of projected_escape_html()
+     * plus the double quote that would close the attribute. Apostrophes stay
+     * untouched for the same reason as there.
+     *
+     * @param string $value Raw value.
+     * @return string
+     */
+    private function projected_escape_attr($value)
+    {
+        return strtr((string) $value, array(
+            '&' => '&amp;',
+            '<' => '&lt;',
+            '>' => '&gt;',
+            '"' => '&quot;',
+        ));
+    }
+
+    /**
      * Projects patched builder data to the pseudo-HTML the evaluate_content edge
      * function needs for its dry_run simulation.
      *
-     * @param array  $data   Decoded patched builder tree.
-     * @param string $editor 'elementor' or 'bricks'.
+     * @param array    $data    Decoded patched builder tree.
+     * @param string   $editor  'elementor' or 'bricks'.
+     * @param int|null $post_id The post the tree belongs to (Elementor V3
+     *                          post-title dynamic tag).
      * @return string|null Pseudo-HTML, or null when the editor is unknown, the
      *                     data is not a tree, or the projection came out empty.
      */
-    private function build_builder_projected_html($data, $editor)
+    private function build_builder_projected_html($data, $editor, $post_id = null)
     {
         if (!is_array($data)) {
             return null;
         }
 
         if ($editor === 'elementor') {
-            $html = $this->build_elementor_projected_html($data);
+            $html = $this->build_elementor_projected_html($data, $post_id);
         } elseif ($editor === 'bricks') {
             $html = $this->build_bricks_projected_html($data);
         } else {
@@ -9466,6 +12257,14 @@ class WP2AI_REST_API
                 if ($this->json_has_media_url($json)) {
                     return true;
                 }
+                // What the page renders, through global widgets and V4 components
+                // too: an image they carry lives in another post the URL scan above
+                // never reads, and a V4 e-image picked from the library stores an
+                // attachment id and no URL (image-src-prop-type.php: id XOR url).
+                $decoded = json_decode($json, true);
+                if (is_array($decoded) && $this->elementor_has_atomic_media($decoded)) {
+                    return true;
+                }
                 // Also scan the Elementor template applied to this post, if any.
                 // Templates (e.g. a global article template that injects the
                 // featured image) are separate posts whose _elementor_data is
@@ -9500,9 +12299,42 @@ class WP2AI_REST_API
                 return false;
 
             case 'bricks':
-                // Same raw-JSON scan for Bricks Builder.
-                $json = (string) get_post_meta($post_id, '_bricks_page_content_2', true);
-                return $this->json_has_media_url($json);
+                // The page's own elements, then the header and footer templates
+                // — the same scope the Elementor branch gives its Theme Builder
+                // templates.
+                $lists = array($this->get_bricks_elements($post_id, 'content'));
+                foreach (array('header', 'footer') as $area) {
+                    foreach ($this->bricks_area_template_ids($area) as $tmpl_id) {
+                        $lists[] = $this->get_bricks_elements($tmpl_id, $area);
+                    }
+                }
+                foreach ($lists as $elements) {
+                    // What the page renders — components with their overrides and
+                    // slots, inlined templates, no orphan — from the same
+                    // collector as the text projection. Per element: a URL scan of
+                    // its settings, plus the media elements themselves, since an
+                    // image picked from the library can carry an id without a URL.
+                    foreach ($this->bricks_rendered_elements($elements) as $entry) {
+                        $el = $entry['element'];
+                        if ($this->json_has_media_url((string) wp_json_encode(isset($el['settings']) ? $el['settings'] : array()))) {
+                            return true;
+                        }
+                        if (!is_array($el) || empty($el['name'])) continue;
+                        $name     = (string) $el['name'];
+                        $settings = (isset($el['settings']) && is_array($el['settings'])) ? $el['settings'] : array();
+                        if (in_array($name, array('video', 'image-gallery', 'carousel', 'slider', 'audio'), true)) {
+                            return true;
+                        }
+                        if ($name === 'image' && !empty($settings['image']) && is_array($settings['image'])
+                            && (!empty($settings['image']['id']) || !empty($settings['image']['url']))) {
+                            return true;
+                        }
+                        if ($name === 'svg' && !empty($settings['file']['id'])) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
 
             case 'gutenberg':
                 // Block comment markers cover explicit image/video blocks.
@@ -9644,6 +12476,63 @@ class WP2AI_REST_API
     }
 
     /**
+     * Tells whether the widgets a document renders include media, following
+     * the same resolution as the text projection (el_rendered_widgets()): V3
+     * global widgets through their library post, V4 components through their
+     * component post with the instance's overrides.
+     *
+     * Per widget:
+     *   - V4 atomic media (modules/atomic-widgets/elements/*): e-image with a
+     *     source — an image picked from the library stores an attachment id and
+     *     no URL (image-src-prop-type.php: id XOR url) — e-svg pointing at a
+     *     file, e-youtube, e-self-hosted-video;
+     *   - V3 media widgets and image settings, as elementor_has_media() lists
+     *     them;
+     *   - any image or video file URL in the widget's settings.
+     *
+     * @param array $elements Decoded _elementor_data tree.
+     * @return bool
+     */
+    private function elementor_has_atomic_media($elements)
+    {
+        $v3_media = array(
+            'image', 'image-box', 'image-carousel', 'media-carousel',
+            'gallery', 'video', 'background-slideshow', 'slides', 'call-to-action',
+        );
+
+        foreach ($this->el_rendered_widgets($elements) as $entry) {
+            $el       = $entry['element'];
+            $type     = isset($el['widgetType']) ? (string) $el['widgetType'] : '';
+            $settings = (isset($el['settings']) && is_array($el['settings'])) ? $el['settings'] : array();
+
+            if ($type === 'e-youtube' || $type === 'e-self-hosted-video' || in_array($type, $v3_media, true)) {
+                return true;
+            }
+            if ($type === 'e-image') {
+                $image = isset($settings['image']) ? $this->el_atomic_value($settings['image'], $entry['overrides']) : null;
+                if (is_array($image) && !empty($image['src']) && is_array($image['src'])
+                    && (!empty($image['src']['id']) || !empty($image['src']['url']))) {
+                    return true;
+                }
+            }
+            if ($type === 'e-svg' && isset($settings['svg']['$$type']) && $settings['svg']['$$type'] === 'svg-src') {
+                return true;
+            }
+            foreach (array('image', 'background_image', 'background_overlay_image', 'graphic_image') as $key) {
+                if (!empty($settings[$key]) && is_array($settings[$key]) && strpos($type, 'e-') !== 0
+                    && (!empty($settings[$key]['id']) || !empty($settings[$key]['url']))) {
+                    return true;
+                }
+            }
+            if ($this->json_has_media_url((string) wp_json_encode($settings))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Detects whether a post has a call-to-action element.
      *
      * Scans builder-specific data for button widgets, CTA blocks, and common
@@ -9668,7 +12557,7 @@ class WP2AI_REST_API
         // Action-oriented STEMS for button text matching.
         // Roots cover all conjugations without exhaustive lists.
         // Safe in short button text context (3-10 words).
-        // iconv strips accents before matching so no need for accented variants.
+        // normalize_cta_text() strips accents before matching, so no accented variants.
         //
         //   discut  -> discuter, discutons, discutez
         //   rejoin  -> rejoins, rejoindre, rejoignez, rejoignons
@@ -9695,8 +12584,11 @@ class WP2AI_REST_API
         );
 
         // Widget types that are CTAs only when their button text is action-oriented.
+        // 'e-button' is the Elementor V4 atomic button (atomic-button.php);
+        // 'e-form-submit-button' the Elementor Pro V4 form's submit button
+        // (atomic-form/submit-button/submit-button.php), text in the same 'text' prop.
         $conditional_cta_widgets = array(
-            'button', 'icon-box', 'countdown', 'animated-headline',
+            'button', 'icon-box', 'countdown', 'animated-headline', 'e-button', 'e-form-submit-button',
         );
 
         switch ($builder) {
@@ -9729,10 +12621,21 @@ class WP2AI_REST_API
                 return false;
 
             case 'bricks':
-                $json = (string) get_post_meta($post_id, '_bricks_page_content_2', true);
-                // Bricks stores element names in the "name" key.
-                return strpos($json, '"button"') !== false
-                    || strpos($json, '"call-to-action"') !== false;
+                // Same rules as Elementor: the page's own elements first, then
+                // the header and footer templates (a CTA there is a legitimate
+                // conversion element on the rendered page).
+                $lists = array($this->get_bricks_elements($post_id, 'content'));
+                foreach (array('header', 'footer') as $area) {
+                    foreach ($this->bricks_area_template_ids($area) as $tmpl_id) {
+                        $lists[] = $this->get_bricks_elements($tmpl_id, $area);
+                    }
+                }
+                foreach ($lists as $elements) {
+                    if ($this->bricks_has_cta($elements, $cta_keywords)) {
+                        return true;
+                    }
+                }
+                return false;
 
             case 'gutenberg':
                 // Gutenberg button block and cover block (which often contains a CTA link).
@@ -9790,14 +12693,146 @@ class WP2AI_REST_API
     }
 
     /**
-     * Recursive helper for elementor_has_cta().
+     * Lowercases a button text and strips its accents so action stems match
+     * every accented variant ('Réservez' → 'reservez' matches 'reserv').
+     *
+     * Not iconv('ASCII//TRANSLIT'): its transliteration depends on the process
+     * LC_CTYPE locale, and under the plain "C" locale many PHP builds run with
+     * it replaces every accented letter with '?' — 'Réservez' became
+     * 'r?servez' and matched no stem, so French CTAs went undetected on those
+     * servers. remove_accents() is WordPress' table-based transliteration and
+     * does not depend on the locale. The strtr() map is only a fallback for
+     * contexts where WordPress' formatting functions are not loaded.
+     *
+     * @param string $text Plain text.
+     * @return string
+     */
+    private function normalize_cta_text($text)
+    {
+        $text = (string) $text;
+
+        if (function_exists('remove_accents')) {
+            $text = remove_accents($text);
+        } else {
+            $text = strtr($text, array(
+                'à' => 'a', 'â' => 'a', 'ä' => 'a', 'á' => 'a', 'ã' => 'a', 'å' => 'a',
+                'ç' => 'c', 'é' => 'e', 'è' => 'e', 'ê' => 'e', 'ë' => 'e',
+                'î' => 'i', 'ï' => 'i', 'í' => 'i', 'ì' => 'i', 'ñ' => 'n',
+                'ô' => 'o', 'ö' => 'o', 'ó' => 'o', 'ò' => 'o', 'õ' => 'o',
+                'ù' => 'u', 'û' => 'u', 'ü' => 'u', 'ú' => 'u', 'ÿ' => 'y',
+                'À' => 'A', 'Â' => 'A', 'Ä' => 'A', 'Á' => 'A', 'Ç' => 'C',
+                'É' => 'E', 'È' => 'E', 'Ê' => 'E', 'Ë' => 'E', 'Î' => 'I', 'Ï' => 'I',
+                'Ô' => 'O', 'Ö' => 'O', 'Ù' => 'U', 'Û' => 'U', 'Ü' => 'U',
+                'œ' => 'oe', 'Œ' => 'OE', 'æ' => 'ae', 'Æ' => 'AE',
+                '’' => "'",
+            ));
+        }
+
+        return strtolower($text);
+    }
+
+    /**
+     * Scans a Bricks element list for a genuine CTA.
+     *
+     * Mirrors the Elementor split:
+     *   always      — 'form' (submit button), 'pricing-tables' (buttonText per
+     *                 table): conversion elements by purpose.
+     *   conditional — 'button': a CTA when its text carries an action stem, or
+     *                 when it has no text at all (icon-only button), exactly
+     *                 as walk_elementor_for_cta() treats Elementor's button.
+     * Scans what bricks_rendered_elements() says the page renders: component
+     * definitions (overrides, slots) and inlined templates included.
+     *
+     * @param array    $elements Flat Bricks element list.
+     * @param string[] $keywords Action stems, accent-stripped.
+     * @return bool
+     */
+    private function bricks_has_cta($elements, array $keywords)
+    {
+        if (!is_array($elements)) {
+            return false;
+        }
+
+        // What the page renders, from the same collector as the text
+        // projection: components with their property overrides and slot
+        // children, inlined 'template' elements, no orphan element.
+        foreach ($this->bricks_rendered_elements($elements) as $entry) {
+            $el = $entry['element'];
+            if (!is_array($el)) continue;
+
+            $name     = isset($el['name']) ? (string) $el['name'] : '';
+            $settings = (isset($el['settings']) && is_array($el['settings'])) ? $el['settings'] : array();
+
+            if ($name === 'form' || $name === 'pricing-tables') {
+                return true;
+            }
+
+            if ($name === 'button') {
+                $raw  = (isset($settings['text']) && is_string($settings['text'])) ? $settings['text'] : '';
+                $text = $this->normalize_cta_text(wp_strip_all_tags($raw));
+                if (trim($text) === '') {
+                    return true;
+                }
+                foreach ($keywords as $kw) {
+                    if (strpos($text, $kw) !== false) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Lists the published Bricks templates of one area type.
+     *
+     * Header and footer element lists live only on bricks_template posts whose
+     * _bricks_template_type is 'header' or 'footer', under the matching area
+     * key (ajax.php:3104-3148). Which template applies to a given page is
+     * decided by template conditions at render time, from the main query
+     * (Database::set_active_templates), which a REST or cron request does not
+     * have — so every published template of the type is considered, the same
+     * over-approximation the Elementor branch applies to Theme Builder
+     * templates.
+     *
+     * @param string $area 'header' or 'footer'.
+     * @return int[]
+     */
+    private function bricks_area_template_ids($area)
+    {
+        static $cache = array();
+
+        if (isset($cache[$area])) {
+            return $cache[$area];
+        }
+
+        $ids = get_posts(array(
+            'post_type'   => 'bricks_template',
+            'post_status' => 'publish',
+            'numberposts' => 20,
+            'fields'      => 'ids',
+            'meta_query'  => array(
+                array('key' => '_bricks_template_type', 'value' => $area),
+            ),
+        ));
+
+        $cache[$area] = is_array($ids) ? array_map('intval', $ids) : array();
+        return $cache[$area];
+    }
+
+    /**
+     * Scans the widgets a document renders for a genuine CTA.
+     *
+     * The widgets come from el_rendered_widgets(), the same resolution as the
+     * text projection: V3 global widgets are read from their library post, V4
+     * components from their component post with the instance's overrides —
+     * so a button inside either is seen, with the text it actually shows.
      */
     private function walk_elementor_for_cta(array $elements, array $always_cta, array $conditional_cta, array $keywords, array &$visited)
     {
-        foreach ($elements as $el) {
-            if (!is_array($el)) {
-                continue;
-            }
+        foreach ($this->el_rendered_widgets($elements) as $entry) {
+            $el    = $entry['element'];
             $wtype = (string) ($el['widgetType'] ?? '');
             // Strip skin suffix, e.g. "button.default" → "button"
             $wtype_base = strpos($wtype, '.') !== false ? explode('.', $wtype)[0] : $wtype;
@@ -9806,43 +12841,32 @@ class WP2AI_REST_API
                 return true; // These widget types are always CTAs
             }
 
-            if (in_array($wtype_base, $conditional_cta, true)) {
-                // Must have action-oriented text to qualify as a CTA
-                $s        = $el['settings'] ?? array();
-                $btn_raw  = wp_strip_all_tags($s['text'] ?? $s['button_text'] ?? $s['title'] ?? '');
-                // Normalize: lowercase + strip accents so stems match all variants
-                // ('décou' matches 'decouv', 'réserv' matches 'reserv', etc.)
-                $btn_text = strtolower((string) iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $btn_raw));
-                if (!empty($btn_text)) {
-                    foreach ($keywords as $kw) {
-                        if (strpos($btn_text, $kw) !== false) {
-                            return true;
-                        }
-                    }
-                    // Text present but no keyword match — not a CTA button
-                } else {
-                    // No text extractable — accept the widget (e.g. icon-only button)
+            if (!in_array($wtype_base, $conditional_cta, true)) {
+                continue;
+            }
+
+            // Must have action-oriented text to qualify as a CTA
+            $s       = $el['settings'] ?? array();
+            $btn_raw = $s['text'] ?? $s['button_text'] ?? $s['title'] ?? '';
+            // Atomic widgets store {"$$type", "value"} props, not strings, and
+            // may take their value from a component override.
+            if (strpos($wtype_base, 'e-') === 0) {
+                $btn_raw = $this->el_atomic_value($btn_raw, $entry['overrides']);
+            }
+            $btn_raw = wp_strip_all_tags(is_string($btn_raw) ? $btn_raw : '');
+            // Normalize: lowercase + strip accents so stems match all variants
+            // ('décou' matches 'decouv', 'réserv' matches 'reserv', etc.)
+            $btn_text = $this->normalize_cta_text($btn_raw);
+            if (empty($btn_text)) {
+                // No text extractable — accept the widget (e.g. icon-only button)
+                return true;
+            }
+            foreach ($keywords as $kw) {
+                if (strpos($btn_text, $kw) !== false) {
                     return true;
                 }
             }
-
-            if ($wtype_base === 'global' && !empty($el['settings']['templateID'])) {
-                $tmpl_id = (int) $el['settings']['templateID'];
-                if (!isset($visited[$tmpl_id])) {
-                    $visited[$tmpl_id] = true;
-                    $tmpl_json = $this->get_elementor_json($tmpl_id);
-                    if ($this->elementor_has_cta($tmpl_json, $always_cta, $conditional_cta, $keywords, $visited)) {
-                        return true;
-                    }
-                }
-            }
-
-            // Recurse into child elements (sections, columns, containers)
-            if (!empty($el['elements']) && is_array($el['elements'])) {
-                if ($this->walk_elementor_for_cta($el['elements'], $always_cta, $conditional_cta, $keywords, $visited)) {
-                    return true;
-                }
-            }
+            // Text present but no keyword match — not a CTA button
         }
         return false;
     }
@@ -9929,8 +12953,9 @@ class WP2AI_REST_API
         $elementor_data = ($editor_type === 'elementor')
             ? $this->get_elementor_json($post_id)
             : null;
-        $bricks_data = ($editor_type === 'bricks')
-            ? get_post_meta($post_id, '_bricks_page_content_2', true)
+        // Bricks stores a PHP array, not JSON — see get_bricks_elements().
+        $bricks_array = ($editor_type === 'bricks')
+            ? $this->get_bricks_elements($post_id, 'content')
             : null;
         $post_content = $post->post_content;
 
@@ -9944,14 +12969,54 @@ class WP2AI_REST_API
             }
 
             $location    = $patch['location'];
-            // Do NOT run wp_kses_post() here — it strips HTML comments, which destroys
-            // Gutenberg block comments (<!-- wp:* -->) embedded in new_content.
-            // This endpoint is authenticated via connector_secret (Bearer token) and
-            // new_content originates from a trusted AI assistant, not from user input.
-            // kses sanitisation is bypassed anyway when creating the revision
-            // (kses_remove_filters() below), so pre-sanitising here only causes data loss.
-            $new_content = $delete ? '' : (string) ($patch['new_content'] ?? '');
+            // Do NOT run wp_kses_post() here — it rewrites HTML comments, which
+            // destroys Gutenberg block comments (<!-- wp:* -->) embedded in
+            // new_content, and kses is bypassed anyway when creating the revision
+            // (kses_remove_filters() below). The targeted sanitize_written_markup()
+            // runs instead: it removes script-capable markup and leaves comments
+            // and block delimiters untouched.
+            $new_content = $delete ? '' : $this->sanitize_written_markup((string) ($patch['new_content'] ?? ''));
             $type        = isset($location['type']) ? (string) $location['type'] : '';
+
+            // 'anchor' and 'structural' patches rewrite post_content. Only the
+            // block editor and the classic editor render post_content; Elementor
+            // and Bricks render their own builder data, so on those pages such a
+            // patch used to "succeed" while the visitor saw no change. Refused
+            // explicitly instead, on the editor detected server-side — never on
+            // the editor_type a location claims.
+            if (($type === 'anchor' || $type === 'structural')
+                && !in_array($editor_type, array('gutenberg', 'classic'), true)) {
+                $failed[] = array(
+                    'location' => $location,
+                    'code'     => 'unsupported_editor',
+                    'reason'   => "'{$type}' patches edit post_content, which this page does not render: it is built with '{$editor_type}'. "
+                                . 'Target a builder element instead (element_id for Bricks, widget_id for Elementor).',
+                );
+                continue;
+            }
+
+            // Content rendered on this page but stored in another post (an
+            // Elementor library / component post, a Bricks template post): the
+            // location map says so with source_post_id. Patching it would mean
+            // editing a document shared by other pages, so it is never done
+            // silently from here — the caller is told which post to target.
+            if (isset($location['source_post_id']) && (int) $location['source_post_id'] !== $post_id) {
+                $failed[] = array(
+                    'location' => $location,
+                    'code'     => 'stored_in_other_post',
+                    'reason'   => "This content is stored in post {$location['source_post_id']} (a template, global widget or component shared by other pages), "
+                                . "not in post {$post_id}. Patch post {$location['source_post_id']} instead, knowing the change applies everywhere it is used.",
+                );
+                continue;
+            }
+            if ($type === 'bricks_component') {
+                $failed[] = array(
+                    'location' => $location,
+                    'code'     => 'stored_in_component',
+                    'reason'   => 'This content belongs to a Bricks component, stored in the site-wide components list rather than in a post: edit it in the Bricks builder.',
+                );
+                continue;
+            }
 
             switch ($type) {
 
@@ -9991,7 +13056,24 @@ class WP2AI_REST_API
                         $failed[] = array('location' => $location, 'reason' => 'invalid Elementor JSON');
                         break;
                     }
-                    $patched = $this->patch_elementor_widget($el_array, $widget_id, $field, $new_content);
+                    // V4 atomic widget: the typed prop Elementor validated replaces
+                    // the raw value; an unmapped widget or field is refused.
+                    $write_value = $new_content;
+                    $atomic      = $this->el_atomic_prepare_write(
+                        $el_array,
+                        $widget_id,
+                        isset($location['field']) ? (string) $location['field'] : null,
+                        $new_content
+                    );
+                    if ($atomic !== null) {
+                        if (isset($atomic['error'])) {
+                            $failed[] = array('location' => $location, 'code' => 'unsupported_widget', 'reason' => $atomic['error']);
+                            break;
+                        }
+                        $field       = $atomic['field'];
+                        $write_value = $atomic['prop'];
+                    }
+                    $patched = $this->patch_elementor_widget($el_array, $widget_id, $field, $write_value);
                     if ($patched !== null) {
                         $el_array       = $patched;
                         // JSON_UNESCAPED_UNICODE keeps é/è/ê literal instead of \uXXXX,
@@ -10015,26 +13097,16 @@ class WP2AI_REST_API
                     // Bricks: replace an element's content field by element_id
                     $element_id = isset($location['element_id']) ? (string) $location['element_id'] : '';
                     $field      = isset($location['field'])      ? (string) $location['field']      : 'content';
-                    if (empty($element_id) || empty($bricks_data)) {
+                    if (empty($element_id) || empty($bricks_array)) {
                         $failed[] = array('location' => $location, 'reason' => 'element_id missing or not a Bricks post');
-                        break;
-                    }
-                    $bricks_array = json_decode($bricks_data, true);
-                    if (!is_array($bricks_array)) {
-                        $failed[] = array('location' => $location, 'reason' => 'invalid Bricks JSON');
                         break;
                     }
                     $patched = $this->patch_bricks_element($bricks_array, $element_id, $field, $new_content);
                     if ($patched !== null) {
+                        // Kept as the array Bricks stores; encoded only for the
+                        // HTTP response below.
                         $bricks_array   = $patched;
-                        // Same encoding convention as the Elementor branch above.
-                        $encoded        = wp_json_encode($bricks_array, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-                        if ($encoded === false) {
-                            $failed[] = array('location' => $location, 'reason' => 'failed to re-encode Bricks JSON');
-                            break;
-                        }
-                        $bricks_data    = $encoded;
-                        $patched_bricks = $bricks_data;
+                        $patched_bricks = $bricks_array;
                         $applied[]      = array('type' => 'element_id', 'element_id' => $element_id, 'field' => $field);
                     } else {
                         $failed[] = array('location' => $location, 'reason' => "element_id {$element_id} not found");
@@ -10195,7 +13267,7 @@ class WP2AI_REST_API
         // stored in the block comment and rendered as-is by dynamic blocks.
         //
         // kses_remove_filters() is safe here because:
-        //   1. Each patch's new_content was already sanitised via wp_kses_post() above.
+        //   1. Each patch's new_content was already cleaned by sanitize_written_markup() above.
         //   2. The endpoint is authenticated via connector_secret.
         //   3. A revision is not published until explicitly validated by the user.
         // This mirrors how the WordPress Block Editor REST API handles trusted content.
@@ -10274,8 +13346,12 @@ class WP2AI_REST_API
             }
 
             if ($patched_bricks !== null) {
-                if (json_decode($patched_bricks) !== null) {
-                    update_metadata('post', $revision_id, '_bricks_page_content_2', wp_slash($patched_bricks));
+                // Stored as the array Bricks reads. A refused or altered write
+                // leaves a revision without the edit: drop it and say so.
+                $outcome = $this->put_bricks_elements($revision_id, $patched_bricks, 'content');
+                if ($outcome !== 'stored') {
+                    wp_delete_post_revision($revision_id);
+                    return $this->bricks_write_error($outcome, 'revision');
                 }
             } else {
                 $current_bricks = get_post_meta($post_id, '_bricks_page_content_2', true);
@@ -10356,8 +13432,8 @@ class WP2AI_REST_API
                 $response['projected_content_raw'] = $patched_content;
             } elseif ($patched_el !== null || $patched_bricks !== null) {
                 $builder_editor = ($patched_el !== null) ? 'elementor' : 'bricks';
-                $builder_data   = json_decode(($patched_el !== null) ? $patched_el : $patched_bricks, true);
-                $projected_html = $this->build_builder_projected_html($builder_data, $builder_editor);
+                $builder_data   = ($patched_el !== null) ? json_decode($patched_el, true) : $patched_bricks;
+                $projected_html = $this->build_builder_projected_html($builder_data, $builder_editor, $post_id);
 
                 if ($projected_html !== null) {
                     $response['projected_content_raw'] = $projected_html;
@@ -10377,7 +13453,12 @@ class WP2AI_REST_API
             $response['elementor_data'] = $patched_el;
         }
         if ($patched_bricks !== null) {
-            $response['bricks_data'] = $patched_bricks;
+            // JSON on the wire, as before: create-revision decodes it back into
+            // the array Bricks stores.
+            $bricks_json = wp_json_encode($patched_bricks, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($bricks_json !== false) {
+                $response['bricks_data'] = $bricks_json;
+            }
         }
 
         return new WP_REST_Response($response, 200);
@@ -12001,8 +15082,8 @@ class WP2AI_REST_API
                 $content_map = $this->build_elementor_location_map($json);
                 break;
             case 'bricks':
-                $json        = (string) get_post_meta($post_id, '_bricks_page_content_2', true);
-                $content_map = $this->build_bricks_location_map($json);
+                // Bricks stores a PHP array, not JSON — see get_bricks_elements().
+                $content_map = $this->build_bricks_location_map($this->get_bricks_elements($post_id, 'content'));
                 break;
             default:
                 $content_map = $this->build_classic_location_map($post_content);
@@ -12236,24 +15317,21 @@ class WP2AI_REST_API
     {
         if (!is_array($elements)) return;
 
-        foreach ($elements as $el) {
-            if (!is_array($el)) continue;
-
-            // Recurse into child elements
-            if (!empty($el['elements']) && is_array($el['elements'])) {
-                $this->collect_elementor_locations($el['elements'], $map);
-            }
-
-            if (!isset($el['elType']) || $el['elType'] !== 'widget') continue;
+        // Same widgets as GET /blocks, from the shared collector.
+        foreach ($this->el_rendered_widgets($elements) as $rendered) {
+            $el = $rendered['element'];
             if (empty($el['id']) || empty($el['settings'])) continue;
 
             $widget_type = isset($el['widgetType']) ? (string) $el['widgetType'] : '';
             $widget_id   = (string) $el['id'];
 
-            // Skip atomic widgets, exactly as the GET /blocks enumeration does.
-            if (strpos($widget_type, 'a-') === 0 || strpos($widget_type, 'e-') === 0) continue;
+            // Same rule as the GET /blocks enumeration: 'a-' skipped, V4 atomic
+            // widgets expose their primary text field.
+            if (strpos($widget_type, 'a-') === 0) continue;
 
-            $entries = $this->el_widget_addressable_fields($widget_id, $widget_type, $el['settings']);
+            $entries = (strpos($widget_type, 'e-') === 0)
+                ? $this->el_atomic_addressable_fields($widget_id, $widget_type, $el['settings'])
+                : $this->el_widget_addressable_fields($widget_id, $widget_type, $el['settings']);
 
             foreach ($entries as $entry) {
                 // A location is keyed by its text: an empty field cannot be one.
@@ -12262,13 +15340,19 @@ class WP2AI_REST_API
                 $text_key = $this->normalize_location_key($entry['value']);
                 if (strlen($text_key) < 5) continue;
 
-                $map[$text_key] = array(
+                $location = array(
                     'type'        => 'widget_id',
                     'block_id'    => $entry['id'],
                     'widget_id'   => $widget_id,
                     'field'       => $entry['field'],
                     'editor_type' => 'elementor',
                 );
+                // Stored in a library / component post: patch-content refuses it
+                // on this page and names that post instead.
+                if ($rendered['source'] !== 'page') {
+                    $location['source_post_id'] = (int) $rendered['source_id'];
+                }
+                $map[$text_key] = $location;
             }
         }
     }
@@ -12276,28 +15360,22 @@ class WP2AI_REST_API
     /**
      * Builds location map for Bricks posts.
      *
-     * @param string $json _bricks_page_content_2 JSON string.
+     * @param array $elements Stored Bricks element list (get_bricks_elements()).
      * @return array
      */
-    private function build_bricks_location_map($json)
+    private function build_bricks_location_map($elements)
     {
-        $elements = json_decode($json, true);
         if (!is_array($elements)) {
             return array();
         }
 
         // Map of Bricks element names to their primary text field
-        $element_fields = array(
-            'heading'    => 'text',
-            'text-basic' => 'text',
-            'text'       => 'content',
-            'rich-text'  => 'content',
-            'button'     => 'text',
-            'icon-box'   => 'heading',
-        );
+        $element_fields = $this->bricks_element_text_fields();
 
+        // Same elements as GET /blocks, from the shared collector.
         $map = array();
-        foreach ($elements as $el) {
+        foreach ($this->bricks_rendered_elements($elements) as $rendered) {
+            $el = $rendered['element'];
             if (!is_array($el) || empty($el['id']) || empty($el['name']) || empty($el['settings'])) continue;
 
             $type       = (string) $el['name'];
@@ -12309,18 +15387,37 @@ class WP2AI_REST_API
             $field = $this->bricks_field_for_type($element_fields, $type);
             if ($field === null) continue;
 
-            $raw_value = isset($s[$field]) ? (string) $s[$field] : '';
+            $raw_value = isset($s[$field]) && is_scalar($s[$field]) ? (string) $s[$field] : '';
             if (empty($raw_value)) continue;
 
             $text_key = $this->normalize_location_key($raw_value);
             if (strlen($text_key) < 5) continue;
 
-            $map[$text_key] = array(
+            if ($rendered['source'] === 'component') {
+                // Stored in the site-wide components list, not in a post: no
+                // patch can reach it, and patch-content refuses this type.
+                $map[$text_key] = array(
+                    'type'         => 'bricks_component',
+                    'component_id' => (string) $rendered['source_id'],
+                    'element_id'   => $element_id,
+                    'field'        => $field,
+                    'editor_type'  => 'bricks',
+                );
+                continue;
+            }
+
+            $location = array(
                 'type'        => 'element_id',
                 'element_id'  => $element_id,
                 'field'       => $field,
                 'editor_type' => 'bricks',
             );
+            // Stored in a template post: patch-content refuses it on this page
+            // and names that post instead.
+            if ($rendered['source'] === 'template') {
+                $location['source_post_id'] = (int) $rendered['source_id'];
+            }
+            $map[$text_key] = $location;
         }
         return $map;
     }
@@ -13524,8 +16621,8 @@ class WP2AI_REST_API
             // whole page lives in a JSON post meta, so the post_content scan above
             // is blind to them and would report the attachment as unused.
             //
-            // Format assumption (the same one documented in elementor_has_media()):
-            // both builders store an image as a JSON object {"id":123,"url":"…"}
+            // Format assumption for Elementor (the one documented in elementor_has_media()):
+            // an image is a JSON object {"id":123,"url":"…"} (Bricks: see below)
             // inside the element settings. The id property is therefore the primary
             // match. In serialised JSON the id value is always followed by ',' or
             // '}', and both variants are matched explicitly — a bare '"id":123'
@@ -13549,6 +16646,16 @@ class WP2AI_REST_API
                 '%' . $wpdb->esc_like( '"id":' . $media_id . '}' ) . '%',
                 '%' . $wpdb->esc_like( '"id":"' . $media_id . '"' ) . '%',
             );
+            // Bricks does not store JSON: its element list is a serialised PHP
+            // array (Ajax::save_post, Bricks 2.4.1 ajax.php:3165), where an image
+            // id reads s:2:"id";i:123; — or s:2:"id";s:3:"123"; when stored as a
+            // string — and never matches the JSON forms above. The ';' closing a
+            // serialised value bounds the id as ',' and '}' do in JSON. Header
+            // and footer templates keep theirs under their own area keys, which
+            // the query below covers too. The URL fallback needs no Bricks
+            // variant: a serialised string is stored verbatim.
+            $meta_likes[] = '%' . $wpdb->esc_like( 's:2:"id";i:' . $media_id . ';' ) . '%';
+            $meta_likes[] = '%' . $wpdb->esc_like( 's:2:"id";s:' . strlen( (string) $media_id ) . ':"' . $media_id . '";' ) . '%';
             if ( $attachment_url ) {
                 $meta_likes[] = '%' . $wpdb->esc_like( $attachment_url ) . '%';
                 $meta_likes[] = '%' . $wpdb->esc_like( str_replace( '/', '\\/', $attachment_url ) ) . '%';
@@ -13568,7 +16675,7 @@ class WP2AI_REST_API
                     "SELECT DISTINCT pm.post_id
                        FROM {$wpdb->postmeta} pm
                        INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
-                      WHERE pm.meta_key IN ('_elementor_data', '_bricks_page_content_2')
+                      WHERE pm.meta_key IN ('_elementor_data', '_bricks_page_content_2', '_bricks_page_header_2', '_bricks_page_footer_2')
                         AND ( {$like_sql} )
                         AND p.post_type != 'revision'
                         AND p.post_status != 'trash'

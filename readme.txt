@@ -4,7 +4,7 @@ Tags: ai, mcp, content, automation, seo
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.6.132
+Stable tag: 0.6.133
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -105,7 +105,27 @@ Content proposed through an AI call is sanitized before being stored, and applie
 
 Uninstalling removes the connector credentials and the plugin options stored on the site. Data already held by the wp2ai service remains managed from your wp2ai account.
 
+== Screenshots ==
+
+1. The plugin settings page before connecting a site.
+2. Once connected, with the plugin page confirming the link.
+
 == Changelog ==
+
+= 0.6.133 =
+* New: each page now reports a content-reading confidence level
+* Improved: full content analysis support for pages built with Bricks and with Elementor's Atomic Editor
+* Improved: internal and external links, and images, are now analyzed on all Elementor pages
+* Improved: calls to action and Bricks headers/footers are now analyzed
+* Improved: archive pages built with Elementor's Atomic Editor are now analyzed
+* Improved: calls to action and images inside components and reusable templates are now detected
+* Improved: Elementor Pro forms are now included in content analysis
+* Improved: headings, paragraphs, links and buttons built with Elementor's Atomic Editor can now be edited by wp2ai
+* Improved: Bricks pages can now be edited by wp2ai, with the rest of the page kept exactly as built
+* Improved: scripts and embeds placed on an Elementor page stay exactly as they are when wp2ai edits another part of it
+* Fixed: nested accordions, icon lists, and headings using global widgets are now included in content analysis
+* Fixed: images used in Bricks layouts are now correctly recognized as in use
+* Fixed: accented and other special characters are now preserved correctly when applying content corrections
 
 = 0.6.132 =
 * Initial release.
