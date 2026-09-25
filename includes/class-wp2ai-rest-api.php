@@ -5855,7 +5855,7 @@ class WP2AI_REST_API
             fastcgi_finish_request();
         }
 
-        $result = $this->push_posts($posts, $connector_id, $connector_secret, self::POST_PUSH_TIMEOUT);
+        $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post', self::POST_PUSH_TIMEOUT);
 
         if (is_wp_error($result)) {
             // Records why a push that fails silently by design actually failed.
@@ -6863,7 +6863,8 @@ class WP2AI_REST_API
                 ), 200);
             }
 
-            $result = $this->push_posts($posts, $connector_id, $connector_secret);
+            // A targeted set, not a walk: the cron sync_post event lands here.
+            $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post');
 
             return new WP_REST_Response(array(
                 'triggered'     => true,
@@ -6895,7 +6896,9 @@ class WP2AI_REST_API
             ), 200);
         }
 
-        $result = $this->push_posts($posts, $connector_id, $connector_secret);
+        // Every page of the walk, first and continuation alike, is part of a
+        // full-site sync — sync_site, the app's refresh and the cron walk.
+        $result = $this->push_posts($posts, $connector_id, $connector_secret, 'site');
 
         return new WP_REST_Response(array(
             'triggered' => true,
@@ -7933,7 +7936,7 @@ class WP2AI_REST_API
             );
         }
 
-        return $this->push_posts(array($post), $connector_id, $connector_secret, null, $enqueue_seo_scrape);
+        return $this->push_posts(array($post), $connector_id, $connector_secret, 'post', null, $enqueue_seo_scrape);
     }
 
     /**
@@ -8002,6 +8005,14 @@ class WP2AI_REST_API
      * @param WP_Post[] $posts            Array of WP_Post objects.
      * @param string    $connector_id     Connector UUID.
      * @param string    $connector_secret Plain connector secret.
+     * @param string    $sync_scope       'site' for a batch of a full-site walk, 'post'
+     *                                    for a targeted push of one or a few posts.
+     *                                    Sent as-is: upsert_wp_posts stamps the site's
+     *                                    wp_connections.last_sync_at — its freshness
+     *                                    label and the 120s sync cooldown — only for
+     *                                    'site'. The per-post freshness is stamped
+     *                                    whatever the scope. No default on purpose:
+     *                                    every caller has to state which one it is.
      * @param int|null  $timeout          HTTP timeout in seconds. Null keeps the 25s
      *                                    default, sized for 25-post sync batches. The
      *                                    save_post path passes a much shorter value:
@@ -8015,7 +8026,7 @@ class WP2AI_REST_API
      *                                    post itself before its request ends.
      * @return true|WP_Error             true on success, WP_Error on failure.
      */
-    private function push_posts($posts, $connector_id, $connector_secret, $timeout = null, $enqueue_seo_scrape = true)
+    private function push_posts($posts, $connector_id, $connector_secret, $sync_scope, $timeout = null, $enqueue_seo_scrape = true)
     {
         if (empty($posts)) {
             return true;
@@ -8403,6 +8414,8 @@ class WP2AI_REST_API
                         'connector_id'          => $connector_id,
                         'connector_secret_hash' => $secret_hash,
                         'posts'                 => $posts_data,
+                        // 'site' | 'post' — see $sync_scope above.
+                        'sync_scope'            => $sync_scope,
                         // Default site language as a two-letter code, derived from the
                         // WordPress locale. Used as the reference language for the site
                         // when posts carry no per-post language of their own.

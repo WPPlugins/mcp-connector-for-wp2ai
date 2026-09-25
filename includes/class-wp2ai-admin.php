@@ -434,7 +434,7 @@ class WP2AI_Admin
                     <div>
                         <div class="wp2ai-hero-title"><?php echo esc_html__('The WordPress control center for the age of AI.', 'mcp-connector-for-wp2ai'); ?></div>
                         <p class="wp2ai-muted wp2ai-subheadline"><?php echo esc_html__('All your WordPress sites. One AI conversation. Everything under control.', 'mcp-connector-for-wp2ai'); ?></p>
-                        <p class="wp2ai-muted"><?php echo esc_html__('wp2ai synthesises all your WordPress data and gives your AI superpowers. Connect via the MCP protocol. Works with Claude, ChatGPT, Gemini, and any MCP-compatible tool.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <p class="wp2ai-muted"><?php echo esc_html__('wp2ai synthesises all your WordPress data and gives your AI superpowers. Connect via the MCP protocol. Works with ChatGPT, Claude, Gemini, and any MCP-compatible tool.', 'mcp-connector-for-wp2ai'); ?></p>
                         <p class="wp2ai-muted wp2ai-microcopy"><?php echo esc_html__('Up and running in 2 minutes. No technical setup required.', 'mcp-connector-for-wp2ai'); ?></p>
                     </div>
                 </div>

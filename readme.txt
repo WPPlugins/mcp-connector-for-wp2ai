@@ -4,7 +4,7 @@ Tags: ai, mcp, content, automation, seo
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.6.133
+Stable tag: 0.6.134
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -111,6 +111,9 @@ Uninstalling removes the connector credentials and the plugin options stored on 
 2. Once connected, with the plugin page confirming the link.
 
 == Changelog ==
+
+= 0.6.134 =
+* Improved: editing a page no longer delays the next full site sync
 
 = 0.6.133 =
 * New: each page now reports a content-reading confidence level
