@@ -7572,8 +7572,8 @@ class WP2AI_REST_API
         if ( class_exists( 'RankMath' ) ) {
             $settings['seo_plugin'] = 'rankmath';
 
-            // Read per-post-type templates from rank_math_titles option
-            $rm_opts = get_option( 'rank_math_titles' );
+            // Read per-post-type templates from rank-math-options-titles option
+            $rm_opts = get_option( 'rank-math-options-titles' );
             if ( is_array( $rm_opts ) ) {
                 if ( ! empty( $rm_opts['pt_post_title'] ) ) {
                     $settings['post_title_tpl'] = (string) $rm_opts['pt_post_title'];
@@ -7583,8 +7583,8 @@ class WP2AI_REST_API
                 }
             }
 
-            // Read the actual separator character from RankMath general settings
-            $rm_gen = get_option( 'rank_math_general_settings' );
+            // Read the actual separator character (Rank Math stores it with the titles settings)
+            $rm_gen = get_option( 'rank-math-options-titles' );
             if ( is_array( $rm_gen ) && ! empty( $rm_gen['title_separator'] ) ) {
                 $settings['title_separator'] = ' ' . (string) $rm_gen['title_separator'] . ' ';
             }
@@ -8089,11 +8089,12 @@ class WP2AI_REST_API
                 $title_meta_plain = !empty($seo_title_raw) && !preg_match('/%[^%]+%|#[a-z_]+/', $seo_title_raw);
                 $desc_meta_plain  = !empty($seo_desc_raw)  && !preg_match('/%[^%]+%|#[a-z_]+/', $seo_desc_raw);
 
-                // Detect active SEO plugin by checking known options (works in all contexts)
-                $seo_plugin_active = !empty(get_option('rank_math_titles'))
-                    || !empty(get_option('wpseo_titles'))
-                    || !empty(get_option('seopress_titles_option_name'))
-                    || !empty(get_option('aioseo_options'));
+                // Detect active SEO plugin with the same checks as get_seo_settings(),
+                // so both detections always agree on which plugin is active.
+                $seo_plugin_active = class_exists('RankMath')
+                    || defined('WPSEO_VERSION')
+                    || function_exists('seopress_init')
+                    || defined('AIOSEO_VERSION');
 
                 $is_template  = (bool) preg_match('/%[^%]+%|#[a-z_]+/', $seo_title_raw);
                 $was_template = $is_template;
@@ -8103,8 +8104,8 @@ class WP2AI_REST_API
 
                 // Try SEO plugin global templates via WP options (multiple known option/key formats)
                 if (empty($seo_title_raw)) {
-                    // Rank Math: option 'rank_math_titles', key 'pt_{type}_title'
-                    $rm_opts = get_option('rank_math_titles');
+                    // Rank Math: option 'rank-math-options-titles', key 'pt_{type}_title'
+                    $rm_opts = get_option('rank-math-options-titles');
                     if (is_array($rm_opts) && !empty($rm_opts["pt_{$post->post_type}_title"])) {
                         $seo_title_raw = (string) $rm_opts["pt_{$post->post_type}_title"];
                         $is_template   = true;
@@ -8131,7 +8132,7 @@ class WP2AI_REST_API
                 // and works regardless of which plugin is active or whether global templates are set.
                 if (empty($seo_title_raw)) {
                     $separator     = ' - ';
-                    $rm_general    = get_option('rank_math_general_settings');
+                    $rm_general    = get_option('rank-math-options-titles');
                     if (is_array($rm_general) && !empty($rm_general['title_separator'])) {
                         $sep_char  = (string) $rm_general['title_separator'];
                         $separator = ' ' . $sep_char . ' ';
@@ -8220,7 +8221,7 @@ class WP2AI_REST_API
                     'sc-colon'  => ':',  'sc-bullet' => '•',
                 );
 
-                $rm_gen = get_option('rank_math_general_settings');
+                $rm_gen = get_option('rank-math-options-titles');
                 if (is_array($rm_gen) && !empty($rm_gen['title_separator'])) {
                     $raw_sep = (string) $rm_gen['title_separator'];
                     // Normalise: icon code → character; raw character passes through.
@@ -8228,7 +8229,7 @@ class WP2AI_REST_API
                 } else {
                     // Try asking RankMath directly before falling back to Yoast.
                     if (class_exists('RankMath\\Helper') && method_exists('RankMath\\Helper', 'get_settings')) {
-                        $rm_sep = (string) \RankMath\Helper::get_settings('general/title_separator', '');
+                        $rm_sep = (string) \RankMath\Helper::get_settings('titles.title_separator', '');
                         if ($rm_sep !== '') {
                             $sep_fallback = isset($rm_sep_map[$rm_sep]) ? $rm_sep_map[$rm_sep] : $rm_sep;
                         }
@@ -8261,7 +8262,7 @@ class WP2AI_REST_API
                 // construct from post title + site name (covers archive/posts-page edge cases)
                 if (empty(trim($seo_title_raw))) {
                     $separator  = ' - ';
-                    $rm_general = get_option('rank_math_general_settings');
+                    $rm_general = get_option('rank-math-options-titles');
                     if (is_array($rm_general) && !empty($rm_general['title_separator'])) {
                         $separator = ' ' . $rm_general['title_separator'] . ' ';
                     }
