@@ -120,6 +120,48 @@ class WP2AI_REST_API
     const SYNC_WALK_STEP_HOOK = 'wp2ai_sync_walk_step';
 
     /**
+     * Option holding the outcome of the last full sync walk, written by
+     * finish_sync_walk() and shown on the plugin's admin page. Kept locally so the
+     * site owner sees why a sync failed without access to the wp2ai backend.
+     */
+    const LAST_SYNC_WALK_OPTION = 'wp2ai_last_sync_walk';
+
+    /**
+     * Characters of a failed loopback's response body kept in its error message.
+     *
+     * Long enough to reach the PHP exception name and message inside a WordPress
+     * fatal-error payload, and well under the 4000-character cap mark_event_done
+     * applies to error_message, even with the sync walk's own prefix added.
+     */
+    const LOOPBACK_ERROR_BODY_MAX = 2000;
+
+    /**
+     * Option where a /trigger-sync loopback records the PHP fatal error that ended
+     * it, for dispatch_loopback_sync() to read once the loopback has failed.
+     *
+     * WordPress only puts error_get_last() in its JSON fatal-error body while
+     * WP_DEBUG_DISPLAY is on (_wp_die_process_input()), which production sites
+     * commonly turn off, and not at all once headers are already sent. Recording
+     * it from the loopback itself is what makes type, file and line available
+     * whatever the site's debug settings. See arm_loopback_fatal_capture().
+     */
+    const LOOPBACK_FATAL_OPTION = 'wp2ai_loopback_fatal';
+
+    /**
+     * Header carrying the id that ties a recorded fatal to the loopback that
+     * dispatched it, so two overlapping loopbacks never read each other's error.
+     */
+    const LOOPBACK_ID_HEADER = 'X-WP2AI-Loopback-Id';
+
+    /**
+     * Loopback id armed for fatal capture in the current request, or '' when this
+     * request is not one of dispatch_loopback_sync()'s loopbacks.
+     *
+     * @var string
+     */
+    private $loopback_fatal_id = '';
+
+    /**
      * Posts per batch — the ceiling handle_trigger_sync() accepts.
      *
      * A 45-post batch was measured at 2-3s on webndev.io (2026-07-31).
@@ -6773,6 +6815,8 @@ class WP2AI_REST_API
      */
     public function handle_trigger_sync( $request )
     {
+        $this->arm_loopback_fatal_capture((string) $request->get_header(self::LOOPBACK_ID_HEADER));
+
         $connector_id     = (string) WP2AI_Storage::get('connector_id');
         $connector_secret = (string) WP2AI_Storage::get('connector_secret');
 
@@ -6890,6 +6934,8 @@ class WP2AI_REST_API
 
         if (empty($posts)) {
             // No more posts at this offset — Flutter knows sync is complete
+            $this->note_site_walk_batch($offset, $limit, 0);
+
             return new WP_REST_Response(array(
                 'triggered' => true,
                 'count'     => 0,
@@ -6899,6 +6945,10 @@ class WP2AI_REST_API
         // Every page of the walk, first and continuation alike, is part of a
         // full-site sync — sync_site, the app's refresh and the cron walk.
         $result = $this->push_posts($posts, $connector_id, $connector_secret, 'site');
+
+        if (!is_wp_error($result)) {
+            $this->note_site_walk_batch($offset, $limit, count($posts));
+        }
 
         return new WP_REST_Response(array(
             'triggered' => true,
@@ -6929,6 +6979,8 @@ class WP2AI_REST_API
      */
     private function dispatch_loopback_sync(array $body, $connector_secret, $timeout)
     {
+        $loopback_id = wp_generate_uuid4();
+
         $response = wp_remote_post(
             rest_url(self::NAMESPACE . '/trigger-sync'),
             array(
@@ -6942,15 +6994,19 @@ class WP2AI_REST_API
                     'Content-Type'  => 'application/json',
                     // The endpoint's own permission_callback, verify_connector_secret().
                     'Authorization' => 'Bearer ' . hash('sha256', $connector_secret),
+                    self::LOOPBACK_ID_HEADER => $loopback_id,
                 ),
                 'body'      => wp_json_encode($body),
             )
         );
 
         if (is_wp_error($response)) {
+            // A timeout can still have been ended by a fatal on the other side.
+            $fatal = $this->take_loopback_fatal($loopback_id);
             return new WP_Error(
                 'loopback_failed',
                 'Loopback to trigger-sync failed: ' . $response->get_error_message()
+                    . (null !== $fatal ? '; ' . $this->format_loopback_fatal($fatal) : '')
             );
         }
 
@@ -6960,15 +7016,18 @@ class WP2AI_REST_API
         if ($status < 200 || $status >= 300) {
             return new WP_Error(
                 'loopback_http_error',
-                sprintf('Loopback to trigger-sync returned HTTP %d: %s', $status, substr($raw, 0, 300))
+                sprintf('Loopback to trigger-sync returned HTTP %d: %s', $status, $this->describe_loopback_failure($raw, $loopback_id))
             );
         }
 
         $decoded = json_decode($raw, true);
         if (!is_array($decoded)) {
+            // Typically a fatal raised after a 200 was already sent: WordPress's
+            // handler stays silent once headers are out, so only the loopback's own
+            // record can name it.
             return new WP_Error(
                 'loopback_unreadable',
-                'Loopback to trigger-sync returned an unreadable body: ' . substr($raw, 0, 300)
+                'Loopback to trigger-sync returned an unreadable body: ' . $this->describe_loopback_failure($raw, $loopback_id)
             );
         }
 
@@ -6977,6 +7036,172 @@ class WP2AI_REST_API
         }
 
         return $decoded;
+    }
+
+    /**
+     * Describes why a loopback failed, naming the PHP fatal error whenever one is
+     * known so its file and line are always part of the message.
+     *
+     * Sources, most reliable first: the loopback's own record (see
+     * arm_loopback_fatal_capture()), then the data.error that WordPress's JSON
+     * fatal-error body carries while WP_DEBUG_DISPLAY is on. Only when neither
+     * names a fatal does the raw body stand in, cut to LOOPBACK_ERROR_BODY_MAX.
+     *
+     * @param string $raw         Response body of the loopback.
+     * @param string $loopback_id Id the loopback was dispatched with.
+     * @return string
+     */
+    private function describe_loopback_failure($raw, $loopback_id)
+    {
+        $fatal = $this->take_loopback_fatal($loopback_id);
+
+        if (null === $fatal) {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded) && isset($decoded['data']['error']) && is_array($decoded['data']['error'])) {
+                $fatal = $decoded['data']['error'];
+            }
+        }
+
+        if (null !== $fatal && !empty($fatal['file'])) {
+            return $this->format_loopback_fatal($fatal);
+        }
+
+        return substr($raw, 0, self::LOOPBACK_ERROR_BODY_MAX);
+    }
+
+    /**
+     * Formats an error_get_last()-shaped array. File and line come before the
+     * message, and only the message is cut, so they survive any message length.
+     *
+     * @param array $fatal Keys type, message, file, line.
+     * @return string
+     */
+    private function format_loopback_fatal(array $fatal)
+    {
+        return sprintf(
+            'PHP fatal error (type %d) in %s:%d: %s',
+            isset($fatal['type']) ? (int) $fatal['type'] : 0,
+            isset($fatal['file']) ? (string) $fatal['file'] : '',
+            isset($fatal['line']) ? (int) $fatal['line'] : 0,
+            substr(isset($fatal['message']) ? (string) $fatal['message'] : '', 0, self::LOOPBACK_ERROR_BODY_MAX)
+        );
+    }
+
+    /**
+     * Returns and clears the fatal error recorded by the loopback with this id,
+     * or null when that loopback recorded none.
+     *
+     * The option was written by another PHP process, so this request's runtime
+     * cache — including a 'notoptions' entry left by an earlier miss in the same
+     * cron run — is dropped for it before reading.
+     *
+     * @param string $loopback_id
+     * @return array|null
+     */
+    private function take_loopback_fatal($loopback_id)
+    {
+        wp_cache_delete(self::LOOPBACK_FATAL_OPTION, 'options');
+        $notoptions = wp_cache_get('notoptions', 'options');
+        if (is_array($notoptions) && isset($notoptions[self::LOOPBACK_FATAL_OPTION])) {
+            unset($notoptions[self::LOOPBACK_FATAL_OPTION]);
+            wp_cache_set('notoptions', $notoptions, 'options');
+        }
+
+        $stored = get_option(self::LOOPBACK_FATAL_OPTION);
+
+        if (!is_array($stored) || !isset($stored['loopback_id']) || !hash_equals((string) $stored['loopback_id'], (string) $loopback_id)) {
+            return null;
+        }
+
+        delete_option(self::LOOPBACK_FATAL_OPTION);
+
+        return $stored;
+    }
+
+    /**
+     * Arms fatal-error capture for this /trigger-sync request, when it is one of
+     * dispatch_loopback_sync()'s loopbacks. Other callers send no id and are left
+     * untouched.
+     *
+     * Two hooks, because WordPress's own shutdown handler is registered before any
+     * plugin loads and ends in wp_die(), whose exit stops every shutdown function
+     * registered after it:
+     * - wp_php_error_args fires inside that handler, before wp_die(), with the
+     *   error_get_last() array — the path taken whenever WordPress renders its
+     *   error page.
+     * - A shutdown function of our own covers the cases where that handler does
+     *   not render and therefore does not exit: headers already sent, a
+     *   php-error.php drop-in, maintenance mode.
+     *
+     * @param string $loopback_id Value of the LOOPBACK_ID_HEADER request header.
+     * @return void
+     */
+    private function arm_loopback_fatal_capture($loopback_id)
+    {
+        if (!wp_is_uuid($loopback_id, 4)) {
+            return;
+        }
+
+        $this->loopback_fatal_id = $loopback_id;
+
+        add_filter('wp_php_error_args', array($this, 'capture_loopback_fatal_from_handler'), 10, 2);
+        register_shutdown_function(array($this, 'capture_loopback_fatal_on_shutdown'));
+    }
+
+    /**
+     * wp_php_error_args callback: records the fatal, leaves the arguments as they are.
+     *
+     * @param array $args  wp_die() arguments.
+     * @param array $error error_get_last() array.
+     * @return array
+     */
+    public function capture_loopback_fatal_from_handler($args, $error)
+    {
+        $this->store_loopback_fatal($error);
+        return $args;
+    }
+
+    /**
+     * Shutdown callback: records the last error when it is one of the fatal types
+     * WordPress's own handler reacts to.
+     *
+     * @return void
+     */
+    public function capture_loopback_fatal_on_shutdown()
+    {
+        $error = error_get_last();
+        $fatal_types = array(E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR);
+
+        if (is_array($error) && isset($error['type']) && in_array((int) $error['type'], $fatal_types, true)) {
+            $this->store_loopback_fatal($error);
+        }
+    }
+
+    /**
+     * Writes the fatal under the armed loopback id, once per request.
+     *
+     * @param mixed $error error_get_last() array.
+     * @return void
+     */
+    private function store_loopback_fatal($error)
+    {
+        if ('' === $this->loopback_fatal_id || !is_array($error)) {
+            return;
+        }
+
+        update_option(
+            self::LOOPBACK_FATAL_OPTION,
+            array(
+                'loopback_id' => $this->loopback_fatal_id,
+                'type'        => isset($error['type']) ? (int) $error['type'] : 0,
+                'message'     => isset($error['message']) ? (string) $error['message'] : '',
+                'file'        => isset($error['file']) ? (string) $error['file'] : '',
+                'line'        => isset($error['line']) ? (int) $error['line'] : 0,
+            ),
+            false
+        );
+
+        $this->loopback_fatal_id = '';
     }
 
     // ─── Full-site sync walk ─────────────────────────────────────────────────
@@ -7301,6 +7526,14 @@ class WP2AI_REST_API
         delete_option(self::SYNC_WALK_OPTION);
         wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
 
+        $this->record_last_sync_walk(
+            $success,
+            $error_message,
+            isset($state['total']) ? (int) $state['total'] : 0,
+            isset($state['batches']) ? (int) $state['batches'] : 0,
+            isset($state['started_at']) ? (int) $state['started_at'] : 0
+        );
+
         $this->mark_event_done(
             (string) $state['event_id'],
             $success,
@@ -7319,6 +7552,65 @@ class WP2AI_REST_API
         if (! wp_next_scheduled('wp2ai_scrape_seo_immediate')) {
             wp_schedule_single_event(time(), 'wp2ai_scrape_seo_immediate');
         }
+    }
+
+    /**
+     * Writes the outcome shown by the admin page's "Last full sync" panel.
+     *
+     * Two writers: finish_sync_walk(), for every walk the cron path concludes, and
+     * note_site_walk_batch(), for the last batch of a walk a client drives itself.
+     *
+     * @param bool   $success       Whether the site was fully walked.
+     * @param string $error_message Reason, when it was not.
+     * @param int    $total         Posts synced.
+     * @param int    $batches       Batches requested, the end-of-site probe included.
+     * @param int    $started_at    Unix time the walk started, 0 when unknown.
+     * @return void
+     */
+    private function record_last_sync_walk($success, $error_message, $total, $batches, $started_at)
+    {
+        update_option(
+            self::LAST_SYNC_WALK_OPTION,
+            array(
+                'success'     => (bool) $success,
+                'error'       => (string) $error_message,
+                'total'       => (int) $total,
+                'batches'     => (int) $batches,
+                'started_at'  => (int) $started_at,
+                'finished_at' => time(),
+            ),
+            false
+        );
+    }
+
+    /**
+     * Records a site walk as completed when the batch just served is its last one.
+     *
+     * Covers the walks a client drives itself — the app's refresh, wp2ai-mcp's
+     * sync_site — which never reach finish_sync_walk(). The end-of-walk signal is
+     * the one run_sync_walk_step() uses: a batch shorter than the limit asked for,
+     * the empty end-of-site probe included. Only called once the batch was pushed
+     * without error.
+     *
+     * Success only, deliberately. A client that stops mid-site simply stops calling,
+     * and nothing here can tell that apart from a walk still in progress, so failure
+     * is reported by the cron path alone.
+     *
+     * Totals assume the client walked from offset 0 with a constant limit, which is
+     * what every caller does. The start time is not known on this path.
+     *
+     * @param int $offset Offset of the batch served.
+     * @param int $limit  Limit the batch was asked for.
+     * @param int $count  Posts in the batch.
+     * @return void
+     */
+    private function note_site_walk_batch($offset, $limit, $count)
+    {
+        if ($count >= $limit) {
+            return;
+        }
+
+        $this->record_last_sync_walk(true, '', $offset + $count, intdiv($offset, $limit) + 1, 0);
     }
 
     /**

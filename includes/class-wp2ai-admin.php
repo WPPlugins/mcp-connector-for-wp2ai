@@ -422,6 +422,7 @@ class WP2AI_Admin
         $is_connected = ! empty($options['connector_id']);
         $connect_url = $this->build_connect_start_url();
         $dashboard_url = $this->get_dashboard_url();
+        $last_sync = get_option(WP2AI_REST_API::LAST_SYNC_WALK_OPTION);
         ?>
         <div class="wrap wp2ai-wrap">
             <h1 class="screen-reader-text"><?php echo esc_html__('wp2ai', 'mcp-connector-for-wp2ai'); ?></h1>
@@ -432,7 +433,7 @@ class WP2AI_Admin
                 <div class="wp2ai-card wp2ai-hero">
                     <img class="wp2ai-hero-logo" src="<?php echo esc_url(WP2AI_CONNECTOR_URL . 'assets/wp2ai-logo-name.png'); ?>" alt="wp2ai" />
                     <div>
-                        <div class="wp2ai-hero-title"><?php echo esc_html__('The WordPress control center for the age of AI.', 'mcp-connector-for-wp2ai'); ?></div>
+                        <div class="wp2ai-hero-title"><?php echo esc_html__('The WordPress control center for the age of AI', 'mcp-connector-for-wp2ai'); ?></div>
                         <p class="wp2ai-muted wp2ai-subheadline"><?php echo esc_html__('All your WordPress sites. One AI conversation. Everything under control.', 'mcp-connector-for-wp2ai'); ?></p>
                         <p class="wp2ai-muted"><?php echo esc_html__('wp2ai synthesises all your WordPress data and gives your AI superpowers. Connect via the MCP protocol. Works with ChatGPT, Claude, Gemini, and any MCP-compatible tool.', 'mcp-connector-for-wp2ai'); ?></p>
                         <p class="wp2ai-muted wp2ai-microcopy"><?php echo esc_html__('Up and running in 2 minutes. No technical setup required.', 'mcp-connector-for-wp2ai'); ?></p>
@@ -473,6 +474,32 @@ class WP2AI_Admin
                         </div>
                     </div>
                 </div>
+
+                <?php if ($is_connected || is_array($last_sync)) : ?>
+                    <div class="wp2ai-card">
+                        <h2 style="margin:0 0 10px;"><?php echo esc_html__('Last full sync', 'mcp-connector-for-wp2ai'); ?></h2>
+                        <?php if (! is_array($last_sync) || empty($last_sync['finished_at'])) : ?>
+                            <p class="wp2ai-muted"><?php echo esc_html__('No full sync has finished on this site yet.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <?php else : ?>
+                            <div class="wp2ai-status-chip <?php echo ! empty($last_sync['success']) ? 'is-connected' : 'is-failed'; ?>">
+                                <span><?php echo esc_html(! empty($last_sync['success']) ? __('Completed', 'mcp-connector-for-wp2ai') : __('Failed', 'mcp-connector-for-wp2ai')); ?></span>
+                            </div>
+                            <p class="wp2ai-help">
+                                <?php
+                                echo esc_html(sprintf(
+                                    /* translators: 1: date and time the sync finished, 2: number of posts synced */
+                                    __('Finished on %1$s — %2$d posts synced.', 'mcp-connector-for-wp2ai'),
+                                    wp_date(get_option('date_format') . ' ' . get_option('time_format'), (int) $last_sync['finished_at']),
+                                    isset($last_sync['total']) ? (int) $last_sync['total'] : 0
+                                ));
+                                ?>
+                            </p>
+                            <?php if (empty($last_sync['success']) && ! empty($last_sync['error'])) : ?>
+                                <pre class="wp2ai-diagnostic"><?php echo esc_html((string) $last_sync['error']); ?></pre>
+                            <?php endif; ?>
+                        <?php endif; ?>
+                    </div>
+                <?php endif; ?>
 
                 <div class="wp2ai-card">
                     <h2><?php echo esc_html__('How it works', 'mcp-connector-for-wp2ai'); ?></h2>

@@ -14,6 +14,8 @@ if (! defined('WP_UNINSTALL_PLUGIN')) {
 delete_option('wp2ai_connector_options');
 delete_option('wp2ai_sync_walk');
 delete_option('wp2ai_seo_scrape_queue');
+delete_option('wp2ai_loopback_fatal');
+delete_option('wp2ai_last_sync_walk');
 delete_transient('wp2ai_admin_notice');
 
 // Both one-shot hooks can be scheduled when the plugin is removed — a walk in
