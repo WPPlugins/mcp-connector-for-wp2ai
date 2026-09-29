@@ -4,7 +4,7 @@ Tags: ai, mcp, content, automation, seo
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.6.136
+Stable tag: 0.6.137
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -23,6 +23,11 @@ wp2ai gives your AI assistant real superpowers on WordPress. Connect ChatGPT, Cl
 * Track the health score of each article across up to 4 categories: structure, completeness, quality and SEO
 * Set protection rules per site: draft-only publishing, daily action limits, deletion blocking
 * Work as a team across multiple sites, with rights per user and per site
+
+= Compatibility =
+
+* Page builders and editors: Gutenberg, Classic Editor, Elementor (including the Atomic Editor) and Bricks
+* SEO plugins: Yoast SEO, Rank Math, SEOPress and All in One SEO
 
 = What the plugin does =
 
@@ -53,8 +58,9 @@ The plugin calls the wp2ai API, at https://api.wp2ai.app/functions/v1. It is con
 
 * When you connect the site. Sends the pairing code and pairing state returned by app.wp2ai.io, your site name, your WordPress version and the plugin version, in order to finalize pairing and obtain connector credentials.
 * When a post is created, updated or deleted. Sends the connector identifier, a SHA-256 hash of the connector secret, the post ID and the event type, so the service knows the post needs to be re-read.
-* When content is synced. Sends, for each post in scope: post ID, title, slug, excerpt, the post content in both raw and plain-text form, a SHA-256 hash of that content, post status, post type, editor type, detected language, SEO title and description with their source, publication and modification dates, featured image ID and alt text, and structural flags (presence of media, of a call to action, category counts, internal link statuses).
-* When the plugin polls for pending work. Sends the connector identifier and secret hash to retrieve the actions the service wants applied, and reports back whether each action succeeded or failed.
+* When content is synced. Sends, with the connector identifier and secret hash, the content of each post in scope (text, title, slug, excerpt), its metadata (ID, status, type, dates, language, featured image, SEO title and description), and structural information used for analysis and targeted edits. Also sends the site's settings needed by the service: SEO plugin settings and related WordPress settings, site name, language and icon, and the plugin and WordPress versions. If an SEO plugin cannot be read, a technical error report is added (SEO plugin name and version, affected posts and field, error details), cleaned of the affected post's title and slug, email addresses and absolute server paths.
+* When published pages are read. Sends, with the connector identifier and secret hash, the SEO title, meta description, canonical URL and robots directives found on each published page.
+* When the plugin polls for pending work. Sends the connector identifier and secret hash to retrieve the actions the service wants applied, and reports back whether each action succeeded or failed, with any error message, and the plugin and WordPress versions.
 * When you disconnect the site. Sends the connector identifier and secret hash so the service can revoke the connection.
 
 No visitor data, no site user accounts and no administrator email addresses are sent.
@@ -111,6 +117,11 @@ Uninstalling removes the connector credentials and the plugin options stored on 
 2. Once connected, with the plugin page confirming the link.
 
 == Changelog ==
+
+= 0.6.137 =
+* Improved: full compatibility with Yoast SEO, Rank Math, SEOPress and All in One SEO, SEO titles, descriptions and title separators match what each page displays
+* Improved: drafts get the same SEO titles and descriptions as published content
+* Improved: after a temporary interruption of the connection between the site and wp2ai, sync, change notifications and plugin disconnection resume automatically
 
 = 0.6.136 =
 * New: the plugin page shows the date and any error from the last full sync

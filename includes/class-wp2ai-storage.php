@@ -282,6 +282,26 @@ class WP2AI_Storage
     }
 
     /**
+     * Option holding a revocation wp2ai has not confirmed yet: connector_id,
+     * connector_secret_hash, attempts, next_at, last_error, requested_at. The
+     * plain secret is never kept there.
+     */
+    const PENDING_REVOCATION_OPTION = 'wp2ai_pending_revocation';
+
+    /**
+     * Option set when a revocation was given up after REVOCATION_MAX_ATTEMPTS:
+     * connector_id, given_up_at, last_error. Shown on the plugin page until the
+     * site is connected again.
+     */
+    const UNCONFIRMED_REVOCATION_OPTION = 'wp2ai_revocation_unconfirmed';
+
+    /**
+     * Attempts, the first one included, before a revocation is given up.
+     * Retries are spaced 5, 10, 20, 40, then 60 min: about 4 hours in all.
+     */
+    const REVOCATION_MAX_ATTEMPTS = 8;
+
+    /**
      * Resets connection and pairing state.
      *
      * @return void

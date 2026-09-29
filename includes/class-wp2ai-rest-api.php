@@ -127,6 +127,19 @@ class WP2AI_REST_API
     const LAST_SYNC_WALK_OPTION = 'wp2ai_last_sync_walk';
 
     /**
+     * Posts left out, with their cause, by the walk a client drives itself
+     * (note_site_walk_batch()), from its first batch to its last.
+     */
+    const CLIENT_WALK_UNSENT_OPTION = 'wp2ai_client_walk_unsent';
+
+    /**
+     * Posts left out a walk keeps with their cause for its report; beyond,
+     * they are only counted. Their causes then fill most of the 4000
+     * characters mark_event_done keeps.
+     */
+    const SYNC_UNSENT_KEEP = 50;
+
+    /**
      * Characters of a failed loopback's response body kept in its error message.
      *
      * Long enough to reach the PHP exception name and message inside a WordPress
@@ -217,6 +230,13 @@ class WP2AI_REST_API
     const SYNC_WALK_MAX_BATCHES = 400;
 
     /**
+     * Refusals in a row of the same batch by the wp2ai API, worth retrying
+     * (5xx, 429, transport), after which a walk ends as failed. Retries are
+     * spaced by api_retry_delay(): 5, 10, 20 min.
+     */
+    const SYNC_WALK_API_MAX_RETRIES = 3;
+
+    /**
      * Seconds without progress after which the poll takes an in-progress walk over.
      *
      * Covers the case where a scheduled step never fired: the walk is picked up on
@@ -271,6 +291,13 @@ class WP2AI_REST_API
      * @var bool
      */
     private static $push_shutdown_hooked = false;
+
+    /**
+     * Whether the post change queue's 'shutdown' flusher is registered this request.
+     *
+     * @var bool
+     */
+    private static $post_change_shutdown_hooked = false;
 
     /**
      * Elementor control names that are technical inputs, never editorial text.
@@ -5854,6 +5881,32 @@ class WP2AI_REST_API
         $post_ids = array_keys(self::$pending_push_ids);
         self::$pending_push_ids = array();
 
+        try {
+            $this->flush_post_pushes($post_ids);
+        } catch (\Throwable $e) {
+            $this->log_entry_point_failure('save_post push', $e);
+            // The in-memory list is already empty: keep the posts for the
+            // next poll's retry, as for a refused push, if that can be written.
+            try {
+                $this->keep_failed_post_pushes($post_ids);
+            } catch (\Throwable $e2) {
+                $this->log_entry_point_failure('save_post push retry list', $e2);
+            }
+        }
+    }
+
+    /**
+     * The work of flush_pending_post_pushes(), which guards it.
+     *
+     * Cron and shutdown entry point: everything it runs reads options and
+     * other state through filters any plugin can hook. A throw that nothing
+     * below turned into an error is logged here, never left uncaught.
+     *
+     * @param int[] $post_ids Posts saved during this request.
+     * @return void
+     */
+    private function flush_post_pushes(array $post_ids)
+    {
         $connector_id     = (string) WP2AI_Storage::get('connector_id');
         $connector_secret = (string) WP2AI_Storage::get('connector_secret');
 
@@ -5900,14 +5953,141 @@ class WP2AI_REST_API
         $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post', self::POST_PUSH_TIMEOUT);
 
         if (is_wp_error($result)) {
-            // Records why a push that fails silently by design actually failed.
+            // Records why a push that fails silently by design actually failed,
+            // and keeps the posts for retry_failed_post_pushes(): the in-memory
+            // list above is already empty, and the next full sync may be far.
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic, not debug code; see the comment above.
             error_log(sprintf(
-                'wp2ai: save_post push failed for post IDs %s — %s',
+                'wp2ai: save_post push failed for post IDs %s — %s. Kept for a retry by the next poll.',
                 implode(', ', wp_list_pluck($posts, 'ID')),
                 $result->get_error_message()
             ));
+            $this->keep_failed_post_pushes(wp_list_pluck($posts, 'ID'));
         }
+    }
+
+    /**
+     * Logs a throw that reached a cron or shutdown entry point.
+     *
+     * @param string     $what Which entry point.
+     * @param \Throwable $e    What was thrown.
+     * @return void
+     */
+    private function log_entry_point_failure($what, $e)
+    {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf('wp2ai: %s stopped — %s: %s in %s:%d. Its state is kept for the next run.', $what, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+    }
+
+    /**
+     * Adds post IDs whose push was refused to the retry list, with no attempt
+     * counted yet: a first retry happens on the next poll.
+     *
+     * @param int[] $post_ids Post IDs.
+     * @return void
+     */
+    private function keep_failed_post_pushes(array $post_ids)
+    {
+        $state = (array) get_option(self::POST_PUSH_RETRY_OPTION, array());
+        $ids   = isset($state['ids']) ? (array) $state['ids'] : array();
+        foreach ($post_ids as $id) {
+            if (!isset($ids[(int) $id])) {
+                $ids[(int) $id] = 0;
+            }
+        }
+        $state['ids'] = $ids;
+        if (!isset($state['next_at'])) {
+            $state['next_at'] = 0;
+        }
+        update_option(self::POST_PUSH_RETRY_OPTION, $state, false);
+    }
+
+    /**
+     * Pushes again the posts whose save_post push was refused (POST_PUSH_RETRY_OPTION),
+     * up to 25 per poll.
+     *
+     * A post leaves the list only when upsert_wp_posts confirmed it with a 2xx,
+     * or when it no longer is published content, which the sync does not index.
+     * A refusal counts one attempt for each post of the request and holds the
+     * list back for api_retry_delay() — 5 min, doubling, at most 1 h; a post
+     * refused SEO_SCRAPE_MAX_ATTEMPTS times is dropped, logged: the next full
+     * sync, or its next edit, pushes it again.
+     *
+     * @param string $connector_id     Connector UUID.
+     * @param string $connector_secret Plain connector secret.
+     * @return void
+     */
+    private function retry_failed_post_pushes($connector_id, $connector_secret)
+    {
+        $state = (array) get_option(self::POST_PUSH_RETRY_OPTION, array());
+        if (empty($state['ids']) || (!empty($state['next_at']) && time() < (int) $state['next_at'])) {
+            return;
+        }
+
+        $ids   = (array) $state['ids'];
+        $posts = array();
+        foreach (array_slice(array_keys($ids), 0, 25) as $id) {
+            $post = get_post((int) $id);
+            if (!$post || 'publish' !== $post->post_status) {
+                unset($ids[$id]);
+                continue;
+            }
+            $posts[] = $post;
+        }
+
+        if (empty($posts)) {
+            $this->save_post_push_retry_state($ids, 0);
+            return;
+        }
+
+        $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post', self::POST_PUSH_TIMEOUT);
+        if (!is_wp_error($result)) {
+            foreach ($posts as $post) {
+                unset($ids[(int) $post->ID]);
+            }
+            $this->save_post_push_retry_state($ids, 0);
+            return;
+        }
+
+        $dropped = array();
+        $max     = 0;
+        foreach ($posts as $post) {
+            $id       = (int) $post->ID;
+            $ids[$id] = (int) $ids[$id] + 1;
+            if ($ids[$id] >= self::SEO_SCRAPE_MAX_ATTEMPTS) {
+                $dropped[] = $id;
+                unset($ids[$id]);
+            } else {
+                $max = max($max, $ids[$id]);
+            }
+        }
+        $delay = $this->api_retry_delay(max(1, $max));
+        $this->save_post_push_retry_state($ids, empty($ids) ? 0 : time() + $delay);
+
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf(
+            'wp2ai: retried push of post IDs %s refused again — %s.%s%s',
+            implode(', ', wp_list_pluck($posts, 'ID')),
+            $result->get_error_message(),
+            empty($ids) ? '' : sprintf(' Next try in %ds.', $delay),
+            empty($dropped) ? '' : sprintf(' Dropped after %d attempts: %s; the next full sync pushes them again.', self::SEO_SCRAPE_MAX_ATTEMPTS, implode(', ', $dropped))
+        ));
+    }
+
+    /**
+     * Writes the retry list, or deletes the option once it is empty.
+     *
+     * @param array $ids     Post ID => failed attempts.
+     * @param int   $next_at Unix time before which no retry is made.
+     * @return void
+     */
+    private function save_post_push_retry_state(array $ids, $next_at)
+    {
+        if (empty($ids)) {
+            delete_option(self::POST_PUSH_RETRY_OPTION);
+            return;
+        }
+        update_option(self::POST_PUSH_RETRY_OPTION, array('ids' => $ids, 'next_at' => (int) $next_at), false);
     }
 
     /**
@@ -5931,38 +6111,211 @@ class WP2AI_REST_API
             return;
         }
 
-        $this->notify_supabase_post_change($post_id, 'deleted', $connector_id, $connector_secret);
+        $this->queue_post_change_notification($post_id, 'deleted');
     }
 
     /**
-     * Calls the Supabase notify_post_change Edge Function.
+     * Retries a revocation wp2ai did not confirm at disconnection
+     * (WP2AI_Storage::PENDING_REVOCATION_OPTION), once its delay is over —
+     * never faster than the 5-min poll.
      *
-     * @param int    $post_id      WordPress post ID.
-     * @param string $event_type   'created' | 'updated' | 'deleted'
-     * @param string $connector_id Connector UUID.
-     * @param string $secret       Plain connector secret.
+     * Confirmed: the kept id and secret hash are deleted, and it is logged.
+     * Refused: the attempt is counted, logged, and the next one waits
+     * api_retry_delay() (5 min, doubling, at most 1 h). At
+     * REVOCATION_MAX_ATTEMPTS they are deleted too, logged, and the plugin page
+     * tells the admin to remove the site from their wp2ai account
+     * (UNCONFIRMED_REVOCATION_OPTION).
      *
      * @return void
      */
-    private function notify_supabase_post_change($post_id, $event_type, $connector_id, $secret)
+    private function retry_pending_revocation()
     {
-        $payload = array(
-            'connector_id'         => $connector_id,
-            'connector_secret_hash'=> hash('sha256', $secret),
-            'post_id'              => $post_id,
-            'event_type'           => $event_type,
-        );
+        $pending = get_option(WP2AI_Storage::PENDING_REVOCATION_OPTION);
+        if (!is_array($pending) || empty($pending['connector_id']) || empty($pending['connector_secret_hash'])) {
+            return;
+        }
+        if (!empty($pending['next_at']) && time() < (int) $pending['next_at']) {
+            return;
+        }
 
-        // Fire and forget — use blocking=false to avoid delaying the WP save
-        wp_remote_post(
-            trailingslashit(WP2AI_API_BASE_URL) . 'notify_post_change',
-            array(
-                'timeout'   => 1,   // non-blocking — fail fast
-                'blocking'  => false,
-                'headers'   => array('Content-Type' => 'application/json'),
-                'body'      => wp_json_encode($payload),
-            )
-        );
+        $api    = new WP2AI_API();
+        $result = $api->notify_disconnect((string) $pending['connector_id'], (string) $pending['connector_secret_hash']);
+
+        if (true === $result) {
+            delete_option(WP2AI_Storage::PENDING_REVOCATION_OPTION);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: wp2ai confirmed the revocation of connector %s at attempt %d; its id and secret hash are deleted.',
+                $pending['connector_id'],
+                (int) $pending['attempts'] + 1
+            ));
+            return;
+        }
+
+        $attempts = (int) $pending['attempts'] + 1;
+        $error    = $result->get_error_message();
+
+        if ($attempts >= WP2AI_Storage::REVOCATION_MAX_ATTEMPTS) {
+            delete_option(WP2AI_Storage::PENDING_REVOCATION_OPTION);
+            update_option(WP2AI_Storage::UNCONFIRMED_REVOCATION_OPTION, array(
+                'connector_id' => (string) $pending['connector_id'],
+                'given_up_at'  => time(),
+                'last_error'   => $error,
+            ), false);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: revocation of connector %s never confirmed by wp2ai after %d attempts, last: %s. Its id and secret hash are deleted; the plugin page asks the admin to remove the site from their wp2ai account.',
+                $pending['connector_id'],
+                $attempts,
+                $error
+            ));
+            return;
+        }
+
+        $delay               = $this->api_retry_delay($attempts);
+        $pending['attempts']   = $attempts;
+        $pending['next_at']    = time() + $delay;
+        $pending['last_error'] = $error;
+        update_option(WP2AI_Storage::PENDING_REVOCATION_OPTION, $pending, false);
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf(
+            'wp2ai: revocation of connector %s refused again — %s. Attempt %d of %d, next in %ds.',
+            $pending['connector_id'],
+            $error,
+            $attempts,
+            WP2AI_Storage::REVOCATION_MAX_ATTEMPTS,
+            $delay
+        ));
+    }
+
+    /**
+     * Queues a post change for notify_post_change, and sends the queue at the end
+     * of the request (flush_post_change_notifications()).
+     *
+     * Persistent (POST_CHANGE_QUEUE_OPTION): a notification leaves the queue only
+     * when the server confirmed it, whichever request sends it — this one, at
+     * shutdown, or a later poll.
+     *
+     * @param int    $post_id    WordPress post ID.
+     * @param string $event_type 'created' | 'updated' | 'deleted'.
+     * @return void
+     */
+    private function queue_post_change_notification($post_id, $event_type)
+    {
+        $queue = (array) get_option(self::POST_CHANGE_QUEUE_OPTION, array());
+        $items = isset($queue['items']) ? (array) $queue['items'] : array();
+        $key   = (int) $post_id . ':' . $event_type;
+        if (!isset($items[$key])) {
+            $items[$key] = array('post_id' => (int) $post_id, 'event_type' => $event_type, 'attempts' => 0);
+        }
+        update_option(self::POST_CHANGE_QUEUE_OPTION, array(
+            'items'   => $items,
+            'next_at' => isset($queue['next_at']) ? (int) $queue['next_at'] : 0,
+        ), false);
+
+        if (!self::$post_change_shutdown_hooked) {
+            self::$post_change_shutdown_hooked = true;
+            add_action('shutdown', array($this, 'flush_post_change_notifications_at_shutdown'), PHP_INT_MAX);
+        }
+    }
+
+    /**
+     * Shutdown flush of the post change queue: hands the response back to the
+     * browser first when the SAPI allows it (PHP-FPM), as the post push does.
+     *
+     * @return void
+     */
+    public function flush_post_change_notifications_at_shutdown()
+    {
+        $connector_id     = (string) WP2AI_Storage::get('connector_id');
+        $connector_secret = (string) WP2AI_Storage::get('connector_secret');
+        if (empty($connector_id) || empty($connector_secret)) {
+            return;
+        }
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        }
+        $this->flush_post_change_notifications($connector_id, $connector_secret);
+    }
+
+    /**
+     * Sends queued post changes to notify_post_change, up to 25 per run.
+     *
+     * Blocking, 5 s each: a notification leaves the queue on a 2xx only. The
+     * first refusal of a run stops it — the server is down, the rest would fail
+     * too — counts an attempt for that notification, is logged, and holds the
+     * queue back for api_retry_delay() (5 min, doubling, at most 1 h); every
+     * poll tries again. After SEO_SCRAPE_MAX_ATTEMPTS refusals a notification
+     * is dropped, logged: the next full sync removes the post from wp2ai.
+     *
+     * @param string $connector_id     Connector UUID.
+     * @param string $connector_secret Plain connector secret.
+     * @return void
+     */
+    private function flush_post_change_notifications($connector_id, $connector_secret)
+    {
+        $queue = (array) get_option(self::POST_CHANGE_QUEUE_OPTION, array());
+        $items = isset($queue['items']) ? (array) $queue['items'] : array();
+        if (empty($items) || (!empty($queue['next_at']) && time() < (int) $queue['next_at'])) {
+            return;
+        }
+
+        $next_at = 0;
+        foreach (array_slice($items, 0, 25, true) as $key => $item) {
+            $response = wp_remote_post(
+                trailingslashit(WP2AI_API_BASE_URL) . 'notify_post_change',
+                array(
+                    'timeout'  => 5,
+                    'blocking' => true,
+                    'headers'  => array('Content-Type' => 'application/json'),
+                    'body'     => wp_json_encode(array(
+                        'connector_id'          => $connector_id,
+                        'connector_secret_hash' => hash('sha256', $connector_secret),
+                        'post_id'               => (int) $item['post_id'],
+                        'event_type'            => $item['event_type'],
+                    )),
+                )
+            );
+
+            $failure = $this->api_response_failure($response);
+            if (null === $failure) {
+                unset($items[$key]);
+                continue;
+            }
+
+            $items[$key]['attempts'] = (int) $item['attempts'] + 1;
+            if ($items[$key]['attempts'] >= self::SEO_SCRAPE_MAX_ATTEMPTS) {
+                unset($items[$key]);
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf(
+                    'wp2ai: notify_post_change (%s, post %d) refused %d times — %s. Given up; the next full sync reconciles the post.',
+                    $item['event_type'],
+                    (int) $item['post_id'],
+                    self::SEO_SCRAPE_MAX_ATTEMPTS,
+                    $this->describe_api_failure($failure)
+                ));
+            } else {
+                $delay   = $this->api_retry_delay($items[$key]['attempts']);
+                $next_at = time() + $delay;
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf(
+                    'wp2ai: notify_post_change (%s, post %d) refused — %s. Kept, attempt %d of %d, next try in %ds.',
+                    $item['event_type'],
+                    (int) $item['post_id'],
+                    $this->describe_api_failure($failure),
+                    $items[$key]['attempts'],
+                    self::SEO_SCRAPE_MAX_ATTEMPTS,
+                    $delay
+                ));
+            }
+            break;
+        }
+
+        if (empty($items)) {
+            delete_option(self::POST_CHANGE_QUEUE_OPTION);
+            return;
+        }
+        update_option(self::POST_CHANGE_QUEUE_OPTION, array('items' => $items, 'next_at' => $next_at), false);
     }
 
     // ─── WP Cron: poll pending events ────────────────────────────────────────
@@ -6882,13 +7235,28 @@ class WP2AI_REST_API
         }
 
         if (!empty($requested_ids)) {
-            $posts = get_posts(array(
-                'post_type'   => array('post', 'page'),
-                'post_status' => array('publish', 'draft', 'trash', 'future', 'private', 'pending'),
-                'post__in'    => $requested_ids,
-                'numberposts' => count($requested_ids),
-                'orderby'     => 'post__in',
-            ));
+            // WP_Query runs filters any plugin can hook (pre_get_posts,
+            // posts_clauses...): a query that throws reads none of the posts,
+            // each reported unreadable.
+            try {
+                $posts = get_posts(array(
+                    'post_type'   => array('post', 'page'),
+                    'post_status' => array('publish', 'draft', 'trash', 'future', 'private', 'pending'),
+                    'post__in'    => $requested_ids,
+                    'numberposts' => count($requested_ids),
+                    'orderby'     => 'post__in',
+                ));
+            } catch (\Throwable $e) {
+                return new WP_REST_Response(array(
+                    'triggered'      => true,
+                    'count'          => 0,
+                    'error'          => $this->describe_post_query_failure($e),
+                    'synced_ids'     => array(),
+                    'missing_ids'    => array(),
+                    'unreadable_ids' => $requested_ids,
+                    'unreadable'     => array(),
+                ), 200);
+            }
 
             $found   = array();
             foreach ($posts as $post) {
@@ -6909,28 +7277,46 @@ class WP2AI_REST_API
 
             // A targeted set, not a walk: the cron sync_post event lands here.
             $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post');
+            // Posts push_posts() had to leave out: their content could not be read.
+            $unsent     = is_wp_error($result) ? array() : $this->unsent_posts;
+            $unreadable = array_keys($unsent);
+            $synced     = is_wp_error($result) ? array() : array_values(array_diff($found, $unreadable));
 
             return new WP_REST_Response(array(
-                'triggered'     => true,
-                'count'         => is_wp_error($result) ? 0 : count($posts),
-                'error'         => is_wp_error($result) ? $result->get_error_message() : null,
-                'synced_ids'    => is_wp_error($result) ? array() : $found,
-                'missing_ids'   => $missing,
+                'triggered'      => true,
+                'count'          => count($synced),
+                'error'          => is_wp_error($result) ? $result->get_error_message() : null,
+                'synced_ids'     => $synced,
+                'missing_ids'    => $missing,
+                'unreadable_ids' => $unreadable,
+                // With each one's cause, for the sync_post event.
+                'unreadable'     => $this->unsent_posts_list($unsent),
             ), 200);
         }
 
         $offset = isset($body['offset']) ? max(0, (int) $body['offset']) : 0;
         $limit  = isset($body['limit'])  ? min(50, max(1, (int) $body['limit'])) : 25;
 
-        // Fetch the requested page of posts ordered by ID for stable pagination
-        $posts = get_posts(array(
-            'post_type'   => array('post', 'page'),
-            'post_status' => array('publish', 'draft', 'trash', 'future', 'private', 'pending'),
-            'numberposts' => $limit,
-            'offset'      => $offset,
-            'orderby'     => 'ID',
-            'order'       => 'ASC',
-        ));
+        // Fetch the requested page of posts ordered by ID for stable pagination.
+        // A query that throws (a WP_Query filter) cannot be walked past: the
+        // batch answers an error, which ends the walk with it recorded.
+        try {
+            $posts = get_posts(array(
+                'post_type'   => array('post', 'page'),
+                'post_status' => array('publish', 'draft', 'trash', 'future', 'private', 'pending'),
+                'numberposts' => $limit,
+                'offset'      => $offset,
+                'orderby'     => 'ID',
+                'order'       => 'ASC',
+            ));
+        } catch (\Throwable $e) {
+            return new WP_REST_Response(array(
+                'triggered'       => true,
+                'count'           => 0,
+                'error'           => $this->describe_post_query_failure($e),
+                'error_transient' => false,
+            ), 200);
+        }
 
         if (empty($posts)) {
             // No more posts at this offset — Flutter knows sync is complete
@@ -6945,16 +7331,42 @@ class WP2AI_REST_API
         // Every page of the walk, first and continuation alike, is part of a
         // full-site sync — sync_site, the app's refresh and the cron walk.
         $result = $this->push_posts($posts, $connector_id, $connector_secret, 'site');
+        $unsent = is_wp_error($result) ? array() : $this->unsent_posts;
 
         if (!is_wp_error($result)) {
-            $this->note_site_walk_batch($offset, $limit, count($posts));
+            $this->note_site_walk_batch($offset, $limit, count($posts), $unsent);
         }
 
+        $error_data = is_wp_error($result) ? $result->get_error_data() : null;
+
         return new WP_REST_Response(array(
-            'triggered' => true,
-            'count'     => is_wp_error($result) ? 0 : count($posts),
-            'error'     => is_wp_error($result) ? $result->get_error_message() : null,
+            'triggered'       => true,
+            // Posts read, left-out ones included: the walk paginates on it (a
+            // short batch is the last one), and subtracts 'unreadable'.
+            'count'           => is_wp_error($result) ? 0 : count($posts),
+            'error'           => is_wp_error($result) ? $result->get_error_message() : null,
+            // Posts of this batch left out, with their cause: the cron walk
+            // reports its sync as partial with them (finish_sync_walk()).
+            'unreadable'      => $this->unsent_posts_list($unsent),
+            // true when the wp2ai API refused the batch in a way worth retrying
+            // later (transport error, 429, 5xx): see run_sync_walk_step().
+            'error_transient' => is_array($error_data) && !empty($error_data['api_transient']),
         ), 200);
+    }
+
+    /**
+     * The error handle_trigger_sync() answers, and logs, when its post query
+     * throws.
+     *
+     * @param \Throwable $e What the query threw.
+     * @return string
+     */
+    private function describe_post_query_failure($e)
+    {
+        $message = sprintf('The post query failed (a filter or another plugin): %s: %s', get_class($e), $e->getMessage());
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf('wp2ai: %s in %s:%d.', $message, $e->getFile(), $e->getLine()));
+        return $message;
     }
 
     /**
@@ -6981,24 +7393,30 @@ class WP2AI_REST_API
     {
         $loopback_id = wp_generate_uuid4();
 
-        $response = wp_remote_post(
-            rest_url(self::NAMESPACE . '/trigger-sync'),
-            array(
-                'timeout'   => (int) $timeout,
-                'blocking'  => true,
-                // Same posture WordPress core uses for its own loopbacks: a site
-                // with a self-signed or mismatched certificate must still be able
-                // to call itself.
-                'sslverify' => apply_filters('https_local_ssl_verify', false),
-                'headers'   => array(
-                    'Content-Type'  => 'application/json',
-                    // The endpoint's own permission_callback, verify_connector_secret().
-                    'Authorization' => 'Bearer ' . hash('sha256', $connector_secret),
-                    self::LOOPBACK_ID_HEADER => $loopback_id,
-                ),
-                'body'      => wp_json_encode($body),
-            )
-        );
+        // rest_url, https_local_ssl_verify and the HTTP API all run filters any
+        // plugin can hook: a throw is a failed loopback, returned as below.
+        try {
+            $response = wp_remote_post(
+                rest_url(self::NAMESPACE . '/trigger-sync'),
+                array(
+                    'timeout'   => (int) $timeout,
+                    'blocking'  => true,
+                    // Same posture WordPress core uses for its own loopbacks: a site
+                    // with a self-signed or mismatched certificate must still be able
+                    // to call itself.
+                    'sslverify' => apply_filters('https_local_ssl_verify', false),
+                    'headers'   => array(
+                        'Content-Type'  => 'application/json',
+                        // The endpoint's own permission_callback, verify_connector_secret().
+                        'Authorization' => 'Bearer ' . hash('sha256', $connector_secret),
+                        self::LOOPBACK_ID_HEADER => $loopback_id,
+                    ),
+                    'body'      => wp_json_encode($body),
+                )
+            );
+        } catch (\Throwable $e) {
+            $response = new WP_Error('http_request_failed', sprintf('the request threw %s: %s', get_class($e), $e->getMessage()));
+        }
 
         if (is_wp_error($response)) {
             // A timeout can still have been ended by a fatal on the other side.
@@ -7032,7 +7450,9 @@ class WP2AI_REST_API
         }
 
         if (!empty($decoded['error'])) {
-            return new WP_Error('loopback_sync_error', (string) $decoded['error']);
+            return new WP_Error('loopback_sync_error', (string) $decoded['error'], array(
+                'api_transient' => !empty($decoded['error_transient']),
+            ));
         }
 
         return $decoded;
@@ -7308,6 +7728,26 @@ class WP2AI_REST_API
      */
     public function run_sync_walk_step()
     {
+        try {
+            $this->run_sync_walk_step_guarded_body();
+        } catch (\Throwable $e) {
+            // The walk state stays as it was: resume_stalled_sync_walk() takes a
+            // walk that stopped moving back up from the poll.
+            $this->log_entry_point_failure('sync walk step', $e);
+        }
+    }
+
+    /**
+     * The work of run_sync_walk_step(), which guards it.
+     *
+     * Cron and shutdown entry point: everything it runs reads options and
+     * other state through filters any plugin can hook. A throw that nothing
+     * below turned into an error is logged here, never left uncaught.
+     *
+     * @return void
+     */
+    private function run_sync_walk_step_guarded_body()
+    {
         $deadline = $this->sync_walk_deadline();
 
         $state = $this->get_sync_walk_state();
@@ -7380,10 +7820,39 @@ class WP2AI_REST_API
                 min(self::SYNC_WALK_TIMEOUT, $left)
             );
 
+            $error_data = is_wp_error($page) ? $page->get_error_data() : null;
+            $failures   = isset($state['api_failures']) ? (int) $state['api_failures'] : 0;
+            if (is_array($error_data) && !empty($error_data['api_transient']) && $failures < self::SYNC_WALK_API_MAX_RETRIES) {
+                // The wp2ai API refused the batch in a way worth retrying (5xx,
+                // 429, transport): keep the position and every batch already done,
+                // and let a step retry this one later, never within this execution.
+                // After SYNC_WALK_API_MAX_RETRIES refusals in a row, the walk ends
+                // as any other failure below.
+                $delay                 = $this->api_retry_delay($failures + 1);
+                $state['api_failures'] = $failures + 1;
+                $state['last_error']   = $page->get_error_message();
+                $state['updated_at']   = time();
+                update_option(self::SYNC_WALK_OPTION, $state, false);
+                wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
+                wp_schedule_single_event(time() + $delay, self::SYNC_WALK_STEP_HOOK);
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf(
+                    'wp2ai: full sync batch at offset %d refused by the wp2ai API — %s. Position kept, retry %d of %d in %ds.',
+                    (int) $state['offset'],
+                    $page->get_error_message(),
+                    $state['api_failures'],
+                    self::SYNC_WALK_API_MAX_RETRIES,
+                    $delay
+                ));
+                return;
+            }
+
             if (is_wp_error($page)) {
                 // A failed batch ends the walk, with the progress it did make in the
                 // message. Retrying here is what would put us back inside a long
-                // execution; the caller can start a new sync.
+                // execution; the caller can start a new sync. Only a refusal of the
+                // wp2ai API worth retrying is given a later step, above: a loopback
+                // that dies or times out is this site's own failure.
                 $this->finish_sync_walk(
                     $state,
                     false,
@@ -7401,10 +7870,15 @@ class WP2AI_REST_API
 
             $count = isset($page['count']) ? (int) $page['count'] : 0;
 
-            $state['total']      = (int) $state['total'] + $count;
-            $state['offset']     = (int) $state['offset'] + self::SYNC_WALK_BATCH;
-            $state['batches']    = (int) $state['batches'] + 1;
-            $state['updated_at'] = time();
+            // Posts of this batch left out: kept with their cause for the
+            // final report, which is then partial.
+            $state = $this->add_unsent_to_walk($state, isset($page['unreadable']) ? (array) $page['unreadable'] : array());
+
+            $state['total']        = (int) $state['total'] + $count;
+            $state['offset']       = (int) $state['offset'] + self::SYNC_WALK_BATCH;
+            $state['batches']      = (int) $state['batches'] + 1;
+            $state['updated_at']   = time();
+            $state['api_failures'] = 0;
 
             // A short batch is the last one — no need to spend a round trip
             // discovering that the next offset is empty.
@@ -7526,17 +8000,31 @@ class WP2AI_REST_API
         delete_option(self::SYNC_WALK_OPTION);
         wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
 
+        // A walk that reached the end but left posts out is partial, never a
+        // plain success: closed 'partial', with a message naming each post and
+        // its cause (the report falls back to 'error' on a server that
+        // does not know 'partial'). What it did sync is still scraped below.
+        $partial = $success && !empty($state['unsent_count']);
+        if ($partial) {
+            $error_message = $this->describe_partial_sync(
+                isset($state['total']) ? (int) $state['total'] : 0,
+                isset($state['unsent']) ? (array) $state['unsent'] : array(),
+                (int) $state['unsent_count']
+            );
+        }
+
         $this->record_last_sync_walk(
             $success,
             $error_message,
             isset($state['total']) ? (int) $state['total'] : 0,
             isset($state['batches']) ? (int) $state['batches'] : 0,
-            isset($state['started_at']) ? (int) $state['started_at'] : 0
+            isset($state['started_at']) ? (int) $state['started_at'] : 0,
+            $partial ? (int) $state['unsent_count'] : 0
         );
 
         $this->mark_event_done(
             (string) $state['event_id'],
-            $success,
+            $partial ? 'partial' : $success,
             $error_message,
             $connector_id,
             $connector_secret
@@ -7560,14 +8048,20 @@ class WP2AI_REST_API
      * Two writers: finish_sync_walk(), for every walk the cron path concludes, and
      * note_site_walk_batch(), for the last batch of a walk a client drives itself.
      *
-     * @param bool   $success       Whether the site was fully walked.
-     * @param string $error_message Reason, when it was not.
-     * @param int    $total         Posts synced.
+     * A walk that reached the end but left posts out is a success with
+     * 'unsynced' above 0: the admin page shows it as completed with content
+     * not synced, with the partial report as 'error'.
+     *
+     * @param bool   $success       Whether the site was walked to its end.
+     * @param string $error_message Reason when it was not; the partial report
+     *                              when posts were left out.
+     * @param int    $total         Posts read, the ones left out included.
      * @param int    $batches       Batches requested, the end-of-site probe included.
      * @param int    $started_at    Unix time the walk started, 0 when unknown.
+     * @param int    $unsynced      Posts left out: their content could not be read.
      * @return void
      */
-    private function record_last_sync_walk($success, $error_message, $total, $batches, $started_at)
+    private function record_last_sync_walk($success, $error_message, $total, $batches, $started_at, $unsynced = 0)
     {
         update_option(
             self::LAST_SYNC_WALK_OPTION,
@@ -7575,6 +8069,7 @@ class WP2AI_REST_API
                 'success'     => (bool) $success,
                 'error'       => (string) $error_message,
                 'total'       => (int) $total,
+                'unsynced'    => max(0, (int) $unsynced),
                 'batches'     => (int) $batches,
                 'started_at'  => (int) $started_at,
                 'finished_at' => time(),
@@ -7604,13 +8099,58 @@ class WP2AI_REST_API
      * @param int $count  Posts in the batch.
      * @return void
      */
-    private function note_site_walk_batch($offset, $limit, $count)
+    private function note_site_walk_batch($offset, $limit, $count, array $unsent = array())
     {
+        // Posts left out along the way: kept from the first batch (offset 0)
+        // to the last, so the walk's outcome is partial, not a success.
+        $walk = 0 === (int) $offset ? array() : (array) get_option(self::CLIENT_WALK_UNSENT_OPTION, array());
+        $walk = $this->add_unsent_to_walk($walk, $this->unsent_posts_list($unsent));
         if ($count >= $limit) {
+            if (empty($walk['unsent_count'])) {
+                delete_option(self::CLIENT_WALK_UNSENT_OPTION);
+            } else {
+                update_option(self::CLIENT_WALK_UNSENT_OPTION, $walk, false);
+            }
             return;
         }
+        delete_option(self::CLIENT_WALK_UNSENT_OPTION);
 
-        $this->record_last_sync_walk(true, '', $offset + $count, intdiv($offset, $limit) + 1, 0);
+        $total = $offset + $count;
+        if (!empty($walk['unsent_count'])) {
+            $this->record_last_sync_walk(true, $this->describe_partial_sync($total, (array) $walk['unsent'], (int) $walk['unsent_count']), $total, intdiv($offset, $limit) + 1, 0, (int) $walk['unsent_count']);
+            return;
+        }
+        $this->record_last_sync_walk(true, '', $total, intdiv($offset, $limit) + 1, 0);
+    }
+
+    /**
+     * Adds the posts a batch left out to a walk's record: 'unsent'
+     * (wp_post_id => cause, the first SYNC_UNSENT_KEEP) and 'unsent_count'
+     * (all of them).
+     *
+     * @param array $walk       Walk state or record.
+     * @param array $unreadable [{wp_post_id, error}], as trigger-sync answers.
+     * @return array
+     */
+    private function add_unsent_to_walk(array $walk, array $unreadable)
+    {
+        $unsent = isset($walk['unsent']) ? (array) $walk['unsent'] : array();
+        $count  = isset($walk['unsent_count']) ? (int) $walk['unsent_count'] : 0;
+        foreach ($unreadable as $item) {
+            $id = is_array($item) && isset($item['wp_post_id']) ? (int) $item['wp_post_id'] : 0;
+            if ($id <= 0 || isset($unsent[$id])) {
+                continue;
+            }
+            $count++;
+            if (count($unsent) < self::SYNC_UNSENT_KEEP) {
+                $unsent[$id] = isset($item['error']) ? (string) $item['error'] : '';
+            }
+        }
+        if ($count > 0) {
+            $walk['unsent']       = $unsent;
+            $walk['unsent_count'] = $count;
+        }
+        return $walk;
     }
 
     /**
@@ -7661,6 +8201,30 @@ class WP2AI_REST_API
      */
     public function poll_and_execute_events()
     {
+        try {
+            $this->poll_and_execute_events_guarded_body();
+        } catch (\Throwable $e) {
+            // An event not marked done yet stays pending on wp2ai: the next poll
+            // fetches it again.
+            $this->log_entry_point_failure('poll', $e);
+        }
+    }
+
+    /**
+     * The work of poll_and_execute_events(), which guards it.
+     *
+     * Cron and shutdown entry point: everything it runs reads options and
+     * other state through filters any plugin can hook. A throw that nothing
+     * below turned into an error is logged here, never left uncaught.
+     *
+     * @return void
+     */
+    private function poll_and_execute_events_guarded_body()
+    {
+        // First, and whatever the connection: a revocation still to confirm
+        // belongs to a connection this site no longer has.
+        $this->retry_pending_revocation();
+
         $connector_id     = (string) WP2AI_Storage::get('connector_id');
         $connector_secret = (string) WP2AI_Storage::get('connector_secret');
 
@@ -7673,6 +8237,9 @@ class WP2AI_REST_API
         // never scheduled or never fired: the poll is the one thing on this site
         // guaranteed to come back. Nothing happens here when a step is already queued.
         $this->resume_stalled_sync_walk();
+        $this->flush_event_reports($connector_id, $connector_secret);
+        $this->flush_post_change_notifications($connector_id, $connector_secret);
+        $this->retry_failed_post_pushes($connector_id, $connector_secret);
 
         // Call the get_pending_events Edge Function
         $response = wp_remote_post(
@@ -7690,12 +8257,16 @@ class WP2AI_REST_API
             )
         );
 
-        if (is_wp_error($response)) {
-            return;
-        }
-
-        $status = (int) wp_remote_retrieve_response_code($response);
-        if ($status < 200 || $status >= 300) {
+        // A refusal — 503 while the server's database is down included — only
+        // skips this poll: the events stay pending on the server and the next
+        // cron tick asks again. It never touches the connection.
+        $failure = $this->api_response_failure($response);
+        if (null !== $failure) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: get_pending_events failed — %s. Pending work is left on the server for the next poll.',
+                $this->describe_api_failure($failure)
+            ));
             return;
         }
 
@@ -7760,6 +8331,15 @@ class WP2AI_REST_API
                         );
                         if (is_wp_error($result)) {
                             $error_message = $result->get_error_message();
+                        } elseif (!empty($result['unreadable_ids'])) {
+                            // The cause, cleaned as seo_read_warnings are, when
+                            // trigger-sync gave one (describe_unsent_post()).
+                            $cause = isset($result['unreadable'][0]['error']) ? (string) $result['unreadable'][0]['error'] : '';
+                            $error_message = sprintf(
+                                'Post %d could not be read for the sync (a filter or another plugin failed)%s',
+                                $wp_post_id,
+                                '' !== $cause ? ': ' . $cause : '.'
+                            );
                         } elseif (!empty($result['missing_ids'])) {
                             // Preserves what sync_single_post's WP_Error used to say:
                             // the id exists in the payload but names nothing this
@@ -7806,119 +8386,554 @@ class WP2AI_REST_API
     // ─── SEO scraping helpers ─────────────────────────────────────────────────
 
     /**
-     * Computes an MD5 hash of the active SEO plugin's title template options.
-     *
-     * Used to detect when the SEO template changes between syncs so all posts
-     * can be re-scraped. Covers RankMath, Yoast SEO, SEOPress, and AIOSEO.
-     *
-     * @return string MD5 hash of the relevant option, or 'no_seo_plugin'.
+     * Post types push_posts() syncs, and so the ones seo_settings describes.
      */
-    private function get_seo_template_hash()
+    const SEO_SYNCED_POST_TYPES = array( 'post', 'page' );
+
+    /**
+     * Computes an MD5 hash of the SEO settings that shape the rendered titles
+     * and descriptions.
+     *
+     * Used to detect when they change between syncs so all posts can be
+     * re-scraped. Two parts: the option(s) where the active plugin stores its
+     * titles (RankMath, Yoast SEO, SEOPress, AIOSEO; site name and tagline
+     * without one), and the seo_settings sent with the same request — so any
+     * of its values that shape the rendering (seo_plugin, title_separator,
+     * site_name, templates of every synced type, render_options) changes the
+     * hash too. plugin_version is left out: a plugin update does not change a
+     * rendered title, and would otherwise send every page of every site back
+     * to the scraper.
+     *
+     * '' when any of it could not be read — a setting sent null because its
+     * read threw (see guard_seo_setting_read()), or one of the options below:
+     * a hash of unreadable settings is not the site's, and upsert_wp_posts
+     * neither stores an empty hash nor treats it as a change, so nothing is
+     * re-scraped for a failed read and the stored hash stays.
+     *
+     * @param array $settings What get_seo_settings() returned for this request.
+     * @return string MD5 hash, or ''.
+     */
+    private function get_seo_template_hash(array $settings)
     {
-        if ( class_exists( 'RankMath' ) ) {
-            $opts = (array) get_option( 'rank-math-options-titles', array() );
-            return md5( wp_json_encode( $opts ) );
+        if ( $this->seo_settings_read_failed ) {
+            return '';
         }
-        if ( defined( 'WPSEO_VERSION' ) ) {
-            $opts = (array) get_option( 'wpseo_titles', array() );
-            return md5( wp_json_encode( $opts ) );
+        try {
+            $source = $this->seo_template_hash_source();
+        } catch ( \Throwable $e ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: SEO template options read failed — %s: %s in %s:%d. seo_template_hash sent empty; the stored one stays.', get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
+            return '';
         }
-        if ( function_exists( 'seopress_init' ) ) {
-            $opts = (array) get_option( 'seopress_titles_option_name', array() );
-            return md5( wp_json_encode( $opts ) );
-        }
-        if ( defined( 'AIOSEO_VERSION' ) ) {
-            $opts = (array) get_option( 'aioseo_options_internal', array() );
-            return md5( wp_json_encode( $opts ) );
-        }
-        // No known SEO plugin — hash blog name + tagline as fallback template signal
-        return md5( get_bloginfo( 'name' ) . get_bloginfo( 'description' ) );
+        unset( $settings['plugin_version'] );
+        return md5( $source . '|' . wp_json_encode( $settings ) );
     }
 
     /**
-     * Returns structured SEO plugin settings for server-side projection.
+     * The option(s) where the active plugin stores its titles, as one string,
+     * for get_seo_template_hash(). Throws when a read throws (an option filter
+     * of another plugin).
+     *
+     * @return string
+     */
+    private function seo_template_hash_source()
+    {
+        if ( class_exists( 'RankMath' ) ) {
+            $source = wp_json_encode( (array) get_option( 'rank-math-options-titles', array() ) );
+        } elseif ( defined( 'WPSEO_VERSION' ) ) {
+            $source = wp_json_encode( (array) get_option( 'wpseo_titles', array() ) );
+        } elseif ( function_exists( 'seopress_init' ) ) {
+            $source = wp_json_encode( (array) get_option( 'seopress_titles_option_name', array() ) );
+        } elseif ( defined( 'AIOSEO_VERSION' ) ) {
+            // The separator lives in aioseo_options (app/Common/Options/Options.php:537),
+            // the post-type templates in aioseo_options_dynamic
+            // (app/Common/Options/DynamicOptions.php:72) — not in aioseo_options_internal.
+            $source = (string) get_option( 'aioseo_options', '' ) . '|' . (string) get_option( 'aioseo_options_dynamic', '' );
+        } else {
+            // No known SEO plugin — blog name + tagline as fallback template signal.
+            $source = get_bloginfo( 'name' ) . get_bloginfo( 'description' );
+        }
+        return $source;
+    }
+
+    /**
+     * Returns the SEO settings of the site for server-side projection, as the
+     * active SEO plugin itself uses them.
      *
      * Used by the MCP submit_for_review tool to project the rendered SEO title
-     * and description after a custom field deletion (e.g. when seo_title is
-     * deleted and RankMath falls back to its global template).
+     * and description of a content before it is published. Sent on every sync
+     * alongside seo_template_hash — overwrites the previous value in
+     * wp_connections.seo_settings so it stays current with plugin config.
      *
-     * Covers RankMath, Yoast SEO, SEOPress, AIOSEO, and a generic fallback.
-     * Sent on every sync alongside seo_template_hash — overwrites the previous
-     * value in wp_connections.seo_settings so it stays current with plugin config.
+     * The complete contract — every key, its possible values and what each
+     * means, per plugin — is docs/seo-settings-contract.md. In short:
      *
-     * @return array{seo_plugin:string, title_separator:string, site_name:string, post_title_tpl:string, post_desc_tpl:string}
+     *   seo_plugin      'rankmath' | 'yoast' | 'seopress' | 'aioseo' | 'none',
+     *                   or the slug of an unsupported SEO plugin.
+     *   title_separator the separator as displayed in the <title> tag, with the
+     *                   single spaces the default templates put around it.
+     *   site_name       the raw blogname option, as every SEO plugin reads it with
+     *                   get_bloginfo( 'name' ): stored HTML-escaped by WordPress,
+     *                   sent unchanged, like render_options.site_tagline.
+     *   post_title_tpl  equal to templates.post.title_tpl / desc_tpl.
+     *   post_desc_tpl
+     *   plugin_version  the wp2ai plugin version that produced these settings.
+     *   templates       one entry per synced post type: {title_tpl, desc_tpl},
+     *                   as stored in the SEO plugin, in its own syntax. '' = the
+     *                   plugin holds no template for it and applies its native
+     *                   fallback; null = unreadable or not applicable.
+     *   render_options  every other setting, of the active plugin and of
+     *                   WordPress, that changes the rendered title or description
+     *                   of a post or a page (see read_seo_render_options()). In
+     *                   each, null only means unreadable; a page ID is 0 when
+     *                   there is no such page.
+     *
+     * Every value comes from the plugin's own API or storage. A value that
+     * cannot be read is sent null — never a default — and reported as a
+     * seo_read_warnings item (field null) on the first post of the batch.
+     *
+     * @param WP_Post|null $post First post of the batch, for the warnings.
+     * @return array
      */
-    private function get_seo_settings()
+    private function get_seo_settings($post = null)
     {
-        $site_name = get_bloginfo( 'name' );
+        $this->seo_settings_read_failed = false;
+        $plugin = $this->detect_active_seo_plugin();
 
-        // Default — works for any plugin or no plugin (WordPress native behaviour)
-        $settings = array(
-            'seo_plugin'      => 'none',
-            'title_separator' => ' - ',
-            'site_name'       => $site_name,
-            'post_title_tpl'  => '%title% %sep% %sitename%',
-            'post_desc_tpl'   => '%excerpt%',
-        );
-
-        if ( class_exists( 'RankMath' ) ) {
-            $settings['seo_plugin'] = 'rankmath';
-
-            // Read per-post-type templates from rank-math-options-titles option
-            $rm_opts = get_option( 'rank-math-options-titles' );
-            if ( is_array( $rm_opts ) ) {
-                if ( ! empty( $rm_opts['pt_post_title'] ) ) {
-                    $settings['post_title_tpl'] = (string) $rm_opts['pt_post_title'];
+        if ( null === $plugin ) {
+            $unmanaged = $this->detect_unmanaged_seo_plugin();
+            if ( null !== $unmanaged ) {
+                // Its settings are as unreadable as its values: all null, one
+                // warning shared with the posts (record_unmanaged_seo_plugin()).
+                if ( $post ) {
+                    $this->record_unmanaged_seo_plugin( $unmanaged, $post );
                 }
-                if ( ! empty( $rm_opts['pt_post_description'] ) ) {
-                    $settings['post_desc_tpl'] = (string) $rm_opts['pt_post_description'];
+                $templates = array();
+                foreach ( self::SEO_SYNCED_POST_TYPES as $type ) {
+                    $templates[ $type ] = array( 'title_tpl' => null, 'desc_tpl' => null );
                 }
-            }
-
-            // Read the actual separator character (Rank Math stores it with the titles settings)
-            $rm_gen = get_option( 'rank-math-options-titles' );
-            if ( is_array( $rm_gen ) && ! empty( $rm_gen['title_separator'] ) ) {
-                $settings['title_separator'] = ' ' . (string) $rm_gen['title_separator'] . ' ';
-            }
-
-        } elseif ( defined( 'WPSEO_VERSION' ) ) {
-            $settings['seo_plugin'] = 'yoast';
-
-            $yoast_opts = get_option( 'wpseo_titles' );
-            if ( is_array( $yoast_opts ) ) {
-                if ( ! empty( $yoast_opts['title-post'] ) ) {
-                    $settings['post_title_tpl'] = (string) $yoast_opts['title-post'];
-                }
-                if ( ! empty( $yoast_opts['metadesc-post'] ) ) {
-                    $settings['post_desc_tpl'] = (string) $yoast_opts['metadesc-post'];
-                }
-            }
-
-            // Yoast stores separator as a semantic key ('sep-pipe', 'sep-dash', etc.)
-            $yoast_gen = get_option( 'wpseo' );
-            if ( is_array( $yoast_gen ) && ! empty( $yoast_gen['separator'] ) ) {
-                $sep_map = array(
-                    'sep-dash'  => ' - ',  'sep-ndash' => ' \u2013 ',
-                    'sep-mdash' => ' \u2014 ',  'sep-pipe'  => ' | ',
-                    'sep-dot'   => ' \u00b7 ',  'sep-colon' => ' : ',
-                    'sep-gt'    => ' > ',  'sep-arrow' => ' \u00bb ',
+                return array(
+                    'seo_plugin'      => $unmanaged,
+                    'title_separator' => null,
+                    'site_name'       => null,
+                    'post_title_tpl'  => null,
+                    'post_desc_tpl'   => null,
+                    'plugin_version'  => WP2AI_CONNECTOR_VERSION,
+                    'templates'       => $templates,
+                    'render_options'  => $this->read_seo_render_options( $unmanaged, $post ),
                 );
-                $key = (string) $yoast_gen['separator'];
-                if ( isset( $sep_map[ $key ] ) ) {
-                    $settings['title_separator'] = $sep_map[ $key ];
-                }
             }
 
-        } elseif ( function_exists( 'seopress_init' ) ) {
-            $settings['seo_plugin'] = 'seopress';
-            // SEOPress uses %%title%% %%sep%% %%tagline%% — default template covers it
-
-        } elseif ( defined( 'AIOSEO_VERSION' ) ) {
-            $settings['seo_plugin'] = 'aioseo';
-            // AIOSEO uses #site_title #separator_sa — default template covers it
+            // WordPress native behaviour: the separator and site name of
+            // wp_core_document_title(), wp2ai's generic title template, and no
+            // description template: WordPress renders no meta description,
+            // which is why resolve_post_seo() sends the description null.
+            $templates = array();
+            foreach ( self::SEO_SYNCED_POST_TYPES as $type ) {
+                $templates[ $type ] = array( 'title_tpl' => '%title% %sep% %sitename%', 'desc_tpl' => null );
+            }
+            return array(
+                'seo_plugin'      => 'none',
+                // document_title_separator is a filter any plugin can hook.
+                'title_separator' => $this->guard_seo_setting_read( 'none', 'title_separator', $post, function () {
+                    return $this->wp_core_title_separator();
+                } ),
+                'site_name'       => $this->guard_seo_setting_read( 'none', 'site_name', $post, function () {
+                    return $this->read_raw_bloginfo( 'name' );
+                } ),
+                'post_title_tpl'  => $templates['post']['title_tpl'],
+                'post_desc_tpl'   => $templates['post']['desc_tpl'],
+                'plugin_version'  => WP2AI_CONNECTOR_VERSION,
+                'templates'       => $templates,
+                'render_options'  => $this->read_seo_render_options( 'none', $post ),
+            );
         }
 
-        return $settings;
+        $templates = array();
+        foreach ( self::SEO_SYNCED_POST_TYPES as $type ) {
+            $templates[ $type ] = array(
+                'title_tpl' => $this->read_seo_template( $plugin, $type, 'title', $post ),
+                'desc_tpl'  => $this->read_seo_template( $plugin, $type, 'desc', $post ),
+            );
+        }
+
+        return array(
+            'seo_plugin'      => $plugin,
+            'title_separator' => $this->read_seo_plugin_setting( $plugin, 'title_separator', $post ),
+            'site_name'       => $this->read_seo_plugin_setting( $plugin, 'site_name', $post ),
+            'post_title_tpl'  => $templates['post']['title_tpl'],
+            'post_desc_tpl'   => $templates['post']['desc_tpl'],
+            'plugin_version'  => WP2AI_CONNECTOR_VERSION,
+            'templates'       => $templates,
+            'render_options'  => $this->read_seo_render_options( $plugin, $post ),
+        );
+    }
+
+    /**
+     * Runs one site-level SEO setting read, guarded like read_seo_field(): any
+     * failure yields null, a warning with field null on the first post of the
+     * batch, and a line in the PHP error log. Never a default value.
+     *
+     * @param string       $plugin Value returned by detect_active_seo_plugin(), or 'none'.
+     * @param string       $label  What is read, for the log line.
+     * @param WP_Post|null $post   First post of the batch, for the warning.
+     * @param callable     $read   Returns the value; throws on failure.
+     * @return mixed|null
+     */
+    private function guard_seo_setting_read($plugin, $label, $post, callable $read)
+    {
+        try {
+            return $read();
+        } catch ( \Throwable $e ) {
+            $this->seo_settings_read_failed = true;
+            if ( $post ) {
+                $this->record_seo_read_failure( $plugin, null, $post, $e, $label . ' setting' );
+            } else {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log( sprintf( 'wp2ai: %s %s setting read failed — %s: %s in %s:%d. Sent as null.', $plugin, $label, get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Reads the separator or the site name from the active plugin
+     * (read_seo_plugin_settings()), as a string, guarded.
+     *
+     * @param string       $plugin Value returned by detect_active_seo_plugin().
+     * @param string       $key    'title_separator' | 'site_name'.
+     * @param WP_Post|null $post   First post of the batch, for the warning.
+     * @return string|null
+     */
+    private function read_seo_plugin_setting($plugin, $key, $post)
+    {
+        return $this->guard_seo_setting_read( $plugin, $key, $post, function () use ( $plugin, $key ) {
+            $value = $this->read_seo_plugin_settings( $plugin, $key );
+            if ( ! is_string( $value ) ) {
+                throw new \UnexpectedValueException( sprintf( 'The %s setting read returned %s instead of a string.', $key, gettype( $value ) ) );
+            }
+            if ( 'site_name' === $key ) {
+                // Sent as stored: no decoding, no trim.
+                return $value;
+            }
+            $value = trim( html_entity_decode( $value, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+            if ( '' === $value ) {
+                throw new \UnexpectedValueException( 'The title separator read is empty.' );
+            }
+            return ' ' . $value . ' ';
+        } );
+    }
+
+    /**
+     * The raw read of the separator or the site name, per plugin. Throws on any
+     * plugin error; the caller turns that into null plus a warning.
+     *
+     * Rank Math 1.0.279
+     *   separator  rank_math()->variables->get_sep(): titles.title_separator
+     *              through the rank_math/settings/title_separator filter, as
+     *              htmlentities (includes/replace-variables/class-basic-variables.php:253-257)
+     *   site name  %sitename% is get_sitename(): wp_strip_all_tags( get_bloginfo( 'name' ), true )
+     *              (class-basic-variables.php:264-275)
+     * Yoast SEO 28.6
+     *   separator  YoastSEO()->helpers->options->get_title_separator(): the code
+     *              stored in wpseo_titles['separator'] mapped to its character,
+     *              as an HTML entity for the dashes (src/helpers/options-helper.php:60-85,
+     *              inc/options/class-wpseo-option-titles.php:34 and :932-)
+     *   site name  %%sitename%% is YoastSEO()->helpers->site->get_site_name():
+     *              wp_strip_all_tags( get_bloginfo( 'name' ), true ) (src/helpers/site-helper.php:15-17,
+     *              inc/class-wpseo-replace-vars.php:515-526)
+     * SEOPress 10.2
+     *   separator  TitleOption::getSeparator(), '-' when unset (src/Services/Options/TitleOption.php:79-86),
+     *              through the seopress_get_tag_separator_value filter (src/Tags/Separator.php:34-43)
+     *   site name  the %%sitetitle%% tag: get_bloginfo( 'name' ), raw (src/Tags/SiteTitle.php:34-35)
+     * All in One SEO 5.0.2
+     *   separator  options->searchAppearance->global->separator, entity-decoded as
+     *              the #separator_sa tag does (app/Common/Utils/Tags.php:1215-1216,
+     *              default app/Common/Options/Options.php:289)
+     *   site name  the #site_title tag: decodeHtmlEntities( get_bloginfo( 'name' ) )
+     *              (app/Common/Utils/Tags.php:1263-1265)
+     *
+     * Every plugin reads the site name from get_bloginfo( 'name' ): what is sent
+     * is that raw value, as for render_options.site_tagline, never a plugin's
+     * transformed one; each plugin's transformations are in the contract.
+     * Rank Math's is still read only once Rank Math is set up: otherwise it
+     * renders nothing, and the setting is sent null with the warning.
+     *
+     * @param string $plugin Value returned by detect_active_seo_plugin().
+     * @param string $key    'title_separator' | 'site_name'.
+     * @return mixed
+     */
+    private function read_seo_plugin_settings($plugin, $key)
+    {
+        switch ( $plugin ) {
+            case 'rankmath':
+                $this->assert_rankmath_set_up();
+                return 'title_separator' === $key ? rank_math()->variables->get_sep() : $this->read_raw_bloginfo( 'name' );
+            case 'yoast':
+                return 'title_separator' === $key ? YoastSEO()->helpers->options->get_title_separator() : $this->read_raw_bloginfo( 'name' );
+            case 'seopress':
+                return 'title_separator' === $key
+                    ? apply_filters( 'seopress_get_tag_separator_value', seopress_get_service( 'TitleOption' )->getSeparator(), null )
+                    : $this->read_raw_bloginfo( 'name' );
+            case 'aioseo':
+                $aioseo = aioseo();
+                return 'title_separator' === $key
+                    ? $aioseo->helpers->decodeHtmlEntities( $aioseo->options->searchAppearance->global->separator )
+                    : $this->read_raw_bloginfo( 'name' );
+        }
+        throw new \UnexpectedValueException( 'No SEO settings reader for this plugin.' );
+    }
+
+    /**
+     * Returns get_bloginfo( 'name' | 'description' ) raw: the blogname or
+     * blogdescription option as WordPress stores it, HTML-escaped by
+     * sanitize_option() (wp-includes/formatting.php:4988-5000), which is the
+     * value every supported SEO plugin reads. No wptexturize, no decoding.
+     *
+     * @param string $show 'name' | 'description'.
+     * @return string '' when the option is absent: nothing is rendered for it.
+     * @throws \UnexpectedValueException When the read gives anything but a string.
+     */
+    private function read_raw_bloginfo($show)
+    {
+        $value = get_bloginfo( $show );
+        if ( false === $value ) {
+            return '';
+        }
+        if ( ! is_string( $value ) ) {
+            throw new \UnexpectedValueException( sprintf( 'The %s read returned %s instead of a string.', 'name' === $show ? 'blogname' : 'blogdescription', gettype( $value ) ) );
+        }
+        return $value;
+    }
+
+    /**
+     * Reads the title or description template the active plugin stores for a
+     * post type, as stored — never replaced by the plugin's fallback — guarded.
+     *
+     * '' means the plugin holds no template for that type (set empty, or never
+     * set) and applies its native fallback when rendering:
+     *
+     * Rank Math 1.0.279  titles.pt_{type}_title / pt_{type}_description in
+     *   rank-math-options-titles (includes/frontend/paper/class-singular.php:205, :241).
+     *   Fallback: title '%title% %sep% %sitename%' (Paper::get_from_options(),
+     *   includes/frontend/paper/class-paper.php:465-477, default given at
+     *   class-singular.php:205); description none, after the post's own value
+     *   and its excerpt (class-singular.php:228-241).
+     * Yoast SEO 28.6  title-{type} / metadesc-{type} in wpseo_titles
+     *   (src/presentations/indexable-post-type-presentation.php:154, :173).
+     *   Fallback: title get_title_default('title-{type}'), Yoast's installation
+     *   default (:159-160); description none.
+     * SEOPress 10.2  seopress_titles_single_titles[{type}][title|description] in
+     *   seopress_titles_option_name (src/Services/Options/TitleOption.php:162-180, :387-405).
+     *   Fallback with the default front-end renderer (the seopress_old_* filters,
+     *   inc/functions/options-titles-metas.php:420, :776 — see render_options):
+     *   title none from SEOPress, so WordPress' own document title (:266-333,
+     *   then pre_get_document_title returns ''); description the excerpt or
+     *   content trimmed to excerpt_length words (:668-673).
+     * All in One SEO 5.0.2  searchAppearance.postTypes.{type}.title / metaDescription
+     *   in aioseo_options_dynamic, via Meta\Title::getPostTypeTitle() /
+     *   Meta\Description::getPostTypeDescription() (app/Common/Meta/Title.php:206-219,
+     *   Description.php:236-249). Fallback: title "post title - site name"
+     *   (Title.php:163-166), or the site name on the static front page (:159-161);
+     *   description the excerpt, else the content (Description.php:174-187).
+     *
+     * @param string       $plugin Value returned by detect_active_seo_plugin().
+     * @param string       $type   A post type of SEO_SYNCED_POST_TYPES.
+     * @param string       $kind   'title' | 'desc'.
+     * @param WP_Post|null $post   First post of the batch, for the warning.
+     * @return string|null
+     */
+    private function read_seo_template($plugin, $type, $kind, $post)
+    {
+        return $this->guard_seo_setting_read( $plugin, $type . '.' . $kind . '_tpl', $post, function () use ( $plugin, $type, $kind ) {
+            switch ( $plugin ) {
+                case 'rankmath':
+                    $value = \RankMath\Helper::get_settings( 'titles.pt_' . $type . ( 'title' === $kind ? '_title' : '_description' ) );
+                    break;
+                case 'yoast':
+                    $value = YoastSEO()->helpers->options->get( ( 'title' === $kind ? 'title-' : 'metadesc-' ) . $type );
+                    break;
+                case 'seopress':
+                    $singles = seopress_get_service( 'TitleOption' )->searchOptionByKey( 'seopress_titles_single_titles' );
+                    $field   = 'title' === $kind ? 'title' : 'description';
+                    $value   = isset( $singles[ $type ][ $field ] ) ? $singles[ $type ][ $field ] : null;
+                    break;
+                case 'aioseo':
+                    $value = 'title' === $kind
+                        ? aioseo()->meta->title->getPostTypeTitle( $type )
+                        : aioseo()->meta->description->getPostTypeDescription( $type );
+                    break;
+                default:
+                    throw new \UnexpectedValueException( 'No SEO template reader for this plugin.' );
+            }
+            // Never set in the plugin's storage: same rendering as set empty.
+            if ( null === $value || false === $value ) {
+                return '';
+            }
+            if ( ! is_string( $value ) ) {
+                throw new \UnexpectedValueException( sprintf( 'The %s %s template read returned %s instead of a string.', $type, $kind, gettype( $value ) ) );
+            }
+            return $value;
+        } );
+    }
+
+    /**
+     * Reads every setting — of the active plugin, and of WordPress — beyond the
+     * separator, the site name and the templates, that changes the rendered
+     * title or description of a post or a page.
+     *
+     * Convention, for every key: the value is the one in effect for the
+     * rendering; null means only "unreadable", and comes with a seo_read_warnings
+     * item (field null) and a log line. Booleans are true / false; strings are ''
+     * when empty; page IDs are 0 when there is no such page. Full contract:
+     * docs/seo-settings-contract.md.
+     *
+     * Every plugin, and none (WordPress settings)
+     *   front_page_id      page_on_front when show_on_front = 'page', else 0
+     *   posts_page_id      page_for_posts when show_on_front = 'page', else 0
+     *   site_tagline       the raw blogdescription option, as the SEO plugins
+     *                      read it with get_bloginfo( 'description' ); '' when none
+     * Rank Math 1.0.279
+     *   capitalize_titles  titles.capitalize_titles: every word capitalised in
+     *                      the title (includes/frontend/paper/class-paper.php:167-169)
+     *   set_up             false when the registration is invalid: Rank Math
+     *                      renders nothing (rank-math.php:299-302,
+     *                      includes/helpers/class-conditional.php:97-108)
+     * Yoast SEO 28.6       nothing more: a post or a page — static front page and
+     *                      posts page included, whose presentations extend
+     *                      Indexable_Post_Type_Presentation — only depends on the
+     *                      separator and the title-/metadesc-{type} templates.
+     * SEOPress 10.2
+     *   titles_module_enabled  the Titles & Metas module toggle: off, SEOPress
+     *                      renders no title nor description (inc/functions/options.php:25)
+     *   legacy_title_renderer / legacy_description_renderer  the
+     *                      seopress_old_pre_get_document_title and
+     *                      seopress_old_wp_head_description filters, true by
+     *                      default: which renderer builds the page
+     *                      (inc/functions/options-titles-metas.php:420, :776)
+     *   home_site_title / home_site_description  used for the static front page
+     *                      when it has no value of its own (:150-155, :499-503)
+     *   excerpt_length     words of an excerpt-based description
+     *                      (inc/functions/variables/dynamic-variables.php:54-55)
+     * All in One SEO 5.0.2
+     *   run_shortcodes     shortcodes executed, not stripped, in values
+     *                      (app/Common/Traits/Helpers/Shortcodes.php:65)
+     *   autogenerate_descriptions / use_content_for_autogenerated_descriptions /
+     *   description_format  deprecated options, in effect only when listed in
+     *                      internalOptions->deprecatedOptions; otherwise their
+     *                      default behaviour is sent: true, false, ''
+     *                      (app/Common/Meta/Description.php:158-195)
+     * none (no SEO plugin) — WordPress core, wp-includes as of 7.1
+     *   title_tag_support  current_theme_supports('title-tag'): WordPress prints
+     *                      the <title> (general-template.php:1515-1520)...
+     *   block_theme        ...or wp_is_block_theme(): a block template prints it
+     *                      whatever the theme supports (block-template.php:133-135).
+     *                      Both false: the theme prints its own <title>, if any.
+     *
+     * @param string       $plugin Value returned by detect_active_seo_plugin(), or 'none'.
+     * @param WP_Post|null $post   First post of the batch, for the warnings.
+     * @return object
+     */
+    private function read_seo_render_options($plugin, $post)
+    {
+        switch ( $plugin ) {
+            case 'rankmath':
+                $reads = array(
+                    'capitalize_titles' => function () {
+                        return (bool) \RankMath\Helper::get_settings( 'titles.capitalize_titles' );
+                    },
+                    'set_up'            => function () {
+                        return ! \RankMath\Helper::is_invalid_registration();
+                    },
+                );
+                break;
+            case 'yoast':
+                $reads = array();
+                break;
+            case 'seopress':
+                $reads = array(
+                    'titles_module_enabled'       => function () {
+                        return '1' === (string) seopress_get_toggle_option( 'titles' );
+                    },
+                    'legacy_title_renderer'       => function () {
+                        return (bool) apply_filters( 'seopress_old_pre_get_document_title', true );
+                    },
+                    'legacy_description_renderer' => function () {
+                        return (bool) apply_filters( 'seopress_old_wp_head_description', true );
+                    },
+                    'home_site_title'             => function () {
+                        return (string) seopress_get_service( 'TitleOption' )->getHomeSiteTitle();
+                    },
+                    'home_site_description'       => function () {
+                        return (string) seopress_get_service( 'TitleOption' )->getHomeDescriptionTitle();
+                    },
+                    'excerpt_length'              => function () {
+                        return (int) apply_filters( 'seopress_excerpt_length', 50 );
+                    },
+                );
+                break;
+            case 'aioseo':
+                // The deprecated options only apply when AIOSEO lists them in
+                // internalOptions->deprecatedOptions (Description.php:158-195);
+                // otherwise AIOSEO behaves as with their default, which is what is
+                // sent: descriptions generated, from the excerpt, no format.
+                $deprecated = function ( $option, $group, $default, $cast ) {
+                    return function () use ( $option, $group, $default, $cast ) {
+                        if ( ! in_array( $option, (array) aioseo()->internalOptions->deprecatedOptions, true ) ) {
+                            return $default;
+                        }
+                        $value = aioseo()->options->deprecated->searchAppearance->{ $group }->{ $option };
+                        return 'bool' === $cast ? (bool) $value : (string) $value;
+                    };
+                };
+                $reads = array(
+                    'run_shortcodes'                             => function () {
+                        return (bool) aioseo()->options->searchAppearance->advanced->runShortcodes;
+                    },
+                    'autogenerate_descriptions'                  => $deprecated( 'autogenerateDescriptions', 'advanced', true, 'bool' ),
+                    'use_content_for_autogenerated_descriptions' => $deprecated( 'useContentForAutogeneratedDescriptions', 'advanced', false, 'bool' ),
+                    'description_format'                         => $deprecated( 'descriptionFormat', 'global', '', 'string' ),
+                );
+                break;
+            case 'none':
+                $reads = array(
+                    'title_tag_support' => function () {
+                        return (bool) current_theme_supports( 'title-tag' );
+                    },
+                    'block_theme'       => function () {
+                        return function_exists( 'wp_is_block_theme' ) && wp_is_block_theme();
+                    },
+                );
+                break;
+            default:
+                // An unsupported SEO plugin: nothing of its own can be read, the
+                // WordPress settings below still are.
+                $reads = array();
+        }
+
+        // The WordPress settings every renderer depends on, sent whatever the
+        // plugin. A page ID is 0 when there is none, as WordPress stores it in
+        // page_on_front / page_for_posts: both only apply when the home page is
+        // a static page (show_on_front = 'page').
+        $reads['front_page_id'] = function () {
+            return 'page' === get_option( 'show_on_front' ) ? max( 0, (int) get_option( 'page_on_front' ) ) : 0;
+        };
+        $reads['posts_page_id'] = function () {
+            return 'page' === get_option( 'show_on_front' ) ? max( 0, (int) get_option( 'page_for_posts' ) ) : 0;
+        };
+        // The raw tagline, the value every SEO plugin reads with
+        // get_bloginfo( 'description' ): no wptexturize, no escaping. Each
+        // renderer applies its own transformations to it (see the contract).
+        $reads['site_tagline'] = function () {
+            return $this->read_raw_bloginfo( 'description' );
+        };
+
+        $options = array();
+        foreach ( $reads as $name => $read ) {
+            $options[ $name ] = $this->guard_seo_setting_read( $plugin, $name, $post, $read );
+        }
+        // An object in JSON even when empty (Yoast).
+        return (object) $options;
     }
 
     /**
@@ -7998,9 +9013,51 @@ class WP2AI_REST_API
             // Source inference — populated only when we can confirm auto-generation
             // from scraped values vs WordPress post data. Used by upsert_wp_posts
             // to upgrade 'none' sources to 'template' for sites without a SEO plugin.
-            'seo_title_source_inferred' => $this->infer_seo_title_source($wp_post_id, $seo_title),
-            'seo_desc_source_inferred'  => $this->infer_seo_desc_source($wp_post_id, $seo_description),
+            // Optional: an inference that throws (get_post, get_bloginfo filters)
+            // is sent null, "not inferred", and the scraped values still go.
+            'seo_title_source_inferred' => $this->guard_scrape_inference(function () use ($wp_post_id, $seo_title) {
+                return $this->infer_seo_title_source($wp_post_id, $seo_title);
+            }),
+            'seo_desc_source_inferred'  => $this->guard_scrape_inference(function () use ($wp_post_id, $seo_description) {
+                return $this->infer_seo_desc_source($wp_post_id, $seo_description);
+            }),
         );
+    }
+
+    /**
+     * scrape_post_seo(), for callers that must not stop on one page: its
+     * permalink and HTTP reads run filters any plugin can hook. A throw is a
+     * page that could not be read, null, as when the fetch fails; logged.
+     *
+     * @param int $wp_post_id WordPress post ID.
+     * @return array|null
+     */
+    private function scrape_post_seo_guarded( $wp_post_id )
+    {
+        try {
+            return $this->scrape_post_seo( $wp_post_id );
+        } catch ( \Throwable $e ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: published page of post %d not read — %s: %s in %s:%d. Handled as a page that could not be fetched.', (int) $wp_post_id, get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
+            return null;
+        }
+    }
+
+    /**
+     * Runs one source inference of scrape_post_seo(): null when it throws.
+     *
+     * @param callable $infer Returns the inferred source or null.
+     * @return string|null
+     */
+    private function guard_scrape_inference( callable $infer )
+    {
+        try {
+            return $infer();
+        } catch ( \Throwable $e ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: SEO source inference failed — %s: %s in %s:%d. Sent as not inferred.', get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
+            return null;
+        }
     }
 
     /**
@@ -8076,11 +9133,40 @@ class WP2AI_REST_API
      * the whole batch, not one per post. Sets seo_scraped = true on success so
      * the post won't be re-queued until the next sync.
      *
+     * The batch leaves the queue only once upsert_wp_posts has answered 2xx.
+     * A failed request — transport error or any other status, e.g. 500
+     * stored_rows_read_failed when the server cannot read what it stores —
+     * keeps it at the front of the queue, logs why, and holds the queue back
+     * (state in SEO_SCRAPE_RETRY_OPTION): 5 min, then doubling, at most 1 h
+     * between attempts (api_retry_delay()). After
+     * SEO_SCRAPE_MAX_ATTEMPTS failures in a row the batch is dropped, logged:
+     * its posts stay seo_scraped = false on the server, so the next sync queues
+     * them again. Posts whose page could not be fetched leave with their batch,
+     * as before: that is not the server's refusal.
+     *
      * Called automatically by poll_and_execute_events() on every cron tick.
      *
      * @return void
      */
     private function scrape_seo_batch()
+    {
+        // Its option reads and writes run option filters any plugin can hook:
+        // a throw ends this tick's scrape, logged; the queue is read again on
+        // the next tick, and the poll that called it has already run its events.
+        try {
+            $this->run_seo_scrape_batch();
+        } catch ( \Throwable $e ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: SEO scrape batch stopped — %s: %s in %s:%d. The queue is kept for the next cron tick.', get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
+        }
+    }
+
+    /**
+     * The work of scrape_seo_batch(), which guards it.
+     *
+     * @return void
+     */
+    private function run_seo_scrape_batch()
     {
         $connector_id     = (string) WP2AI_Storage::get( 'connector_id' );
         $connector_secret = (string) WP2AI_Storage::get( 'connector_secret' );
@@ -8095,42 +9181,181 @@ class WP2AI_REST_API
             return;
         }
 
+        // A previous batch failed: wait out its delay before trying again, so a
+        // server that keeps refusing is not hit on every cron tick.
+        $retry = (array) get_option( self::SEO_SCRAPE_RETRY_OPTION, array() );
+        if ( ! empty( $retry['next_at'] ) && time() < (int) $retry['next_at'] ) {
+            return;
+        }
+
         // Take up to 10 posts from the front of the queue.
         // 10 × ~1.5s wp_remote_get = ~15s — safe on O2Switch (30s PHP timeout).
-        $batch     = array_slice( $queue, 0, 10 );
-        $remaining = array_slice( $queue, 10 );
+        $batch = array_map( 'intval', array_slice( $queue, 0, 10 ) );
 
         $seo_data = array();
         foreach ( $batch as $wp_post_id ) {
-            $result = $this->scrape_post_seo( (int) $wp_post_id );
+            $result = $this->scrape_post_seo_guarded( (int) $wp_post_id );
             if ( $result !== null ) {
                 $seo_data[] = $result;
             }
         }
 
-        // Save remaining queue immediately (whether or not scraping succeeded)
-        // to avoid re-processing on next cycle even on partial failure.
-        update_option( 'wp2ai_seo_scrape_queue', $remaining, false );
-
         if ( empty( $seo_data ) ) {
+            // Nothing could be read from these pages: nothing to send, nothing
+            // the server could refuse.
+            $this->remove_from_seo_scrape_queue( $batch );
+            delete_option( self::SEO_SCRAPE_RETRY_OPTION );
             return;
         }
 
-        // Send scraped SEO data to Supabase (seo_only mode)
-        wp_remote_post(
-            trailingslashit( WP2AI_API_BASE_URL ) . 'upsert_wp_posts',
-            array(
-                'timeout'  => 15,
-                'blocking' => false, // fire-and-forget — next cycle handles failures via re-queue
-                'headers'  => array( 'Content-Type' => 'application/json' ),
-                'body'     => wp_json_encode( array(
-                    'connector_id'          => $connector_id,
-                    'connector_secret_hash' => hash( 'sha256', $connector_secret ),
-                    'seo_only'              => true,
-                    'seo_data'              => $seo_data,
-                ) ),
-            )
+        // Send scraped SEO data to Supabase (seo_only mode). Blocking: the batch
+        // only leaves the queue on the server's confirmation. An HTTP API filter
+        // that throws is a transport failure: the batch is kept and retried.
+        try {
+            $response = wp_remote_post(
+                trailingslashit( WP2AI_API_BASE_URL ) . 'upsert_wp_posts',
+                array(
+                    'timeout'  => 15,
+                    'blocking' => true,
+                    'headers'  => array( 'Content-Type' => 'application/json' ),
+                    'body'     => wp_json_encode( array(
+                        'connector_id'          => $connector_id,
+                        'connector_secret_hash' => hash( 'sha256', $connector_secret ),
+                        'seo_only'              => true,
+                        'seo_data'              => $seo_data,
+                    ) ),
+                )
+            );
+        } catch ( \Throwable $e ) {
+            $response = new WP_Error( 'http_request_failed', sprintf( 'The HTTP request to upsert_wp_posts threw %s: %s', get_class( $e ), $e->getMessage() ) );
+        }
+
+        $failure = $this->api_response_failure( $response );
+        if ( null === $failure ) {
+            $this->remove_from_seo_scrape_queue( $batch );
+            delete_option( self::SEO_SCRAPE_RETRY_OPTION );
+            return;
+        }
+
+        $attempts = ( isset( $retry['attempts'] ) ? (int) $retry['attempts'] : 0 ) + 1;
+        if ( $attempts >= self::SEO_SCRAPE_MAX_ATTEMPTS ) {
+            $this->remove_from_seo_scrape_queue( $batch );
+            delete_option( self::SEO_SCRAPE_RETRY_OPTION );
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf(
+                'wp2ai: SEO scrape batch (post IDs %s) refused by upsert_wp_posts %d times in a row, last: %s. Dropped from the local queue; the posts stay unscraped on the server and the next sync queues them again.',
+                implode( ', ', $batch ),
+                $attempts,
+                $this->describe_api_failure( $failure )
+            ) );
+            return;
+        }
+
+        $delay = $this->api_retry_delay( $attempts );
+        update_option( self::SEO_SCRAPE_RETRY_OPTION, array(
+            'attempts'   => $attempts,
+            'next_at'    => time() + $delay,
+            'last_error' => $this->describe_api_failure( $failure ),
+        ), false );
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log( sprintf(
+            'wp2ai: SEO scrape batch (post IDs %s) refused by upsert_wp_posts — %s. Kept in the queue, attempt %d of %d, next try in %ds.',
+            implode( ', ', $batch ),
+            $this->describe_api_failure( $failure ),
+            $attempts,
+            self::SEO_SCRAPE_MAX_ATTEMPTS,
+            $delay
+        ) );
+    }
+
+    /**
+     * Removes post IDs from the SEO scrape queue, re-reading it first so that IDs
+     * queued meanwhile — by a sync that ran during the scrape — are kept.
+     *
+     * @param int[] $wp_post_ids Post IDs to remove.
+     * @return void
+     */
+    private function remove_from_seo_scrape_queue( array $wp_post_ids )
+    {
+        $queue = array_map( 'intval', (array) get_option( 'wp2ai_seo_scrape_queue', array() ) );
+        update_option( 'wp2ai_seo_scrape_queue', array_values( array_diff( $queue, array_map( 'intval', $wp_post_ids ) ) ), false );
+    }
+
+    /**
+     * Returns why a response of the wp2ai API is a failure, or null for a 2xx.
+     *
+     * Every non-2xx status is a failure — 401 and 403 included. None of them is
+     * ever read as lost or revoked credentials: the connection is only dropped
+     * by an administrator (WP2AI_Admin::handle_disconnect()) or by the service
+     * itself through the authenticated revoke-connection route
+     * (handle_revoke_connection()). 'transient' marks what is worth retrying
+     * soon: a transport error, 429, and 5xx — 503 included, which the Edge
+     * Functions answer when their database is down while authenticating.
+     *
+     * @param array|WP_Error $response Return of wp_remote_post().
+     * @return array{status:int, code:string, message:string, transient:bool}|null
+     */
+    private function api_response_failure( $response )
+    {
+        if ( is_wp_error( $response ) ) {
+            return array(
+                'status'    => 0,
+                'code'      => (string) $response->get_error_code(),
+                'message'   => (string) $response->get_error_message(),
+                'transient' => true,
+            );
+        }
+
+        $status = (int) wp_remote_retrieve_response_code( $response );
+        if ( $status >= 200 && $status < 300 ) {
+            return null;
+        }
+
+        $body    = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+        $code    = '';
+        $message = '';
+        if ( is_array( $body ) && isset( $body['error'] ) ) {
+            if ( is_array( $body['error'] ) ) {
+                $code    = isset( $body['error']['code'] ) ? (string) $body['error']['code'] : '';
+                $message = isset( $body['error']['message'] ) ? (string) $body['error']['message'] : '';
+            } elseif ( is_string( $body['error'] ) ) {
+                $message = $body['error'];
+            }
+        }
+
+        return array(
+            'status'    => $status,
+            'code'      => $code,
+            'message'   => $message,
+            'transient' => 429 === $status || $status >= 500,
         );
+    }
+
+    /**
+     * One line for the PHP error log out of api_response_failure().
+     *
+     * @param array $failure Return of api_response_failure().
+     * @return string E.g. "HTTP 500 stored_rows_read_failed: …" or "transport error http_request_failed: …".
+     */
+    private function describe_api_failure( array $failure )
+    {
+        $head = $failure['status'] > 0 ? 'HTTP ' . $failure['status'] : 'transport error';
+        $code = '' !== $failure['code'] ? ' ' . $failure['code'] : '';
+        $msg  = '' !== $failure['message'] ? ': ' . substr( $failure['message'], 0, 300 ) : '';
+        return $head . $code . $msg;
+    }
+
+    /**
+     * Delay before the next attempt after $attempts failures in a row: 5 min,
+     * doubling, capped at 1 h — well above the 5-min cron, so a refusing server
+     * is never hit in a loop.
+     *
+     * @param int $attempts Failures so far, 1 or more.
+     * @return int Seconds.
+     */
+    private function api_retry_delay( $attempts )
+    {
+        return (int) min( self::API_RETRY_MAX_DELAY, self::API_RETRY_BASE_DELAY * pow( 2, max( 0, (int) $attempts - 1 ) ) );
     }
 
     /**
@@ -8158,21 +9383,139 @@ class WP2AI_REST_API
             return;
         }
 
-        wp_remote_post(
+        // $success: true (done), false (error), or 'partial' — a full sync that
+        // reached the end but left posts out.
+        $report = array(
+            'event_id'      => (string) $event_id,
+            'status'        => 'partial' === $success ? 'partial' : ($success ? 'done' : 'error'),
+            'error_message' => $error_message,
+        );
+        if (!$this->send_event_report($report, $connector_id, $connector_secret)) {
+            // Kept, not lost: the event's outcome is sent again by the next poll
+            // (flush_event_reports()). Left unreported, the server would reap it
+            // as an error whatever the action did.
+            $pending   = (array) get_option(self::EVENT_REPORTS_OPTION, array());
+            $pending[] = array_merge($report, array('attempts' => 1));
+            update_option(self::EVENT_REPORTS_OPTION, $pending, false);
+        }
+    }
+
+    /**
+     * Sends one event outcome to mark_event_done and waits for the answer.
+     *
+     * Blocking, 10 s at most: an outcome is only taken as recorded on a 2xx.
+     * A refusal is logged, with status, error code and message.
+     *
+     * 'partial' is only known to servers from 0.6.137 on: an older one answers
+     * 400 to it. The same outcome is then sent again as 'error', same message,
+     * and the fallback logged; $report is updated, so that a report kept for
+     * a retry is kept as what the server accepts.
+     *
+     * @param array  $report           event_id, status ('done' | 'error' | 'partial'), error_message.
+     * @param string $connector_id     Connector UUID.
+     * @param string $connector_secret Plain connector secret.
+     * @return bool Whether the server confirmed it.
+     */
+    private function send_event_report(array &$report, $connector_id, $connector_secret)
+    {
+        $failure = $this->post_event_report($report, $connector_id, $connector_secret);
+        if (null !== $failure && 'partial' === $report['status'] && 400 === (int) $failure['status']) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: mark_event_done refused status partial for event %s (%s); sent again as error, same message.',
+                $report['event_id'],
+                $this->describe_api_failure($failure)
+            ));
+            $report['status'] = 'error';
+            $failure = $this->post_event_report($report, $connector_id, $connector_secret);
+        }
+        return null === $failure;
+    }
+
+    /**
+     * One mark_event_done request. A refusal is logged.
+     *
+     * @param array  $report           event_id, status, error_message.
+     * @param string $connector_id     Connector UUID.
+     * @param string $connector_secret Plain connector secret.
+     * @return array|null The failure (api_response_failure()), null when confirmed.
+     */
+    private function post_event_report(array $report, $connector_id, $connector_secret)
+    {
+        $response = wp_remote_post(
             trailingslashit(WP2AI_API_BASE_URL) . 'mark_event_done',
             array(
                 'timeout'  => 10,
-                'blocking' => false,
+                'blocking' => true,
                 'headers'  => array('Content-Type' => 'application/json'),
                 'body'     => wp_json_encode(array(
-                    'event_id'              => $event_id,
+                    'event_id'              => $report['event_id'],
                     'connector_id'          => $connector_id,
                     'connector_secret_hash' => hash('sha256', $connector_secret),
-                    'status'                => $success ? 'done' : 'error',
-                    'error_message'         => $error_message,
+                    'status'                => $report['status'],
+                    'error_message'         => $report['error_message'],
                 )),
             )
         );
+
+        $failure = $this->api_response_failure($response);
+        if (null === $failure) {
+            return null;
+        }
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf(
+            'wp2ai: mark_event_done for event %s (%s) refused — %s.',
+            $report['event_id'],
+            $report['status'],
+            $this->describe_api_failure($failure)
+        ));
+        return $failure;
+    }
+
+    /**
+     * Sends again the event outcomes mark_event_done refused
+     * (EVENT_REPORTS_OPTION), once per poll — the 5-min cron, never in a loop.
+     * An outcome leaves the list when confirmed, or after
+     * SEO_SCRAPE_MAX_ATTEMPTS refusals, logged: the server then reaps the
+     * event as an error.
+     *
+     * @param string $connector_id     Connector UUID.
+     * @param string $connector_secret Plain connector secret.
+     * @return void
+     */
+    private function flush_event_reports($connector_id, $connector_secret)
+    {
+        $pending = (array) get_option(self::EVENT_REPORTS_OPTION, array());
+        if (empty($pending)) {
+            return;
+        }
+
+        $kept = array();
+        foreach ($pending as $report) {
+            // By reference: a 'partial' an older server refused is kept, if
+            // still unsent, as the 'error' it was sent as.
+            if ($this->send_event_report($report, $connector_id, $connector_secret)) {
+                continue;
+            }
+            $report['attempts'] = (int) $report['attempts'] + 1;
+            if ($report['attempts'] >= self::SEO_SCRAPE_MAX_ATTEMPTS) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf(
+                    'wp2ai: outcome of event %s (%s) refused %d times, given up; the server will reap the event as an error.',
+                    $report['event_id'],
+                    $report['status'],
+                    $report['attempts']
+                ));
+                continue;
+            }
+            $kept[] = $report;
+        }
+
+        if (empty($kept)) {
+            delete_option(self::EVENT_REPORTS_OPTION);
+        } else {
+            update_option(self::EVENT_REPORTS_OPTION, $kept, false);
+        }
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -8228,7 +9571,115 @@ class WP2AI_REST_API
             );
         }
 
-        return $this->push_posts(array($post), $connector_id, $connector_secret, 'post', null, $enqueue_seo_scrape);
+        $result = $this->push_posts(array($post), $connector_id, $connector_secret, 'post', null, $enqueue_seo_scrape);
+        if (true === $result && isset($this->unsent_posts[(int) $post->ID])) {
+            return new WP_Error(
+                'post_unreadable',
+                sprintf('Post %d could not be read for the sync (a filter or another plugin failed): %s', (int) $post->ID, $this->unsent_posts[(int) $post->ID]),
+                array('status' => 500)
+            );
+        }
+        return $result;
+    }
+
+    /**
+     * Why push_posts() left a post out, as sent to wp2ai: the exception class,
+     * its message and, when it is inside WordPress, the file and line, all
+     * cleaned as seo_read_warnings are (scrub_seo_warning_text(),
+     * scrub_seo_warning_file()): no post title or slug, no e-mail address, no
+     * absolute path. At most 300 characters.
+     *
+     * @param \Throwable $e    What the serialisation threw.
+     * @param WP_Post    $post The post left out.
+     * @return string
+     */
+    private function describe_unsent_post($e, $post)
+    {
+        $cause = get_class($e) . ': ' . $this->scrub_seo_warning_text($e->getMessage(), $post);
+        $file  = $this->scrub_seo_warning_file($e->getFile());
+        if (null !== $file) {
+            $cause .= sprintf(' (%s:%d)', $file, (int) $e->getLine());
+        }
+        return function_exists('mb_substr') ? mb_substr($cause, 0, 300) : substr($cause, 0, 300);
+    }
+
+    /**
+     * The posts left out, in the shape trigger-sync answers them:
+     * [{wp_post_id, error}], in the order they were met.
+     *
+     * @param array<int, string> $unsent wp_post_id => cause.
+     * @return array
+     */
+    private function unsent_posts_list(array $unsent)
+    {
+        $list = array();
+        foreach ($unsent as $id => $cause) {
+            $list[] = array('wp_post_id' => (int) $id, 'error' => (string) $cause);
+        }
+        return $list;
+    }
+
+    /**
+     * The report of a full sync that left posts out: the event is closed as
+     * an error, since mark_event_done knows only done and error, with a
+     * message that says it is partial and names each post and its cause.
+     * Fits the 4000 characters mark_event_done keeps.
+     *
+     * @param int                $total  Posts the walk read.
+     * @param array<int, string> $unsent wp_post_id => cause (at most
+     *                                   SYNC_UNSENT_KEEP of them).
+     * @param int                $count  Posts left out in all, $unsent included.
+     * @return string
+     */
+    private function describe_partial_sync($total, array $unsent, $count)
+    {
+        $message = sprintf(
+            'Partial sync: %d of %d posts synced; %d left out because their content could not be read (a filter or another plugin failed), each sent again on its next sync:',
+            max(0, $total - $count),
+            $total,
+            $count
+        );
+        $named = 0;
+        foreach ($unsent as $id => $cause) {
+            $item = sprintf(' post %d: %s;', (int) $id, $cause);
+            if (strlen($message) + strlen($item) > 3900) {
+                break;
+            }
+            $message .= $item;
+            $named++;
+        }
+        if ($named < $count) {
+            $message .= sprintf(' and %d more.', $count - $named);
+        }
+        return rtrim($message, ';') . ($named === $count ? '.' : '');
+    }
+
+    /**
+     * Reads a site-level value sent with every upsert_wp_posts batch. It runs
+     * WordPress filters (locale, rest_url, options) any plugin can hook: a read
+     * that throws gives '', which upsert_wp_posts ignores, keeping the value it
+     * stored, and a line in the PHP error log; the batch is sent.
+     *
+     * @param string   $label What is read, for the log line.
+     * @param callable $read  Returns the value.
+     * @return string
+     */
+    private function read_sync_site_value($label, callable $read)
+    {
+        static $logged = array();
+        try {
+            return (string) $read();
+        } catch (\Throwable $e) {
+            // Once per request and error: the post language fallback reads the
+            // same value for every post of the batch.
+            $key = md5($label . get_class($e) . $e->getMessage() . $e->getFile() . $e->getLine());
+            if (!isset($logged[$key])) {
+                $logged[$key] = true;
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: %s read failed — %s: %s in %s:%d. Sent empty; wp2ai keeps the stored value.', $label, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            }
+            return '';
+        }
     }
 
     /**
@@ -8237,13 +9688,15 @@ class WP2AI_REST_API
      * Strict priority order:
      *   1. WPML     — 'wpml_post_language_details' filter, when ICL_SITEPRESS_VERSION is defined.
      *   2. Polylang — pll_get_post_language($post_id, 'slug'), when the function exists.
-     *   3. Site     — detect_site_language(), when no multilingual plugin is active.
+     *   3. Site     — detect_site_language(), when no multilingual plugin is active;
+     *                 null when it cannot be read (the server then uses the site
+     *                 language it stored).
      *
      * The value is always normalised to its base subtag in lowercase:
      * 'fr_FR', 'fr-CA' and 'fr' all return 'fr'. Never returns a full locale.
      *
      * @param int $post_id WordPress post ID.
-     * @return string Two-letter lowercase language code (e.g. 'fr', 'en').
+     * @return string|null Two-letter lowercase language code (e.g. 'fr', 'en').
      */
     private function detect_post_language($post_id)
     {
@@ -8270,7 +9723,13 @@ class WP2AI_REST_API
         }
 
         // 3. No multilingual plugin active — the post inherits the site language.
-        return $this->detect_site_language();
+        // Unreadable (a locale filter that throws): null, which the server
+        // resolves to the site language it stored — the same source. A WPML or
+        // Polylang failure above has no such stand-in: it throws.
+        $site_language = $this->read_sync_site_value('site_language', function () {
+            return $this->detect_site_language();
+        });
+        return '' === $site_language ? null : $site_language;
     }
 
     /**
@@ -8289,6 +9748,1043 @@ class WP2AI_REST_API
 
         // Guard against an empty or malformed locale — English is the WP default.
         return strlen($code) === 2 ? $code : 'en';
+    }
+
+    /**
+     * Most SEO read warnings sent with one upsert_wp_posts request.
+     *
+     * The server stores at most this many per request and counts the rest as
+     * dropped; sending more would only be dropped there.
+     */
+    const SEO_READ_WARNINGS_MAX = 20;
+
+    /**
+     * Option holding the retry state of the SEO scrape queue's front batch:
+     * attempts, next_at (Unix time), last_error. See scrape_seo_batch().
+     */
+    const SEO_SCRAPE_RETRY_OPTION = 'wp2ai_seo_scrape_retry';
+
+    /**
+     * Failed attempts in a row after which a scrape batch is dropped.
+     */
+    const SEO_SCRAPE_MAX_ATTEMPTS = 5;
+
+    /**
+     * Option holding the posts whose save_post push was refused, for
+     * retry_failed_post_pushes(): ids (post ID => failed attempts), next_at.
+     */
+    const POST_PUSH_RETRY_OPTION = 'wp2ai_post_push_retry';
+
+    /**
+     * Option holding the event outcomes mark_event_done refused, for
+     * flush_event_reports(): a list of event_id, status, error_message, attempts.
+     */
+    const EVENT_REPORTS_OPTION = 'wp2ai_pending_event_reports';
+
+    /**
+     * Option holding the post changes not yet confirmed by notify_post_change:
+     * items ("post_id:event_type" => post_id, event_type, attempts) and next_at.
+     */
+    const POST_CHANGE_QUEUE_OPTION = 'wp2ai_post_change_queue';
+
+    /**
+     * First delay, and cap, in seconds, between retries of a request the wp2ai
+     * API refused. See api_retry_delay().
+     */
+    const API_RETRY_BASE_DELAY = 300;
+    const API_RETRY_MAX_DELAY  = 3600;
+
+    /**
+     * SEO read failures of the request being built, keyed by failure identity.
+     *
+     * Reset for every upsert_wp_posts request by push_posts() and filled by
+     * record_seo_read_failure(). Each entry is already in the shape of one
+     * seo_read_warnings item.
+     *
+     * @var array<string, array>
+     */
+    private $seo_read_warnings = array();
+
+    /**
+     * Posts the last push_posts() call left out because their content could
+     * not be read (see there): wp_post_id => cause, cleaned like a
+     * seo_read_warnings message (describe_unsent_post()). Callers report them
+     * to wp2ai: trigger-sync in its answer, and from it the sync_post and full
+     * sync events.
+     *
+     * @var array<int, string>
+     */
+    private $unsent_posts = array();
+
+    /**
+     * Whether a read of the seo_settings being built threw (the value was sent
+     * null with a warning). Reset by get_seo_settings(); read by
+     * get_seo_template_hash(), which then sends no hash.
+     *
+     * @var bool
+     */
+    private $seo_settings_read_failed = false;
+
+    /**
+     * What resolve_post_seo() gave for each post pushed by push_posts() in this
+     * PHP request, keyed by post ID: the values and sources actually sent.
+     *
+     * handle_sync_and_scrape() reuses it for a draft instead of reading the SEO
+     * plugin a second time, so its seo_only push can only ever restate what the
+     * sync just stored.
+     *
+     * @var array<int, array>
+     */
+    private $resolved_seo = array();
+
+    /**
+     * Returns the SEO plugin whose title and description the site renders, or
+     * null when none of the four supported ones is active.
+     *
+     * Same checks, in the same order, as get_seo_settings(): the plugin read by
+     * push_posts() is always the one reported in seo_settings.
+     *
+     * @return string|null 'rankmath' | 'yoast' | 'seopress' | 'aioseo' | null.
+     */
+    private function detect_active_seo_plugin()
+    {
+        if (class_exists('RankMath')) {
+            return 'rankmath';
+        }
+        if (defined('WPSEO_VERSION')) {
+            return 'yoast';
+        }
+        if (function_exists('seopress_init')) {
+            return 'seopress';
+        }
+        if (defined('AIOSEO_VERSION')) {
+            return 'aioseo';
+        }
+        return null;
+    }
+
+    /**
+     * SEO plugins that render a page's <title> and meta description but whose
+     * values this plugin cannot read, each recognised by a constant its main
+     * file defines unconditionally at load time — checked in the plugin
+     * sources on plugins.svn.wordpress.org (trunk, 2026-09-29):
+     *
+     *   The SEO Framework 5.1.4  autodescription.php:56    THE_SEO_FRAMEWORK_VERSION
+     *   Slim SEO 4.11.0          slim-seo.php:35           SLIM_SEO_VER
+     *   SmartCrawl 3.16.4        wpmu-dev-seo.php:176      SMARTCRAWL_PLUGIN_BASENAME
+     *   Squirrly SEO 14.2.6      squirrly.php:23           SQ_VERSION
+     *   WP Meta SEO 4.5.18       wp-meta-seo.php:199       WPMSEO_VERSION
+     *
+     * 'marker' is the constant tested, 'version' the one holding the version
+     * (null when the plugin defines none). A site without any of them is never
+     * reported: nothing here is inferred from hooks, options or leftover meta.
+     */
+    const UNMANAGED_SEO_PLUGINS = array(
+        'the-seo-framework' => array('marker' => 'THE_SEO_FRAMEWORK_VERSION', 'version' => 'THE_SEO_FRAMEWORK_VERSION'),
+        'slim-seo'          => array('marker' => 'SLIM_SEO_VER', 'version' => 'SLIM_SEO_VER'),
+        'smartcrawl'        => array('marker' => 'SMARTCRAWL_PLUGIN_BASENAME', 'version' => null),
+        'squirrly-seo'      => array('marker' => 'SQ_VERSION', 'version' => 'SQ_VERSION'),
+        'wp-meta-seo'       => array('marker' => 'WPMSEO_VERSION', 'version' => 'WPMSEO_VERSION'),
+    );
+
+    /**
+     * Returns the slug of an active SEO plugin that is not one of the four
+     * supported, or null. See UNMANAGED_SEO_PLUGINS for the criteria.
+     *
+     * @return string|null
+     */
+    private function detect_unmanaged_seo_plugin()
+    {
+        foreach (self::UNMANAGED_SEO_PLUGINS as $slug => $markers) {
+            if (defined($markers['marker'])) {
+                return $slug;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Records that the title and description of a post are rendered by an
+     * unsupported SEO plugin: one warning with field null (both fields), and a
+     * line in the PHP error log.
+     *
+     * The exception is always built here, so its message, file and line are the
+     * same for every post and for the site settings: record_seo_read_failure()
+     * merges them into one warning whose occurrences counts the posts.
+     *
+     * @param string  $slug Value returned by detect_unmanaged_seo_plugin().
+     * @param WP_Post $post Post being serialised.
+     * @return void
+     */
+    private function record_unmanaged_seo_plugin($slug, $post)
+    {
+        $e = new \RuntimeException(sprintf(
+            'The active SEO plugin (%s) is not supported: the title and meta description it renders cannot be read.',
+            $slug
+        ));
+        $this->record_seo_read_failure($slug, null, $post, $e, 'title and description');
+    }
+
+    /**
+     * The document title WordPress itself renders for a post when no SEO plugin
+     * is active — the logic of wp_get_document_title() for a singular page
+     * (wp-includes/general-template.php): the post title (single_post_title
+     * filter) and the site name, or the site name and tagline for the static
+     * front page; the document_title_separator, document_title_parts and
+     * document_title filters; wptexturize, which turns ' - ' into an en dash.
+     * Returned as plain text, entities decoded.
+     *
+     * Not applied: pre_get_document_title. It short-circuits all of the above,
+     * and whoever hooks it (an SEO plugin, a theme) answers for the current
+     * request, which is not this post's page here.
+     *
+     * @param WP_Post $post Post being serialised.
+     * @return string
+     */
+    private function wp_core_document_title($post)
+    {
+        $is_front_page = 'page' === get_option('show_on_front') && (int) get_option('page_on_front') === (int) $post->ID;
+
+        if ($is_front_page) {
+            $parts = array(
+                'title'   => get_bloginfo('name', 'display'),
+                'tagline' => get_bloginfo('description', 'display'),
+            );
+        } else {
+            $parts = array(
+                'title' => apply_filters('single_post_title', (string) $post->post_title, $post),
+                'site'  => get_bloginfo('name', 'display'),
+            );
+        }
+
+        $sep   = apply_filters('document_title_separator', '-');
+        $parts = apply_filters('document_title_parts', $parts);
+        $title = implode(" $sep ", array_filter((array) $parts));
+        $title = apply_filters('document_title', $title);
+        $title = wptexturize($title);
+
+        return trim(html_entity_decode(wp_strip_all_tags($title), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+
+    /**
+     * The separator of wp_core_document_title(), as displayed: the
+     * document_title_separator filter, then wptexturize on the spaced separator.
+     *
+     * @return string E.g. ' – ' for the default '-'.
+     */
+    private function wp_core_title_separator()
+    {
+        $sep = ' ' . apply_filters('document_title_separator', '-') . ' ';
+        return html_entity_decode(wptexturize($sep), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    }
+
+    /**
+     * Returns the running version of an SEO plugin, from the constant each one
+     * defines at load time, or null when it is not available.
+     *
+     * @param string $plugin Value returned by detect_active_seo_plugin().
+     * @return string|null
+     */
+    private function get_seo_plugin_version($plugin)
+    {
+        $constants = array(
+            'rankmath' => 'RANK_MATH_VERSION',
+            'yoast'    => 'WPSEO_VERSION',
+            'seopress' => 'SEOPRESS_VERSION',
+            'aioseo'   => 'AIOSEO_VERSION',
+        );
+        foreach (self::UNMANAGED_SEO_PLUGINS as $slug => $markers) {
+            if (null !== $markers['version']) {
+                $constants[$slug] = $markers['version'];
+            }
+        }
+        if (!isset($constants[$plugin]) || !defined($constants[$plugin])) {
+            return null;
+        }
+        $version = constant($constants[$plugin]);
+        return is_scalar($version) && (string) $version !== '' ? substr((string) $version, 0, 32) : null;
+    }
+
+    /**
+     * Resolves the SEO title and meta description of a post, as rendered in the
+     * page of that post, with the source of each.
+     *
+     * With a supported SEO plugin active, each field is read from that plugin on
+     * its own (see read_seo_field()):
+     *   'custom'      — the plugin holds a value written for this post;
+     *   'template'    — the plugin renders the value from its site template or
+     *                   its own automatic fallback (e.g. the excerpt);
+     *   'none'        — the plugin renders nothing for this field; value null;
+     *   'unavailable' — the plugin could not be read; value null, never a guess.
+     *
+     * With an SEO plugin active that is not one of the four supported (see
+     * detect_unmanaged_seo_plugin()), that plugin renders the page's title and
+     * description and neither can be read: both are 'unavailable' with a null
+     * value, and one warning with field null is recorded.
+     *
+     * Without any SEO plugin, WordPress renders its own document title
+     * (wp_core_document_title()), so that generic title is the real one here,
+     * and only here. WordPress renders no meta description at all, so the
+     * description is null. Both sources are then 'none'. If a theme does print
+     * a meta description, the seo_only scrape of the published page records it.
+     *
+     * @param WP_Post $post Post being serialised.
+     * @return array{seo_title:?string, seo_description:?string, seo_title_source:string, seo_desc_source:string}
+     */
+    private function resolve_post_seo($post)
+    {
+        $plugin = $this->detect_active_seo_plugin();
+
+        if (null === $plugin) {
+            $unmanaged = $this->detect_unmanaged_seo_plugin();
+            if (null !== $unmanaged) {
+                $this->record_unmanaged_seo_plugin($unmanaged, $post);
+                return array(
+                    'seo_title'        => null,
+                    'seo_description'  => null,
+                    'seo_title_source' => 'unavailable',
+                    'seo_desc_source'  => 'unavailable',
+                );
+            }
+
+            // WordPress' own title runs get_bloginfo( 'display' ) and the title
+            // filters, which any plugin or theme can hook: a filter that throws
+            // makes the title unavailable, as with an SEO plugin, never the sync.
+            try {
+                $core_title   = $this->wp_core_document_title($post);
+                $title_source = 'none';
+            } catch (\Throwable $e) {
+                $this->record_seo_read_failure('none', 'seo_title', $post, $e);
+                $core_title   = null;
+                $title_source = 'unavailable';
+            }
+
+            return array(
+                'seo_title'        => $core_title,
+                'seo_description'  => null,
+                'seo_title_source' => $title_source,
+                'seo_desc_source'  => 'none',
+            );
+        }
+
+        $title = $this->read_seo_field($plugin, 'seo_title', $post);
+        $desc  = $this->read_seo_field($plugin, 'seo_description', $post);
+
+        return array(
+            'seo_title'        => $title['value'],
+            'seo_description'  => $desc['value'],
+            'seo_title_source' => $title['source'],
+            'seo_desc_source'  => $desc['source'],
+        );
+    }
+
+    /**
+     * Reads one SEO field of a post from the active SEO plugin, so that a failure
+     * can never take the sync — or the other field — down with it.
+     *
+     * These APIs are not ours: a method renamed or removed in an update, or a
+     * plugin that is not fully booted in a REST/loopback context, throws an
+     * \Error — which a catch on \Exception does not see, and which as a fatal
+     * ended the whole batch before a single post was sent (AIOSEO,
+     * Meta\Title::get() on 2026-09-19). Catching \Throwable here turns any such
+     * failure into 'unavailable' for this field only: the value is sent as null,
+     * never replaced by a guess, and the failure is recorded as a warning for
+     * wp2ai and in the PHP error log (record_seo_read_failure()).
+     *
+     * A reader returning anything but a string is a failure too: it means the
+     * plugin API no longer behaves as the one this code was written against.
+     *
+     * @param string  $plugin Value returned by detect_active_seo_plugin().
+     * @param string  $field  'seo_title' | 'seo_description'.
+     * @param WP_Post $post   Post being serialised.
+     * @return array{value:?string, source:string}
+     */
+    private function read_seo_field($plugin, $field, $post)
+    {
+        try {
+            switch ($plugin) {
+                case 'rankmath':
+                    $read = $this->read_rankmath_seo_field($field, $post);
+                    break;
+                case 'yoast':
+                    $read = $this->read_yoast_seo_field($field, $post);
+                    break;
+                case 'seopress':
+                    $read = $this->read_seopress_seo_field($field, $post);
+                    break;
+                case 'aioseo':
+                    $read = $this->read_aioseo_seo_field($field, $post);
+                    break;
+                default:
+                    throw new \UnexpectedValueException('No SEO field reader for this plugin.');
+            }
+
+            if (!is_string($read['value'])) {
+                throw new \UnexpectedValueException(sprintf(
+                    'The %s API returned %s instead of a string.',
+                    'seo_title' === $field ? 'title' : 'description',
+                    gettype($read['value'])
+                ));
+            }
+
+            // Same decoding as scrape_post_seo(), so both passes compare equal.
+            $value = trim(html_entity_decode($read['value'], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            if ($value === '') {
+                return array('value' => null, 'source' => 'none');
+            }
+            return array('value' => $value, 'source' => $read['custom'] ? 'custom' : 'template');
+        } catch (\Throwable $e) {
+            $this->record_seo_read_failure($plugin, $field, $post, $e);
+            return array('value' => null, 'source' => 'unavailable');
+        }
+    }
+
+    /**
+     * Yoast SEO: the value its front end renders for the post, through its public
+     * Meta surface — the same indexable and presentation the <title> and meta
+     * description presenters output (reference: Yoast SEO 28.6).
+     *
+     *   YoastSEO()->meta->for_post()        src/surfaces/meta-surface.php:196
+     *   Meta::__get() → presenter->get()    src/surfaces/values/meta.php:163
+     *   title: Title_Presenter::get()       src/presenters/title-presenter.php:38
+     *   description: Meta_Description_Presenter::get()
+     *                                       src/presenters/meta-description-presenter.php:50
+     *
+     * Storage: the post's own value is the indexable's title / description column
+     * (wp_yoast_indexable, built from _yoast_wpseo_title / _yoast_wpseo_metadesc);
+     * without it the presentation falls back to the title-{post_type} /
+     * metadesc-{post_type} templates of the wpseo_titles option
+     * (src/presentations/indexable-post-type-presentation.php:147 and :168).
+     * A post value is 'custom', a template 'template'.
+     *
+     * @param string  $field 'seo_title' | 'seo_description'.
+     * @param WP_Post $post  Post being serialised.
+     * @return array{value:mixed, custom:bool}
+     */
+    private function read_yoast_seo_field($field, $post)
+    {
+        $meta = YoastSEO()->meta->for_post($post->ID);
+        if (!is_object($meta)) {
+            throw new \UnexpectedValueException('YoastSEO()->meta->for_post() returned no indexable for this post.');
+        }
+
+        if ('seo_title' === $field) {
+            // Title_Presenter::get() goes through wp_get_document_title(), which
+            // falls back to the title of the current request when the Yoast title
+            // is empty. An empty raw title is therefore answered here: it would
+            // otherwise come back as some other page's title.
+            if (trim((string) $meta->presentation->title) === '') {
+                return array('value' => '', 'custom' => false);
+            }
+            try {
+                $value = $meta->title;
+            } finally {
+                $this->remove_leaked_yoast_title_filter();
+            }
+            return array(
+                'value'  => $value,
+                'custom' => trim((string) $meta->indexable->title) !== '',
+            );
+        }
+
+        return array(
+            'value'  => $meta->meta_description,
+            'custom' => trim((string) $meta->indexable->description) !== '',
+        );
+    }
+
+    /**
+     * Removes a Yoast Title_Presenter left hooked on pre_get_document_title.
+     *
+     * Title_Presenter::get() adds [$presenter, 'get_title'] to that filter,
+     * calls wp_get_document_title() and removes it afterwards, with nothing in
+     * between to guarantee the removal (src/presenters/title-presenter.php:40-42).
+     * When the read throws — a wpseo_title callback of another plugin, say —
+     * the presenter of that post stays hooked, and every later title of the
+     * batch goes through it: it fails again, or comes back as that post's
+     * title. Only Title_Presenter callbacks are touched, at Yoast's priority.
+     *
+     * @return void
+     */
+    private function remove_leaked_yoast_title_filter()
+    {
+        global $wp_filter;
+        if (!isset($wp_filter['pre_get_document_title']->callbacks[15]) || !class_exists('Yoast\WP\SEO\Presenters\Title_Presenter', false)) {
+            return;
+        }
+        foreach ($wp_filter['pre_get_document_title']->callbacks[15] as $callback) {
+            $function = isset($callback['function']) ? $callback['function'] : null;
+            if (is_array($function) && $function[0] instanceof \Yoast\WP\SEO\Presenters\Title_Presenter && 'get_title' === $function[1]) {
+                remove_filter('pre_get_document_title', $function, 15);
+            }
+        }
+    }
+
+    /**
+     * Throws when Rank Math is installed but not set up, in terms a site owner
+     * can act on.
+     *
+     * Rank Math 1.0.279 stops loading right after its registration check when
+     * the registration is invalid (rank-math.php:299-302): no replacement
+     * variables, no front end, nothing in the page's head. Invalid means
+     * (includes/helpers/class-conditional.php:97-108): neither the
+     * RANK_MATH_REGISTRATION_SKIP constant nor the rank_math_registration_skip
+     * option — which "Skip" in its setup wizard sets
+     * (includes/admin/class-registration.php:279-287) — and no connected Rank
+     * Math account (is_site_connected(), class-conditional.php:86-90).
+     *
+     * The read of that post stays 'unavailable', as before: only the message of
+     * the warning changes, from a bare "setup() on null" to the cause. Built in
+     * one place so every read reports it with the same message, file and line,
+     * and record_seo_read_failure() merges them.
+     *
+     * @return void
+     * @throws \RuntimeException When Rank Math's registration is invalid.
+     */
+    private function assert_rankmath_set_up()
+    {
+        if (\RankMath\Helper::is_invalid_registration()) {
+            throw new \RuntimeException('Rank Math is installed but not set up: its setup wizard was neither completed with a Rank Math account nor skipped, so Rank Math outputs no SEO title or meta description on the site.');
+        }
+    }
+
+    /**
+     * Rank Math: the value of its Singular paper — the class its front end uses
+     * for a post — with the post context set up the way Rank Math's own
+     * Singular::get_seo_meta() does it, then the frontend/title and
+     * frontend/description filters and clean-up of Paper::get_title() /
+     * get_description() (reference: Rank Math 1.0.279).
+     *
+     *   context set-up          includes/frontend/paper/class-singular.php:139-143
+     *   Singular::title()       includes/frontend/paper/class-singular.php:38
+     *   Singular::description() includes/frontend/paper/class-singular.php:47
+     *   Paper::get_title()      includes/frontend/paper/class-paper.php:146
+     *   Paper::get_description() includes/frontend/paper/class-paper.php:183
+     *
+     * Storage: the post's own value is the rank_math_title / rank_math_description
+     * post meta, read through RankMath\Post::get_meta() — the exact test
+     * Singular uses before any fallback (class-singular.php:199 and :228). Without
+     * it: the pt_{post_type}_title template of rank-math-options-titles, and for
+     * the description the excerpt, then the pt_{post_type}_description template
+     * (class-singular.php:205 and :234-241). A post value is 'custom', anything
+     * else 'template'.
+     *
+     * @param string  $field 'seo_title' | 'seo_description'.
+     * @param WP_Post $post  Post being serialised.
+     * @return array{value:mixed, custom:bool}
+     */
+    private function read_rankmath_seo_field($field, $post)
+    {
+        $previous_post   = isset($GLOBALS['post']) ? $GLOBALS['post'] : null;
+        $GLOBALS['post'] = $post; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restored below, as Rank Math's get_seo_meta() does.
+        setup_postdata($post);
+
+        try {
+            $this->assert_rankmath_set_up();
+            rank_math()->variables->setup();
+
+            $paper = new \RankMath\Paper\Singular();
+            $paper->set_object($post);
+
+            if ('seo_title' === $field) {
+                $custom = \RankMath\Post::get_meta('title', $post->ID) !== '';
+                $value  = apply_filters('rank_math/frontend/title', $paper->title());
+                if (is_string($value) && $value !== '') {
+                    $value = (string) preg_replace('[\s\s+]', ' ', $value);
+                    if (\RankMath\Helper::get_settings('titles.capitalize_titles')) {
+                        $value = \RankMath\Helpers\Str::mb_ucwords($value);
+                    }
+                    $value = wp_strip_all_tags(stripslashes($value), true);
+                }
+                return array('value' => $value, 'custom' => $custom);
+            }
+
+            $custom = \RankMath\Post::get_meta('description', $post->ID) !== '';
+            $value  = apply_filters('rank_math/frontend/description', trim((string) $paper->description()));
+            if (is_string($value) && $value !== '') {
+                $value = wp_strip_all_tags(stripslashes($value), true);
+            }
+            return array('value' => $value, 'custom' => $custom);
+        } finally {
+            wp_reset_postdata();
+            $GLOBALS['post'] = $previous_post; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
+        }
+    }
+
+    /**
+     * SEOPress: the value of its Metas services, as its own REST API resolves a
+     * post (src/Actions/Api/GetPost.php:79-82), with the post context built by
+     * ContextPage::buildContextWithCurrentId() (src/Services/Context/ContextPage.php:183)
+     * — reference: SEOPress 10.2.
+     *
+     * TitleMeta::getTitleForPost() and DescriptionMeta::getDescriptionForPost()
+     * (src/Services/Metas/Title/TitleMeta.php:48, src/Services/Metas/Description/DescriptionMeta.php:66)
+     * are walked here step by step — same specification services, same order,
+     * same filters — for one reason: they take the post from the
+     * seopress_dyn_variables_fn filter first, whose result is memoized for the
+     * whole request from the global $post (seopress.php:316). In a loop over a
+     * batch that would hand every post the values of the first one. The post
+     * here always comes from the context built for this post.
+     *
+     * The global $post is set to the post for the duration of the read, as on
+     * its own page: some SEOPress tags read it rather than their context —
+     * %%post_excerpt%% calls get_the_excerpt() without a post
+     * (src/Tags/PostExcerpt.php:44) and would otherwise skip the excerpt.
+     *
+     * Storage: the post's own value is the _seopress_titles_title /
+     * _seopress_titles_desc post meta; without it the seopress_titles_single_titles
+     * template of the post type (TitleOption::getTitleFromSingle() /
+     * getSingleCptDesc()), else SEOPress' built-in default
+     * (MetasDefaultValues), with %%tags%% replaced by TagsToString. A post value
+     * is 'custom', anything else 'template'.
+     *
+     * @param string  $field 'seo_title' | 'seo_description'.
+     * @param WP_Post $post  Post being serialised.
+     * @return array{value:mixed, custom:bool}
+     */
+    private function read_seopress_seo_field($field, $post)
+    {
+        $previous_post   = isset($GLOBALS['post']) ? $GLOBALS['post'] : null;
+        $GLOBALS['post'] = $post; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Restored below.
+        setup_postdata($post);
+
+        try {
+            return $this->read_seopress_seo_field_in_context($field, $post);
+        } finally {
+            wp_reset_postdata();
+            $GLOBALS['post'] = $previous_post; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited
+        }
+    }
+
+    /**
+     * Body of read_seopress_seo_field(), run with the global $post set.
+     *
+     * @param string  $field 'seo_title' | 'seo_description'.
+     * @param WP_Post $post  Post being serialised.
+     * @return array{value:mixed, custom:bool}
+     */
+    private function read_seopress_seo_field_in_context($field, $post)
+    {
+        $context = seopress_get_service('ContextPage')->buildContextWithCurrentId($post->ID)->getContext();
+        if (!isset($context['post']) || !is_object($context['post'])) {
+            throw new \UnexpectedValueException('SEOPress ContextPage built no post context for this post.');
+        }
+
+        // SEOPress renders nothing for this field: the page shows WordPress' own
+        // document title, and no meta description.
+        if ($this->seopress_renders_nothing($field, $post, $context)) {
+            return array(
+                'value'  => 'seo_title' === $field ? $this->wp_core_document_title($post) : '',
+                'custom' => false,
+            );
+        }
+
+        if ('seo_title' === $field) {
+            // Order of TitleMeta::createDefaultSpecifications() (TitleMeta.php:28-38).
+            $specifications = array(
+                'HomepageSpecification',
+                'StaticHomepageSpecification',
+                'SingularSpecification',
+                'PostTypeArchiveSpecification',
+                'TaxonomySpecification',
+                'AuthorSpecification',
+                'SearchSpecification',
+                'NotFound404Specification',
+                'DefaultTitleSpecification',
+            );
+            $param_key  = 'title';
+            $meta_value = (string) get_post_meta($post->ID, '_seopress_titles_title', true);
+        } else {
+            // Order of DescriptionMeta::createDefaultSpecifications() (DescriptionMeta.php:39-54).
+            $specifications = array(
+                'StaticHomepageDescriptionSpecification',
+                'HomepageDescriptionSpecification',
+                'BlogPageDescriptionSpecification',
+                'LatestPostsDescriptionSpecification',
+                'BuddyPressDescriptionSpecification',
+                'SingularDescriptionSpecification',
+                'PostTypeArchiveDescriptionSpecification',
+                'TaxonomyDescriptionSpecification',
+                'AuthorDescriptionSpecification',
+                'DateDescriptionSpecification',
+                'SearchDescriptionSpecification',
+                'NotFound404DescriptionSpecification',
+                'DefaultDescriptionSpecification',
+            );
+            $param_key  = 'description';
+            $meta_value = (string) get_post_meta($post->ID, '_seopress_titles_desc', true);
+        }
+
+        $value = $meta_value;
+        foreach ($specifications as $service_name) {
+            $specification = seopress_get_service($service_name);
+            $params        = array('post' => $context['post'], $param_key => $value, 'context' => $context);
+            if ($specification->isSatisfyBy($params)) {
+                $value = $specification->getValue($params);
+                break;
+            }
+        }
+
+        if ('seo_title' === $field) {
+            // TitleMeta.php:78-80, then the final replace of TitleMeta::getValue() (:151).
+            if (has_filter('seopress_titles_title')) {
+                $value = apply_filters('seopress_titles_title', $value, $context);
+            }
+            $value = seopress_get_service('TagsToString')->replace($value, $context);
+        } elseif (has_filter('seopress_titles_desc')) {
+            // DescriptionMeta.php:143-145.
+            $value = apply_filters('seopress_titles_desc', $value, $context);
+        }
+
+        return array('value' => $value, 'custom' => trim($meta_value) !== '');
+    }
+
+    /**
+     * Whether SEOPress outputs nothing for a field of this post, so that the page
+     * shows WordPress' document title, or no meta description (SEOPress 10.2).
+     *
+     * - The Titles & Metas module is off: SEOPress does not load its title and
+     *   description output at all (inc/functions/options.php:25).
+     * - The default front-end renderers — seopress_titles_the_title() and
+     *   seopress_titles_the_description_content(), used while the
+     *   seopress_old_pre_get_document_title / seopress_old_wp_head_description
+     *   filters are true (inc/functions/options-titles-metas.php:420, :776) —
+     *   return '' when the post has no value of its own and:
+     *     either field the post is the static posts page: not singular, so
+     *                  only its own value is used (:157-163, :506-510);
+     *     title        the post type has no title template ("DEFAULT GLOBAL",
+     *                  :266-333), or the post is the static front page and the
+     *                  home title is empty (:150-155); pre_get_document_title then
+     *                  gets '' and WordPress builds its own title;
+     *     description  the post is the static front page and the home
+     *                  description is empty (:499-503). Elsewhere an empty
+     *                  template falls back to the excerpt or content (:668-673),
+     *                  which the Metas specifications render the same way.
+     *   The Metas specifications read otherwise — MetasDefaultValues for an
+     *   empty title template — so they only answer when this returns false.
+     *
+     * @param string  $field   'seo_title' | 'seo_description'.
+     * @param WP_Post $post    Post being serialised.
+     * @param array   $context SEOPress context built for the post.
+     * @return bool
+     */
+    private function seopress_renders_nothing($field, $post, array $context)
+    {
+        if ('1' !== (string) seopress_get_toggle_option('titles')) {
+            return true;
+        }
+
+        $is_title = 'seo_title' === $field;
+        $legacy   = $is_title
+            ? apply_filters('seopress_old_pre_get_document_title', true)
+            : apply_filters('seopress_old_wp_head_description', true);
+        if (!$legacy) {
+            return false;
+        }
+
+        $own = get_post_meta($post->ID, $is_title ? '_seopress_titles_title' : '_seopress_titles_desc', true);
+        if ('' !== (string) $own) {
+            return false;
+        }
+
+        // The static posts page is not singular: only its own value is rendered
+        // ("BLOG PAGE", options-titles-metas.php:157-163 and :506-510), whatever
+        // the page template.
+        if ($this->is_static_posts_page($post)) {
+            return true;
+        }
+
+        $title_option = seopress_get_service('TitleOption');
+        if (!empty($context['is_front_page'])) {
+            $home = $is_title ? $title_option->getHomeSiteTitle() : $title_option->getHomeDescriptionTitle();
+            return '' === (string) $home;
+        }
+
+        return $is_title && '' === (string) $title_option->getSingleCptTitle($post->ID);
+    }
+
+    /**
+     * All in One SEO: Meta\Title::getPostTitle() and
+     * Meta\Description::getPostDescription(), the methods its front end reaches
+     * for a post (reference: AIOSEO 5.0.2).
+     *
+     *   Title::getPostTitle()             app/Common/Meta/Title.php:136
+     *   Description::getPostDescription() app/Common/Meta/Description.php:142
+     *   MetaData::getMetaData()           app/Common/Meta/MetaData.php:99
+     *
+     * Storage: the post's own value lives in AIOSEO's own aioseo_posts table
+     * (Models\Post), read through MetaData::getMetaData() — the exact test both
+     * methods use before any fallback (Title.php:150, Description.php:155).
+     * Without it: the post-type template of the aioseo options, then the excerpt
+     * or the content for the description, #tags replaced. A post value is
+     * 'custom', anything else 'template'.
+     *
+     * @param string  $field 'seo_title' | 'seo_description'.
+     * @param WP_Post $post  Post being serialised.
+     * @return array{value:mixed, custom:bool}
+     */
+    private function read_aioseo_seo_field($field, $post)
+    {
+        $aioseo    = aioseo();
+        $meta_data = $aioseo->meta->metaData->getMetaData($post);
+        $column    = 'seo_title' === $field ? 'title' : 'description';
+        $custom    = is_object($meta_data) && !empty($meta_data->{$column});
+
+        $value = 'seo_title' === $field
+            ? $aioseo->meta->title->getPostTitle($post)
+            : $aioseo->meta->description->getPostDescription($post);
+
+        // The static posts page is rendered through the home page branch
+        // (Meta\Description::getDescription(), is_home()): an empty description
+        // becomes the site tagline there (app/Common/Meta/Description.php:43-47).
+        // The post it reads is this page itself, not the front page:
+        // getPostDescription(page_on_front) resolves through
+        // helpers->getPost(), which returns page_for_posts while is_home()
+        // (app/Common/Traits/Helpers/WpContext.php:229-240). The title needs
+        // nothing: getPostTitle() is never empty (Title.php:163-166).
+        if ('seo_description' === $field && is_string($value) && '' === trim($value) && $this->is_static_posts_page($post)) {
+            $value = $aioseo->helpers->decodeHtmlEntities(get_bloginfo('description'));
+        }
+
+        return array('value' => $value, 'custom' => $custom);
+    }
+
+    /**
+     * Whether a post is the static posts page: the page WordPress serves as the
+     * blog home (is_home()) when the front page is a static page.
+     *
+     * @param WP_Post $post Post being serialised.
+     * @return bool
+     */
+    private function is_static_posts_page($post)
+    {
+        return 'page' === get_option('show_on_front') && (int) get_option('page_for_posts') === (int) $post->ID;
+    }
+
+    /**
+     * Records a failed SEO field read: one seo_read_warnings item for wp2ai, and
+     * one line in the PHP error log.
+     *
+     * Warnings are deduplicated per request on the same identity the server
+     * merges on — plugin, version, field, error class, message, file, line —
+     * keeping the first post it happened on and counting the distinct posts it
+     * happened on in occurrences: a broken plugin API fails identically on every
+     * post of a batch, and one post can hit the same failure in several reads
+     * (the site settings are four of them).
+     *
+     * What leaves the site is scrubbed first (scrub_seo_warning_text() and
+     * scrub_seo_warning_file()): no post content, no personal data, no absolute
+     * server path. The local log keeps the raw exception — it stays on the site.
+     * It is written once per distinct failure per PHP request.
+     *
+     * @param string      $plugin Value returned by detect_active_seo_plugin().
+     * @param string|null $field  'seo_title' | 'seo_description', or null when the
+     *                            failure is not about one field of the post.
+     * @param WP_Post     $post   Post being serialised (first of the batch for a
+     *                            site-level read).
+     * @param \Throwable  $e      The failure.
+     * @param string|null $what   What was read, for the log line; defaults to $field.
+     * @return void
+     */
+    private function record_seo_read_failure($plugin, $field, $post, $e, $what = null)
+    {
+        static $logged = array();
+
+        $warning = array(
+            'seo_plugin'         => $plugin,
+            'seo_plugin_version' => $this->get_seo_plugin_version($plugin),
+            'wp_post_id'         => (int) $post->ID,
+            'occurrences'        => 1,
+            'field'              => $field,
+            'error_class'        => substr(get_class($e), 0, 200),
+            'error_message'      => $this->scrub_seo_warning_text($e->getMessage(), $post),
+            'error_file'         => $this->scrub_seo_warning_file($e->getFile()),
+            'error_line'         => max(0, (int) $e->getLine()),
+        );
+
+        $key = md5((string) wp_json_encode(array(
+            $warning['seo_plugin'],
+            $warning['seo_plugin_version'],
+            $warning['field'],
+            $warning['error_class'],
+            $warning['error_message'],
+            $warning['error_file'],
+            $warning['error_line'],
+        )));
+
+        if (!isset($this->seo_read_warnings[$key])) {
+            $warning['_post_ids']          = array((int) $post->ID => true);
+            $this->seo_read_warnings[$key] = $warning;
+        } elseif (!isset($this->seo_read_warnings[$key]['_post_ids'][(int) $post->ID])) {
+            $this->seo_read_warnings[$key]['_post_ids'][(int) $post->ID] = true;
+            $this->seo_read_warnings[$key]['occurrences']++;
+        }
+
+        if (!isset($logged[$key])) {
+            $logged[$key] = true;
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic, not debug code; see the comment above.
+            error_log(sprintf(
+                'wp2ai: %s %s read failed while syncing post %d — %s: %s in %s:%d. The value is sent as null and reported to wp2ai; the sync continues. Logged once per request for this error.',
+                $plugin,
+                null !== $what ? $what : (null !== $field ? $field : 'SEO'),
+                (int) $post->ID,
+                get_class($e),
+                $e->getMessage(),
+                $e->getFile(),
+                $e->getLine()
+            ));
+        }
+    }
+
+    /**
+     * Returns the SEO read warnings of the request being built, as the
+     * seo_read_warnings list, and clears them.
+     *
+     * Capped at SEO_READ_WARNINGS_MAX; what is left out is logged locally, since
+     * the server would only have dropped it.
+     *
+     * @return array[]
+     */
+    private function take_seo_read_warnings()
+    {
+        $warnings = array();
+        foreach ($this->seo_read_warnings as $warning) {
+            unset($warning['_post_ids']);
+            $warnings[] = $warning;
+        }
+        $this->seo_read_warnings = array();
+
+        if (count($warnings) > self::SEO_READ_WARNINGS_MAX) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: %d distinct SEO read warnings in one sync request; only the first %d are sent to wp2ai. Every one of them is in this log.',
+                count($warnings),
+                self::SEO_READ_WARNINGS_MAX
+            ));
+            $warnings = array_slice($warnings, 0, self::SEO_READ_WARNINGS_MAX);
+        }
+
+        return $warnings;
+    }
+
+    /**
+     * Makes an exception message safe to send to wp2ai.
+     *
+     * Plugin error messages are about code, but may quote what they were working
+     * on. Removed, in this order:
+     * - the post's title and its slug: every occurrence, as a whole word
+     *   (not inside a longer word), case-insensitively, whatever their length,
+     *   replaced by "[post]";
+     * - e-mail addresses, replaced by "[email]";
+     * - every absolute path. Under the plugins directory, wp-content or the
+     *   WordPress root it becomes relative to it ("plugins/some-plugin/a.php");
+     *   any other one, anywhere in the message, Unix or Windows, becomes
+     *   "[path]" (it can carry an account name). A path is a "/" that starts a
+     *   word, after a space, a bracket, a quote or a colon, but not one inside a
+     *   web URL, a relative path or a number; or a drive letter followed by
+     *   ":\" or ":/".
+     * Capped at the 1000 characters the server keeps.
+     *
+     * @param string  $text Raw message.
+     * @param WP_Post $post Post being serialised.
+     * @return string Never empty: the server rejects a warning without a message.
+     */
+    private function scrub_seo_warning_text($text, $post)
+    {
+        $text = (string) $text;
+
+        foreach (array((string) $post->post_title, (string) $post->post_name) as $own) {
+            $own = trim($own);
+            if ('' === $own) {
+                continue;
+            }
+            $pattern = '/(?<![\p{L}\p{N}_])' . preg_quote($own, '/') . '(?![\p{L}\p{N}_])/iu';
+            $scrubbed = preg_replace($pattern, '[post]', $text);
+            if (is_string($scrubbed)) {
+                $text = $scrubbed;
+            }
+        }
+
+        $text = (string) preg_replace('/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', '[email]', $text);
+
+        foreach ($this->seo_warning_path_roots() as $root => $label) {
+            $text = str_replace(array($root, str_replace('/', '\\', $root)), $label, $text);
+        }
+
+        // Any absolute path left: outside every WordPress root. Web URLs are
+        // kept as they are; any other "/" starting a word (after a space, a
+        // bracket, a quote, a colon as in path lists, file:// or phar://)
+        // starts a path, as does a drive letter.
+        $scrubbed = preg_replace_callback(
+            '#(?:https?|ftp)://[^\s\'"<>]*|(?<![\w./\\\\\-])/[^\s\'"()<>,;:*?|]+|(?<![\w])[A-Za-z]:[\\\\/][^\s\'"()<>,;*?|]*#u',
+            function ($match) {
+                return preg_match('#^(?:https?|ftp)://#i', $match[0]) ? $match[0] : '[path]';
+            },
+            $text
+        );
+        if (is_string($scrubbed)) {
+            $text = $scrubbed;
+        }
+
+        $text = trim($text);
+        if ($text === '') {
+            $text = '(no message)';
+        }
+
+        return function_exists('mb_substr') ? mb_substr($text, 0, 1000) : substr($text, 0, 1000);
+    }
+
+    /**
+     * Returns a file path relative to the plugins directory, wp-content or the
+     * WordPress root, for the error_file of a warning.
+     *
+     * A file outside all of them — a symlinked or shared library, a PHAR,
+     * eval()'d code — yields null: no segment of a path outside WordPress ever
+     * leaves the site.
+     *
+     * @param string $file Absolute path from the exception.
+     * @return string|null
+     */
+    private function scrub_seo_warning_file($file)
+    {
+        $file = str_replace('\\', '/', (string) $file);
+        if ($file === '') {
+            return null;
+        }
+
+        foreach ($this->seo_warning_path_roots() as $root => $label) {
+            if (strpos($file, $root) === 0) {
+                $file = $label . substr($file, strlen($root));
+                return strlen($file) > 500 ? substr($file, -500) : $file;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Server directories replaced by a neutral label in what is sent to wp2ai,
+     * most specific first, with forward slashes and a trailing slash.
+     *
+     * @return array<string, string> Absolute root => label.
+     */
+    private function seo_warning_path_roots()
+    {
+        $roots = array();
+        $known = array(
+            'WP_PLUGIN_DIR'  => 'plugins/',
+            'WP_CONTENT_DIR' => 'wp-content/',
+            'ABSPATH'        => '',
+        );
+        foreach ($known as $constant => $label) {
+            if (defined($constant)) {
+                $root = rtrim(str_replace('\\', '/', (string) constant($constant)), '/') . '/';
+                if ($root !== '/') {
+                    $roots[$root] = $label;
+                }
+            }
+        }
+        return $roots;
     }
 
     /**
@@ -8325,423 +10821,277 @@ class WP2AI_REST_API
         }
 
         $secret_hash = hash('sha256', $connector_secret);
+        $this->unsent_posts = array();
 
         // Send posts in chunks of 25 (WP Cron path) or 15 (Flutter trigger path)
         $chunks = array_chunk($posts, 25);
 
         foreach ($chunks as $chunk) {
             $posts_data = array();
+            $sent_posts = array();
+            // SEO read warnings are per upsert_wp_posts request: one per chunk.
+            $this->seo_read_warnings = array();
 
             foreach ($chunk as $post) {
-                // ─── Detect builder, resolve content source, extract text ────────────────
-                // detect_builder() identifies which builder was used.
-                // resolve_content_source() determines the actual source for content:
-                //   - For most posts: the post itself (source_id = null).
-                //   - For the WP Posts page with Elementor: the Posts Archive template.
-                // All downstream fields (content_raw, content_clean, location_map,
-                // has_media, has_cta, content_hash) use the resolved source for consistency,
-                // ensuring location_map widget_ids are valid MCP edit targets.
-                $editor_type    = $this->detect_builder($post->ID, (string) $post->post_content);
-                $content_source = $this->resolve_content_source($post->ID, $editor_type);
-                $content_text   = $this->extract_content_text(
-                    $post->ID,
-                    (string) $post->post_content,
-                    $editor_type,
-                    $content_source['json'] ?: null
-                );
-                // Rated immediately: it reads what the projection just recorded.
-                $builder_version       = $this->builder_content_version($post->ID, $editor_type, $content_source['source_id']);
-                $extraction_confidence = $this->extraction_confidence($editor_type, $builder_version);
-                // ─────────────────────────────────────────────────────────────────────────
+                // Everything below reads through WordPress filters, the page
+                // builders and the other plugins: a throw there leaves this post
+                // out of the batch, logged, never the batch or the sync. Its SEO
+                // warnings go with it: they must only name posts that are sent.
+                $warnings_before = $this->seo_read_warnings;
+                try {
+                    // ─── Detect builder, resolve content source, extract text ────────────────
+                    // detect_builder() identifies which builder was used.
+                    // resolve_content_source() determines the actual source for content:
+                    //   - For most posts: the post itself (source_id = null).
+                    //   - For the WP Posts page with Elementor: the Posts Archive template.
+                    // All downstream fields (content_raw, content_clean, location_map,
+                    // has_media, has_cta, content_hash) use the resolved source for consistency,
+                    // ensuring location_map widget_ids are valid MCP edit targets.
+                    $editor_type    = $this->detect_builder($post->ID, (string) $post->post_content);
+                    $content_source = $this->resolve_content_source($post->ID, $editor_type);
+                    $content_text   = $this->extract_content_text(
+                        $post->ID,
+                        (string) $post->post_content,
+                        $editor_type,
+                        $content_source['json'] ?: null
+                    );
+                    // Rated immediately: it reads what the projection just recorded.
+                    $builder_version       = $this->builder_content_version($post->ID, $editor_type, $content_source['source_id']);
+                    $extraction_confidence = $this->extraction_confidence($editor_type, $builder_version);
+                    // ─────────────────────────────────────────────────────────────────────────
 
-                // --- SEO metadata ---
-                // Collect raw values from all known SEO plugin meta keys (first non-empty wins).
-                // Template variables differ per plugin:
-                //   Rank Math  : %title%, %sep%, %sitename%
-                //   Yoast SEO  : %%title%%, %%sep%%, %%sitename%%
-                //   SEOPress   : %%title%%, %%sep%%
-                //   AIOSEO     : #site_title, #separator_sa
-                // We detect any template pattern, resolve it with the active plugin API,
-                // then store the resolved value and track seo_source for analysis.
+                    // --- SEO metadata ---
+                    // Title and meta description as rendered in this post's page, each
+                    // with its own source; a field the SEO plugin could not be read for
+                    // is sent null as 'unavailable' — see resolve_post_seo().
+                    $seo = $this->resolve_post_seo($post);
+                    $this->resolved_seo[(int) $post->ID] = $seo;
 
-                $seo_title_raw = (string) get_post_meta($post->ID, 'rank_math_title', true)
-                    ?: (string) get_post_meta($post->ID, '_yoast_wpseo_title', true)
-                    ?: (string) get_post_meta($post->ID, '_seopress_titles_title', true)
-                    ?: (string) get_post_meta($post->ID, '_aioseo_title', true)
-                    ?: (string) get_post_meta($post->ID, '_genesis_title', true); // The SEO Framework
+                    // Send null when post_excerpt is empty so evaluate_content can correctly
+                    // fire excerpt_missing. A content-based fallback would mask the alert and
+                    // produce a low-quality meta description on sites using excerpt as seo_desc source.
+                    $excerpt = trim((string) $post->post_excerpt);
+                    $excerpt = empty($excerpt) ? null : $excerpt;
 
-                $seo_desc_raw = (string) get_post_meta($post->ID, 'rank_math_description', true)
-                    ?: (string) get_post_meta($post->ID, '_yoast_wpseo_metadesc', true)
-                    ?: (string) get_post_meta($post->ID, '_seopress_titles_desc', true)
-                    ?: (string) get_post_meta($post->ID, '_aioseo_description', true)
-                    ?: (string) get_post_meta($post->ID, '_genesis_description', true); // The SEO Framework
-
-                // Track whether per-post meta had explicit plain-text values (no template vars).
-                // Plain text with no %variables% = user deliberately wrote unique content.
-                $title_meta_plain = !empty($seo_title_raw) && !preg_match('/%[^%]+%|#[a-z_]+/', $seo_title_raw);
-                $desc_meta_plain  = !empty($seo_desc_raw)  && !preg_match('/%[^%]+%|#[a-z_]+/', $seo_desc_raw);
-
-                // Detect active SEO plugin with the same checks as get_seo_settings(),
-                // so both detections always agree on which plugin is active.
-                $seo_plugin_active = class_exists('RankMath')
-                    || defined('WPSEO_VERSION')
-                    || function_exists('seopress_init')
-                    || defined('AIOSEO_VERSION');
-
-                $is_template  = (bool) preg_match('/%[^%]+%|#[a-z_]+/', $seo_title_raw);
-                $was_template = $is_template;
-
-                // If per-post meta is empty, fall back to the plugin's global post-type template.
-                // We read WordPress options directly — no plugin API needed, works in all contexts.
-
-                // Try SEO plugin global templates via WP options (multiple known option/key formats)
-                if (empty($seo_title_raw)) {
-                    // Rank Math: option 'rank-math-options-titles', key 'pt_{type}_title'
-                    $rm_opts = get_option('rank-math-options-titles');
-                    if (is_array($rm_opts) && !empty($rm_opts["pt_{$post->post_type}_title"])) {
-                        $seo_title_raw = (string) $rm_opts["pt_{$post->post_type}_title"];
-                        $is_template   = true;
-                    }
-                    if (empty($seo_desc_raw) && is_array($rm_opts) && !empty($rm_opts["pt_{$post->post_type}_description"])) {
-                        $seo_desc_raw = (string) $rm_opts["pt_{$post->post_type}_description"];
-                    }
+                    $item = array(
+                        'wp_post_id'        => $post->ID,
+                        'title'             => (string) $post->post_title,
+                        // Use post_name when set; fall back to sanitize_title(post_title) for
+                        // drafts where WordPress has not yet committed post_name to the DB
+                        // (WP only auto-generates post_name at publication time). The derived
+                        // slug matches what Gutenberg displays locally in the editor sidebar.
+                        // Overwritten by the real post_name on the next sync after publication.
+                        'slug'              => !empty($post->post_name)
+                                                ? (string) $post->post_name
+                                                : sanitize_title((string) $post->post_title),
+                        'excerpt'           => $excerpt,
+                        // content_raw: for Elementor/Bricks posts, the pseudo-HTML projected
+                        // from the builder tree; for Gutenberg/Classic posts, the standard
+                        // post_content field. Either way it carries heading tags, which is
+                        // what the structural rules in evaluate_content match on.
+                        'content_raw'       => $content_text,
+                        'content_clean'     => wp_strip_all_tags($content_text),
+                        'status'            => (string) $post->post_status,
+                        // post_type distinguishes WordPress articles ('post') from pages ('page')
+                        'post_type'         => (string) $post->post_type,
+                        // editor_type: 'elementor' | 'gutenberg' | 'classic'
+                        'editor_type'       => $editor_type,
+                        // post_language: content language of this post as a two-letter code
+                        // ('fr', 'en'...). Resolved from WPML, then Polylang, then the site
+                        // locale — never a full locale like 'fr_FR'.
+                        'post_language'     => $this->detect_post_language($post->ID),
+                        // seo_title / seo_description: null when the source is 'none'
+                        // (nothing rendered) or 'unavailable' (plugin not readable).
+                        'seo_title'         => $seo['seo_title'],
+                        'seo_description'   => $seo['seo_description'],
+                        'seo_title_source'  => $seo['seo_title_source'],
+                        'seo_desc_source'   => $seo['seo_desc_source'],
+                        // Exclude WP zero-dates ('0000-00-00 00:00:00') — truthy in PHP but produce
+                        // invalid timestamps (negative Unix epoch → e.g. '-001-11-30T00:00:00+00:00')
+                        // that Supabase rejects. Drafts with no publish date should store null.
+                        'published_at'      => ($post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_date_gmt)) : null,
+                        // post_date = creation date in UTC. For published posts, post_date_gmt is
+                        // reliable. For drafts, post_date_gmt is '0000-00-00 00:00:00' (WP never
+                        // sets it until publication), so we fall back to post_date (local time)
+                        // converted to UTC via get_post_time('U', true) — WordPress handles the
+                        // blog timezone offset correctly. Used by the app for "Créé il y a X".
+                        'post_date'         => ($post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00')
+                            ? gmdate('c', (int) strtotime($post->post_date_gmt))
+                            : (($post->post_date && $post->post_date !== '0000-00-00 00:00:00')
+                                ? gmdate('c', (int) strtotime($post->post_date))
+                                : null),
+                        'wp_updated_at'     => ($post->post_modified_gmt && $post->post_modified_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_modified_gmt)) : null,
+                        // Hash based on actual content used (Elementor-extracted or post_content)
+                        'content_hash'      => hash('sha256', $content_text),
+                        'featured_image_id'  => get_post_thumbnail_id($post->ID) ?: null,
+                        // featured_image_alt: alt text of the featured image (_wp_attachment_image_alt meta).
+                        // Null when no featured image or when alt text has not been set.
+                        // Used by evaluate_content to trigger the featured_image_alt_missing rule.
+                        'featured_image_alt' => (function() use ($post) {
+                            $tid = (int) get_post_thumbnail_id($post->ID);
+                            if (!$tid) return null;
+                            $alt = get_post_meta($tid, '_wp_attachment_image_alt', true);
+                            return ($alt !== '' && $alt !== false) ? (string) $alt : null;
+                        })(),
+                        // has_media: true when at least one image or video element is found
+                        // in the body content using builder-aware detection. Sent to Supabase
+                        // so evaluate_content can skip the unreliable <img>/<figure> scan.
+                        // Both take the raw post_content (block comment markers and shortcodes
+                        // must survive) and the builder slug returned by detect_builder().
+                        'has_media'         => $this->detect_has_media($post->ID, (string) $post->post_content, $editor_type, $content_source['source_id']),
+                        'has_cta'           => $this->detect_has_cta($post->ID, (string) $post->post_content, $editor_type, $content_source['source_id']),
+                        // location_map: GPS mapping of normalized heading text / field names
+                        // to their precise source reference (block_id, widget_id, anchor, field).
+                        // Built from raw content at sync time so content_issues can store
+                        // location without re-scanning the source at application time.
+                        // Use post->post_content (raw Gutenberg block markup) not $content_text
+                        // (which is builder-extracted and lacks block comment markers).
+                        'location_map'      => $this->build_location_map($post->ID, (string) $post->post_content, $editor_type, $content_source['json'] ?: null),
+                        // content_source_id: ID of the Elementor template that provides the actual
+                        // content for this post, when different from the post itself.
+                        // Null for direct content (post is its own source).
+                        // Set when e.g. the WP Posts page renders via a Posts Archive template.
+                        // MCP edit operations must target this ID, not the post ID.
+                        'content_source_id' => $content_source['source_id'],
+                        // extraction_confidence: how faithfully content_raw reflects the
+                        // page for this builder and the builder version that saved it —
+                        // 'high' | 'partial' | 'low' (see extraction_confidence()). Lets
+                        // the server suspend content-derived rules instead of raising
+                        // false alerts when the extraction is not trustworthy.
+                        'extraction_confidence'      => $extraction_confidence,
+                        // extraction_builder_version: version of the builder that saved
+                        // the content (Elementor: _elementor_version; Bricks: running
+                        // theme version). Null for editors without one.
+                        'extraction_builder_version' => $builder_version,
+                        // has_default_category_only: true when the post has no editorial category
+                        // (only assigned to the default "Uncategorized" / "Non classé" category).
+                        // Used by evaluate_content to trigger the category_not_set rule.
+                        'has_default_category_only' => $this->detect_has_default_category_only($post->ID),
+                        // categories_count: number of non-default categories assigned to this post.
+                        'categories_count'  => $this->get_editorial_categories_count($post->ID),
+                        // links_cache_partial: internal link statuses resolved server-side via
+                        // url_to_postid() + get_post_status() — no HTTP request needed.
+                        // status 200 = published, status 1 = draft/pending/private (not broken).
+                        // External links are excluded — evaluate_content handles those via HTTP.
+                        'links_cache_partial' => $this->extract_internal_link_statuses( (string) $post->post_content ),
+                    );
+                    $posts_data[] = $item;
+                    $sent_posts[] = $post;
+                } catch (\Throwable $e) {
+                    $this->seo_read_warnings = $warnings_before;
+                    unset($this->resolved_seo[(int) $post->ID]);
+                    $this->unsent_posts[(int) $post->ID] = $this->describe_unsent_post($e, $post);
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf('wp2ai: post %d left out of this sync, its content could not be read — %s: %s in %s:%d. The other posts are sent; it is sent again on its next sync.', (int) $post->ID, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
                 }
-
-                if (empty($seo_title_raw)) {
-                    // Yoast SEO: option 'wpseo_titles', key 'title-{type}'
-                    $yoast_opts = get_option('wpseo_titles');
-                    if (is_array($yoast_opts) && !empty($yoast_opts["title-{$post->post_type}"])) {
-                        $seo_title_raw = (string) $yoast_opts["title-{$post->post_type}"];
-                        $is_template   = true;
-                    }
-                    if (empty($seo_desc_raw) && is_array($yoast_opts) && !empty($yoast_opts["metadesc-{$post->post_type}"])) {
-                        $seo_desc_raw = (string) $yoast_opts["metadesc-{$post->post_type}"];
-                    }
-                }
-
-                // Universal fallback: construct title from post title + site name.
-                // This matches the default SEO plugin template (%title% %sep% %sitename%)
-                // and works regardless of which plugin is active or whether global templates are set.
-                if (empty($seo_title_raw)) {
-                    $separator     = ' - ';
-                    $rm_general    = get_option('rank-math-options-titles');
-                    if (is_array($rm_general) && !empty($rm_general['title_separator'])) {
-                        $sep_char  = (string) $rm_general['title_separator'];
-                        $separator = ' ' . $sep_char . ' ';
-                    }
-                    $seo_title_raw = trim((string) $post->post_title) . $separator . get_bloginfo('name');
-                    $is_template   = true; // Auto-constructed from post title + site name
-                }
-
-                // Resolve template variables — try each plugin's API first for accuracy,
-                // then fall back to generic regex for standard variables.
-                if ($is_template) {
-                    // Rank Math: full resolution including %categories%, %modified%, %author%, etc.
-                    if (class_exists('RankMath\Helper')) {
-                        $resolved_title = (string) \RankMath\Helper::replace_vars($seo_title_raw, $post);
-                        $resolved_desc  = (string) \RankMath\Helper::replace_vars($seo_desc_raw, $post);
-                        // Accept resolved value only if non-empty — API may return empty for
-                        // special page types (archive, posts page) in REST API context
-                        $resolved_clean = trim($resolved_title);
-                        if (!empty($resolved_clean) && ($resolved_title !== $seo_title_raw || !preg_match('/%[^%]+%/', $resolved_title))) {
-                            $seo_title_raw = $resolved_title;
-                            $seo_desc_raw  = $resolved_desc;
-                            $is_template   = false;
-                        }
-                    }
-                }
-
-                // Yoast SEO: %%title%%, %%sep%%, %%sitename%%
-                if ($is_template && class_exists('WPSEO_Frontend')) {
-                    $frontend = \WPSEO_Frontend::get_instance();
-                    $resolved_title = $frontend->title($post->ID);
-                    $resolved_desc  = \WPSEO_Meta::get_value('metadesc', $post->ID);
-                    if (!empty($resolved_title)) { $seo_title_raw = $resolved_title; $is_template = false; }
-                    if (!empty($resolved_desc))  { $seo_desc_raw  = $resolved_desc; }
-                }
-
-                // SEOPress: %%title%%, %%sep%%, %%tagline%%
-                if ($is_template && function_exists('seopress_get_service')) {
-                    try {
-                        $title_service = seopress_get_service('TitleMeta');
-                        if (method_exists($title_service, 'getTitle')) {
-                            $resolved = $title_service->getTitle($post->ID);
-                            if (!empty($resolved)) { $seo_title_raw = $resolved; $is_template = false; }
-                        }
-                        $desc_service = seopress_get_service('DescriptionMeta');
-                        if (method_exists($desc_service, 'getDescription')) {
-                            $resolved = $desc_service->getDescription($post->ID);
-                            if (!empty($resolved)) $seo_desc_raw = $resolved;
-                        }
-                    } catch (\Exception $e) { /* continue silently */ }
-                }
-
-                // All in One SEO: #site_title, #separator_sa, #tagline, etc.
-                if ($is_template && function_exists('aioseo')) {
-                    try {
-                        $aioseo = aioseo();
-                        if (isset($aioseo->meta->title)) {
-                            $resolved = (string) $aioseo->meta->title->get($post);
-                            if (!empty($resolved)) { $seo_title_raw = $resolved; $is_template = false; }
-                        }
-                        if (isset($aioseo->meta->description)) {
-                            $resolved = (string) $aioseo->meta->description->get($post);
-                            if (!empty($resolved)) $seo_desc_raw = $resolved;
-                        }
-                    } catch (\Exception $e) { /* continue silently */ }
-                }
-
-                // Fallback: resolve any remaining template variables generically.
-                // Reads the actual separator from Rank Math/Yoast settings instead of hardcoding.
-                $title_fallback    = trim((string) $post->post_title);
-                $sitename_fallback = get_bloginfo('name');
-
-                // Read separator from active SEO plugin settings.
-                // RankMath may store the separator as an icon code (e.g. 'sc-pipe') in older
-                // versions, or as the actual character (e.g. '|') in newer ones.
-                // We handle both formats via a normalisation map.
-                $sep_fallback = '-';
-
-                // RankMath separator icon-code → actual character map
-                $rm_sep_map = array(
-                    'sc-dash'   => '-',  'sc-ndash'  => '–',
-                    'sc-mdash'  => '—',  'sc-pipe'   => '|',
-                    'sc-dot'    => '·',  'sc-tilde'  => '~',
-                    'sc-gt'     => '>',  'sc-arrow'  => '»',
-                    'sc-lt'     => '<',  'sc-star'   => '★',
-                    'sc-dstar'  => '☆',  'sc-diamond'=> '♦',
-                    'sc-colon'  => ':',  'sc-bullet' => '•',
-                );
-
-                $rm_gen = get_option('rank-math-options-titles');
-                if (is_array($rm_gen) && !empty($rm_gen['title_separator'])) {
-                    $raw_sep = (string) $rm_gen['title_separator'];
-                    // Normalise: icon code → character; raw character passes through.
-                    $sep_fallback = isset($rm_sep_map[$raw_sep]) ? $rm_sep_map[$raw_sep] : $raw_sep;
-                } else {
-                    // Try asking RankMath directly before falling back to Yoast.
-                    if (class_exists('RankMath\\Helper') && method_exists('RankMath\\Helper', 'get_settings')) {
-                        $rm_sep = (string) \RankMath\Helper::get_settings('titles.title_separator', '');
-                        if ($rm_sep !== '') {
-                            $sep_fallback = isset($rm_sep_map[$rm_sep]) ? $rm_sep_map[$rm_sep] : $rm_sep;
-                        }
-                    }
-                    if ($sep_fallback === '-') {
-                        $yoast_gen = get_option('wpseo');
-                        if (is_array($yoast_gen) && !empty($yoast_gen['separator'])) {
-                            // Yoast stores separator as a key like 'sep-dash', 'sep-pipe', etc.
-                            $yoast_sep_map = array(
-                                'sep-dash'    => '-',  'sep-ndash'  => '–',
-                                'sep-mdash'   => '—',  'sep-pipe'   => '|',
-                                'sep-dot'     => '·',  'sep-colon'  => ':',
-                                'sep-gt'      => '>',  'sep-arrow'  => '»',
-                            );
-                            $yoast_key = (string) $yoast_gen['separator'];
-                            if (isset($yoast_sep_map[$yoast_key])) {
-                                $sep_fallback = $yoast_sep_map[$yoast_key];
-                            }
-                        }
-                    }
-                }
-
-                $seo_title_raw = (string) preg_replace(
-                    array('/%%?title%%?/', '/%%?sitename%%?/', '/#site_title/', '/%%?sep%%?/', '/#separator_sa/'),
-                    array($title_fallback, $sitename_fallback, $sitename_fallback, $sep_fallback, $sep_fallback),
-                    $seo_title_raw
-                );
-
-                // Final safety net: if seo_title is still empty after all resolution attempts,
-                // construct from post title + site name (covers archive/posts-page edge cases)
-                if (empty(trim($seo_title_raw))) {
-                    $separator  = ' - ';
-                    $rm_general = get_option('rank-math-options-titles');
-                    if (is_array($rm_general) && !empty($rm_general['title_separator'])) {
-                        $separator = ' ' . $rm_general['title_separator'] . ' ';
-                    }
-                    $seo_title_raw = trim((string) $post->post_title) . $separator . get_bloginfo('name');
-                    $is_template   = true;
-                }
-
-                $seo_title = trim($seo_title_raw);
-                $seo_desc  = trim($seo_desc_raw);
-
-                // Fallback seo_description to post excerpt — matches what SEO plugins display by default.
-                // Uses $content_text, tag-stripped here since it is builder-projected
-                // pseudo-HTML for Elementor/Bricks and raw HTML for Gutenberg.
-                if (empty($seo_desc)) {
-                    $seo_desc = trim((string) $post->post_excerpt);
-                    if (empty($seo_desc)) {
-                        $seo_desc = wp_trim_words(wp_strip_all_tags($content_text), 30, '');
-                    }
-                }
-
-                // seo_title_source + seo_desc_source semantics:
-                //   'custom'   — SEO plugin active AND user explicitly wrote unique plain text
-                //   'template' — SEO plugin active AND value is auto-generated/templated
-                //   'none'     — no SEO plugin detected (pure WordPress)
-                if (!$seo_plugin_active) {
-                    $seo_title_source = 'none';
-                    $seo_desc_source  = 'none';
-                } else {
-                    $seo_title_source = empty($seo_title) ? 'none' : ($title_meta_plain ? 'custom' : 'template');
-                    $seo_desc_source  = empty($seo_desc)  ? 'none' : ($desc_meta_plain  ? 'custom' : 'template');
-                }
-
-                // Send null when post_excerpt is empty so evaluate_content can correctly
-                // fire excerpt_missing. A content-based fallback would mask the alert and
-                // produce a low-quality meta description on sites using excerpt as seo_desc source.
-                $excerpt = trim((string) $post->post_excerpt);
-                $excerpt = empty($excerpt) ? null : $excerpt;
-
-                $posts_data[] = array(
-                    'wp_post_id'        => $post->ID,
-                    'title'             => (string) $post->post_title,
-                    // Use post_name when set; fall back to sanitize_title(post_title) for
-                    // drafts where WordPress has not yet committed post_name to the DB
-                    // (WP only auto-generates post_name at publication time). The derived
-                    // slug matches what Gutenberg displays locally in the editor sidebar.
-                    // Overwritten by the real post_name on the next sync after publication.
-                    'slug'              => !empty($post->post_name)
-                                            ? (string) $post->post_name
-                                            : sanitize_title((string) $post->post_title),
-                    'excerpt'           => $excerpt,
-                    // content_raw: for Elementor/Bricks posts, the pseudo-HTML projected
-                    // from the builder tree; for Gutenberg/Classic posts, the standard
-                    // post_content field. Either way it carries heading tags, which is
-                    // what the structural rules in evaluate_content match on.
-                    'content_raw'       => $content_text,
-                    'content_clean'     => wp_strip_all_tags($content_text),
-                    'status'            => (string) $post->post_status,
-                    // post_type distinguishes WordPress articles ('post') from pages ('page')
-                    'post_type'         => (string) $post->post_type,
-                    // editor_type: 'elementor' | 'gutenberg' | 'classic'
-                    'editor_type'       => $editor_type,
-                    // post_language: content language of this post as a two-letter code
-                    // ('fr', 'en'...). Resolved from WPML, then Polylang, then the site
-                    // locale — never a full locale like 'fr_FR'.
-                    'post_language'     => $this->detect_post_language($post->ID),
-                    'seo_title'         => $seo_title,
-                    'seo_description'   => $seo_desc,
-                    'seo_title_source'  => $seo_title_source,
-                    'seo_desc_source'   => $seo_desc_source,
-                    // Exclude WP zero-dates ('0000-00-00 00:00:00') — truthy in PHP but produce
-                    // invalid timestamps (negative Unix epoch → e.g. '-001-11-30T00:00:00+00:00')
-                    // that Supabase rejects. Drafts with no publish date should store null.
-                    'published_at'      => ($post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_date_gmt)) : null,
-                    // post_date = creation date in UTC. For published posts, post_date_gmt is
-                    // reliable. For drafts, post_date_gmt is '0000-00-00 00:00:00' (WP never
-                    // sets it until publication), so we fall back to post_date (local time)
-                    // converted to UTC via get_post_time('U', true) — WordPress handles the
-                    // blog timezone offset correctly. Used by the app for "Créé il y a X".
-                    'post_date'         => ($post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00')
-                        ? gmdate('c', (int) strtotime($post->post_date_gmt))
-                        : (($post->post_date && $post->post_date !== '0000-00-00 00:00:00')
-                            ? gmdate('c', (int) strtotime($post->post_date))
-                            : null),
-                    'wp_updated_at'     => ($post->post_modified_gmt && $post->post_modified_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_modified_gmt)) : null,
-                    // Hash based on actual content used (Elementor-extracted or post_content)
-                    'content_hash'      => hash('sha256', $content_text),
-                    'featured_image_id'  => get_post_thumbnail_id($post->ID) ?: null,
-                    // featured_image_alt: alt text of the featured image (_wp_attachment_image_alt meta).
-                    // Null when no featured image or when alt text has not been set.
-                    // Used by evaluate_content to trigger the featured_image_alt_missing rule.
-                    'featured_image_alt' => (function() use ($post) {
-                        $tid = (int) get_post_thumbnail_id($post->ID);
-                        if (!$tid) return null;
-                        $alt = get_post_meta($tid, '_wp_attachment_image_alt', true);
-                        return ($alt !== '' && $alt !== false) ? (string) $alt : null;
-                    })(),
-                    // has_media: true when at least one image or video element is found
-                    // in the body content using builder-aware detection. Sent to Supabase
-                    // so evaluate_content can skip the unreliable <img>/<figure> scan.
-                    // Both take the raw post_content (block comment markers and shortcodes
-                    // must survive) and the builder slug returned by detect_builder().
-                    'has_media'         => $this->detect_has_media($post->ID, (string) $post->post_content, $editor_type, $content_source['source_id']),
-                    'has_cta'           => $this->detect_has_cta($post->ID, (string) $post->post_content, $editor_type, $content_source['source_id']),
-                    // location_map: GPS mapping of normalized heading text / field names
-                    // to their precise source reference (block_id, widget_id, anchor, field).
-                    // Built from raw content at sync time so content_issues can store
-                    // location without re-scanning the source at application time.
-                    // Use post->post_content (raw Gutenberg block markup) not $content_text
-                    // (which is builder-extracted and lacks block comment markers).
-                    'location_map'      => $this->build_location_map($post->ID, (string) $post->post_content, $editor_type, $content_source['json'] ?: null),
-                    // content_source_id: ID of the Elementor template that provides the actual
-                    // content for this post, when different from the post itself.
-                    // Null for direct content (post is its own source).
-                    // Set when e.g. the WP Posts page renders via a Posts Archive template.
-                    // MCP edit operations must target this ID, not the post ID.
-                    'content_source_id' => $content_source['source_id'],
-                    // extraction_confidence: how faithfully content_raw reflects the
-                    // page for this builder and the builder version that saved it —
-                    // 'high' | 'partial' | 'low' (see extraction_confidence()). Lets
-                    // the server suspend content-derived rules instead of raising
-                    // false alerts when the extraction is not trustworthy.
-                    'extraction_confidence'      => $extraction_confidence,
-                    // extraction_builder_version: version of the builder that saved
-                    // the content (Elementor: _elementor_version; Bricks: running
-                    // theme version). Null for editors without one.
-                    'extraction_builder_version' => $builder_version,
-                    // has_default_category_only: true when the post has no editorial category
-                    // (only assigned to the default "Uncategorized" / "Non classé" category).
-                    // Used by evaluate_content to trigger the category_not_set rule.
-                    'has_default_category_only' => $this->detect_has_default_category_only($post->ID),
-                    // categories_count: number of non-default categories assigned to this post.
-                    'categories_count'  => $this->get_editorial_categories_count($post->ID),
-                    // links_cache_partial: internal link statuses resolved server-side via
-                    // url_to_postid() + get_post_status() — no HTTP request needed.
-                    // status 200 = published, status 1 = draft/pending/private (not broken).
-                    // External links are excluded — evaluate_content handles those via HTTP.
-                    'links_cache_partial' => $this->extract_internal_link_statuses( (string) $post->post_content ),
-                );
             }
 
-            $response = wp_remote_post(
-                trailingslashit(WP2AI_API_BASE_URL) . 'upsert_wp_posts',
-                array(
-                    // Blocking push: waits for Supabase confirmation.
-                    // Timeout defaults to 25s — sufficient for 15-post batches on shared hosting.
-                    'timeout'  => null === $timeout ? 25 : (int) $timeout,
-                    'blocking' => true,
-                    'headers'  => array('Content-Type' => 'application/json'),
-                    'body'     => wp_json_encode(array_merge(array(
-                        'connector_id'          => $connector_id,
-                        'connector_secret_hash' => $secret_hash,
-                        'posts'                 => $posts_data,
-                        // 'site' | 'post' — see $sync_scope above.
-                        'sync_scope'            => $sync_scope,
-                        // Default site language as a two-letter code, derived from the
-                        // WordPress locale. Used as the reference language for the site
-                        // when posts carry no per-post language of their own.
-                        'site_language'         => $this->detect_site_language(),
-                        // Hash of the active SEO plugin template options.
-                        // Detected change triggers full re-scrape of all posts for this connection.
-                        'seo_template_hash'     => $this->get_seo_template_hash(),
-                        // Structured SEO plugin settings for server-side title/description projection
-                        // in submit_for_review dry-run (used when seo_title or seo_description are deleted).
-                        'seo_settings'          => $this->get_seo_settings(),
-                        // Current Site Icon URL, served through our public image proxy so the
-                        // app can render the favicon without a Bearer token. We resolve the
-                        // attachment ID from the native `site_icon` option (an int, or an empty
-                        // string when no Site Icon is configured) and build the same proxy URL
-                        // shape as format_media_item(), pointing at the /image/public route.
-                        // No Site Icon configured -> empty string (edge function ignores it).
-                        'site_icon_url'         => $this->get_site_icon_proxy_url(),
-                        // Send plugin and WP versions so wp_connections stays up to date on every sync
-                    ), $this->get_version_payload())),
-                )
-            );
+            // Every post of the chunk left out: nothing to send.
+            if (empty($sent_posts)) {
+                continue;
+            }
 
+            // Read once: sent as seo_settings, and hashed into seo_template_hash.
+            // Its warnings go on the first post actually sent.
+            $seo_settings = $this->get_seo_settings($sent_posts[0]);
+
+            $body = array_merge(array(
+                'connector_id'          => $connector_id,
+                'connector_secret_hash' => $secret_hash,
+                'posts'                 => $posts_data,
+                // 'site' | 'post' — see $sync_scope above.
+                'sync_scope'            => $sync_scope,
+                // Default site language as a two-letter code, derived from the
+                // WordPress locale. Used as the reference language for the site
+                // when posts carry no per-post language of their own.
+                // '' when unreadable: upsert_wp_posts then keeps the stored value.
+                'site_language'         => $this->read_sync_site_value('site_language', function () {
+                    return $this->detect_site_language();
+                }),
+                // Hash of the active SEO plugin template options.
+                // Detected change triggers full re-scrape of all posts for this connection.
+                'seo_template_hash'     => $this->get_seo_template_hash($seo_settings),
+                // Structured SEO plugin settings for server-side title/description projection
+                // in submit_for_review dry-run (used when seo_title or seo_description are deleted).
+                'seo_settings'          => $seo_settings,
+                // Current Site Icon URL, served through our public image proxy so the
+                // app can render the favicon without a Bearer token. We resolve the
+                // attachment ID from the native `site_icon` option (an int, or an empty
+                // string when no Site Icon is configured) and build the same proxy URL
+                // shape as format_media_item(), pointing at the /image/public route.
+                // No Site Icon configured -> empty string (edge function ignores it).
+                // Same: '' is ignored, the stored icon stays.
+                'site_icon_url'         => $this->read_sync_site_value('site_icon_url', function () {
+                    return $this->get_site_icon_proxy_url();
+                }),
+                // Send plugin and WP versions so wp_connections stays up to date on every sync
+            ), $this->get_version_payload());
+
+            // SEO plugin read failures of this batch, deduplicated, at most
+            // SEO_READ_WARNINGS_MAX — see record_seo_read_failure(). The key is
+            // optional and only sent when there is something to report.
+            $seo_read_warnings = $this->take_seo_read_warnings();
+            if (!empty($seo_read_warnings)) {
+                $body['seo_read_warnings'] = $seo_read_warnings;
+            }
+
+            // The HTTP API runs filters of its own (pre_http_request,
+            // http_request_args...): a throw there is a transport failure,
+            // retried as one, never an exception out of the sync.
+            try {
+                $response = wp_remote_post(
+                    trailingslashit(WP2AI_API_BASE_URL) . 'upsert_wp_posts',
+                    array(
+                        // Blocking push: waits for Supabase confirmation.
+                        // Timeout defaults to 25s — sufficient for 15-post batches on shared hosting.
+                        'timeout'  => null === $timeout ? 25 : (int) $timeout,
+                        'blocking' => true,
+                        'headers'  => array('Content-Type' => 'application/json'),
+                        'body'     => wp_json_encode($body),
+                    )
+                );
+            } catch (\Throwable $e) {
+                $response = new WP_Error('http_request_failed', sprintf('The HTTP request to upsert_wp_posts threw %s: %s', get_class($e), $e->getMessage()));
+            }
+
+            // api_status / api_transient in the error data let a caller that can
+            // wait — the sync walk — retry a refusal worth retrying.
             if (is_wp_error($response)) {
-                return $response;
+                return new WP_Error($response->get_error_code(), $response->get_error_message(), array(
+                    'api_status'    => 0,
+                    'api_transient' => true,
+                ));
             }
 
             $status = (int) wp_remote_retrieve_response_code($response);
             if ($status < 200 || $status >= 300) {
-                $body = json_decode(wp_remote_retrieve_body($response), true);
-                $msg  = is_array($body) && ! empty($body['error']['message'])
-                    ? (string) $body['error']['message']
-                    : 'upsert_wp_posts API error';
-                return new WP_Error('supabase_upsert_error', $msg);
+                $failure = $this->api_response_failure($response);
+                $msg     = '' !== $failure['message'] ? $failure['message'] : 'upsert_wp_posts API error';
+                return new WP_Error('supabase_upsert_error', $msg, array(
+                    'api_status'    => $status,
+                    'api_transient' => $failure['transient'],
+                ));
+            }
+
+            $response_body = json_decode(wp_remote_retrieve_body($response), true);
+
+            // The server answers seo_warnings: {stored, rejected, dropped} when
+            // seo_read_warnings was sent. Anything not stored is lost for the app,
+            // so it is at least kept in the local log.
+            if (!empty($seo_read_warnings) && isset($response_body['data']['seo_warnings']) && is_array($response_body['data']['seo_warnings'])) {
+                $seo_warnings_result = $response_body['data']['seo_warnings'];
+                $rejected            = isset($seo_warnings_result['rejected']) ? (int) $seo_warnings_result['rejected'] : 0;
+                $dropped             = isset($seo_warnings_result['dropped']) ? (int) $seo_warnings_result['dropped'] : 0;
+                if ($rejected > 0 || $dropped > 0) {
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf(
+                        'wp2ai: upsert_wp_posts kept %d of %d SEO read warnings (rejected %d, dropped %d).',
+                        isset($seo_warnings_result['stored']) ? (int) $seo_warnings_result['stored'] : 0,
+                        count($seo_read_warnings),
+                        $rejected,
+                        $dropped
+                    ));
+                }
             }
 
             // Enqueue only posts that actually need SEO scraping (seo_scraped = false).
@@ -8754,12 +11104,18 @@ class WP2AI_REST_API
             // simply about to stop being true, so acting on it only buys the next
             // cron tick a wasted round trip. See handle_sync_and_scrape().
             if ($enqueue_seo_scrape) {
-                $response_body = json_decode(wp_remote_retrieve_body($response), true);
                 $seo_post_ids  = isset($response_body['data']['seo_post_ids'])
                     ? array_map('intval', (array) $response_body['data']['seo_post_ids'])
                     : array();
                 if (!empty($seo_post_ids)) {
-                    $this->enqueue_seo_scrape($seo_post_ids);
+                    // The push is confirmed: a queue that cannot be written
+                    // leaves these posts to the next template or sync change.
+                    try {
+                        $this->enqueue_seo_scrape($seo_post_ids);
+                    } catch (\Throwable $e) {
+                        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                        error_log(sprintf('wp2ai: SEO scrape queue not updated for %d posts after a confirmed sync — %s: %s in %s:%d.', count($seo_post_ids), get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+                    }
                 }
             }
         }
@@ -16559,32 +18915,28 @@ class WP2AI_REST_API
 
         // ── Step 2: scrape live rendered SEO tags ─────────────────────────────
         // For draft posts, scraping the rendered URL is not possible (requires
-        // authentication). Instead, read SEO meta directly from post meta.
-        // RankMath stores rank_math_title / rank_math_description;
-        // Yoast stores _yoast_wpseo_title / _yoast_wpseo_metadesc.
+        // authentication). Instead, the values are those step 1 just resolved
+        // and sent — resolve_post_seo(), the same reader, the same sources —
+        // taken from $this->resolved_seo rather than read a second time.
+        // Sources are not part of a seo_only push: upsert_wp_posts ignores
+        // them there, and step 1 has already stored them for this post.
         $post        = get_post($post_id);
         $is_draft    = $post && in_array($post->post_status, array('draft', 'trash', 'pending', 'private'), true);
 
         if ($is_draft) {
-            $seo_title = (string) get_post_meta($post_id, 'rank_math_title',        true)
-                      ?: (string) get_post_meta($post_id, '_yoast_wpseo_title',     true)
-                      ?: (string) get_post_meta($post_id, '_aioseo_title',           true);
-            $seo_desc  = (string) get_post_meta($post_id, 'rank_math_description',  true)
-                      ?: (string) get_post_meta($post_id, '_yoast_wpseo_metadesc',  true)
-                      ?: (string) get_post_meta($post_id, '_aioseo_description',     true);
+            $seo = isset($this->resolved_seo[$post_id]) ? $this->resolved_seo[$post_id] : null;
 
-            if (!empty($seo_title) || !empty($seo_desc)) {
+            if (null !== $seo && (null !== $seo['seo_title'] || null !== $seo['seo_description'])) {
                 $seo_data = array(
-                    'wp_post_id'               => $post_id,
-                    'seo_title'                => !empty($seo_title) ? $seo_title : null,
-                    'seo_description'          => !empty($seo_desc)  ? $seo_desc  : null,
-                    'canonical'                => null,
-                    'robots'                   => null,
-                    'seo_title_source'         => 'custom',
-                    'seo_description_source'   => !empty($seo_desc) ? 'custom' : 'none',
+                    'wp_post_id'      => $post_id,
+                    'seo_title'       => $seo['seo_title'],
+                    'seo_description' => $seo['seo_description'],
+                    'canonical'       => null,
+                    'robots'          => null,
                 );
             } else {
-                // No SEO meta set yet — skip seo_only push, sync already done.
+                // No SEO value to restate (nothing rendered, or the SEO plugin
+                // could not be read) — skip seo_only push, sync already done.
                 // Not queued for the cron either: a draft has nothing the scraper
                 // can read. Fetching its permalink logged out returns a 404 page,
                 // not the post, so the queued retry could only ever spend a request
@@ -16596,7 +18948,7 @@ class WP2AI_REST_API
                 ), 200);
             }
         } else {
-            $seo_data = $this->scrape_post_seo($post_id);
+            $seo_data = $this->scrape_post_seo_guarded($post_id);
         }
 
         if (empty($seo_data)) {
@@ -16619,7 +18971,7 @@ class WP2AI_REST_API
         // ── Step 3: push scraped SEO data to Supabase (seo_only mode) ────────
         $secret_hash = hash('sha256', $connector_secret);
 
-        wp_remote_post(
+        $response = wp_remote_post(
             trailingslashit(WP2AI_API_BASE_URL) . 'upsert_wp_posts',
             array(
                 'timeout'  => 10,
@@ -16633,6 +18985,29 @@ class WP2AI_REST_API
                 )),
             )
         );
+
+        // Only a 2xx means the scraped values are stored. Otherwise the post is
+        // left for the cron scrape queue to retry — a published one: a draft has
+        // no page the scraper could fetch, and step 1 already stored its values.
+        $failure = $this->api_response_failure($response);
+        if (null !== $failure) {
+            if (!$is_draft) {
+                $this->enqueue_seo_scrape(array($post_id));
+            }
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: sync-and-scrape seo_only push for post %d refused by upsert_wp_posts — %s. %s',
+                $post_id,
+                $this->describe_api_failure($failure),
+                $is_draft ? 'Draft: its values were already stored by the sync.' : 'Queued for the cron SEO scrape.'
+            ));
+
+            return new WP_REST_Response(array(
+                'synced'  => true,
+                'scraped' => false,
+                'reason'  => 'seo_push_failed',
+            ), 200);
+        }
 
         return new WP_REST_Response(array(
             'synced'          => true,

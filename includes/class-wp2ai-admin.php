@@ -317,6 +317,10 @@ class WP2AI_Admin
         // absent; the redirect then simply falls back to the plain dashboard URL.
         $handoff_token = isset($response['pairing_handoff_token']) ? (string) $response['pairing_handoff_token'] : '';
 
+        // A new connection: a revocation given up earlier is no longer the
+        // state of this site (a pending one keeps being retried).
+        delete_option(WP2AI_Storage::UNCONFIRMED_REVOCATION_OPTION);
+
         WP2AI_Storage::save_connection(array(
             'connection_id'    => $connection_id,
             'connector_id'     => (string) $response['connector_id'],
@@ -336,17 +340,8 @@ class WP2AI_Admin
     }
 
     /**
-     * Disconnects the site locally, telling wp2ai about it first.
-     *
-     * The credentials have to be read before reset_connection() runs — it wipes
-     * them, and they are exactly what the notification has to carry. Hence
-     * notify-then-reset rather than the other way round.
-     *
-     * The notification is advisory: it is sent fire-and-forget, its outcome is never
-     * inspected, and it cannot stop or delay the local disconnection, which is the
-     * one thing the admin who pressed the button asked for. A site whose network is
-     * down, or whose credentials are already stale on the wp2ai side, still
-     * disconnects here, at the same speed.
+     * Disconnects the site, as the admin who pressed the button asked, and makes
+     * sure wp2ai ends the connection on its side too.
      *
      * @return void
      */
@@ -354,57 +349,69 @@ class WP2AI_Admin
     {
         $this->authorize_action('wp2ai_disconnect');
 
-        $options          = WP2AI_Storage::get_all();
-        $connector_id     = isset($options['connector_id']) ? (string) $options['connector_id'] : '';
-        $connector_secret = isset($options['connector_secret']) ? (string) $options['connector_secret'] : '';
-
-        if ('' !== $connector_id && '' !== $connector_secret) {
-            $this->notify_supabase_disconnect($connector_id, $connector_secret);
+        if ($this->disconnect_site()) {
+            $this->set_notice('success', __('Your site has been disconnected from wp2ai.', 'mcp-connector-for-wp2ai'));
+        } else {
+            $this->set_notice('warning', __('Your site has been disconnected. wp2ai could not be reached to end the connection on its side; this will be finalized automatically.', 'mcp-connector-for-wp2ai'));
         }
-
-        WP2AI_Storage::reset_connection();
-        $this->set_notice('success', __('Your site has been disconnected locally.', 'mcp-connector-for-wp2ai'));
         $this->redirect_to_page();
     }
 
     /**
-     * Calls the Supabase notify_disconnect Edge Function.
+     * Disconnects the site locally, always, and asks wp2ai to revoke the
+     * connector.
      *
-     * Same call as notify_post_change in WP2AI_REST_API, in both payload and
-     * posture: the connector id and the SHA-256 of the plain secret rather than the
-     * secret itself, which is what the Edge Function matches against
-     * connector_secret_hash, sent fire-and-forget on a 1s fail-fast timeout.
+     * The local disconnection never waits on wp2ai: reset_connection() wipes the
+     * credentials whatever the answer, so nothing on this site can use them again
+     * — no sync, no poll, no incoming request authenticates with them. When wp2ai
+     * does not confirm the revocation (5xx, 503 while its database is down,
+     * timeout...), only what the revocation needs — connector id and secret hash
+     * — is kept in PENDING_REVOCATION_OPTION, and every poll retries it
+     * (WP2AI_REST_API::retry_pending_revocation()) until wp2ai confirms it or
+     * REVOCATION_MAX_ATTEMPTS is reached. Both outcomes are logged, and the
+     * plugin page shows the state meanwhile.
      *
-     * Nothing is read back. The admin who pressed Disconnect is not held for the
-     * round trip, and the notification cannot delay the redirect however slow or
-     * unreachable the Edge Function is — see handle_disconnect() on why nothing
-     * here may block the local disconnection.
-     *
-     * @param string $connector_id Connector UUID.
-     * @param string $secret       Plain connector secret.
-     *
-     * @return void
+     * @return bool Whether wp2ai confirmed the revocation (true as well when
+     *              there was no connection to revoke).
      */
-    private function notify_supabase_disconnect($connector_id, $secret)
+    public function disconnect_site()
     {
-        // Deliberately not checked with is_wp_error(): this call is fire-and-forget.
-        // 'blocking' => false means wp_remote_post() returns before the response
-        // exists, so the return value carries no delivery information to test, and
-        // the 1-second timeout is there to make sure a slow or dead endpoint cannot
-        // hold up the disconnect. The local disconnect must succeed whether or not
-        // the service is reachable, so there is nothing to do on failure.
-        wp_remote_post(
-            trailingslashit(WP2AI_API_BASE_URL) . 'notify_disconnect',
-            array(
-                'timeout'  => 1,   // non-blocking — fail fast
-                'blocking' => false,
-                'headers'  => array('Content-Type' => 'application/json'),
-                'body'     => wp_json_encode(array(
-                    'connector_id'          => $connector_id,
-                    'connector_secret_hash' => hash('sha256', $secret),
-                )),
-            )
-        );
+        $options          = WP2AI_Storage::get_all();
+        $connector_id     = isset($options['connector_id']) ? (string) $options['connector_id'] : '';
+        $connector_secret = isset($options['connector_secret']) ? (string) $options['connector_secret'] : '';
+
+        if ('' === $connector_id || '' === $connector_secret) {
+            WP2AI_Storage::reset_connection();
+            return true;
+        }
+
+        $secret_hash = hash('sha256', $connector_secret);
+        $result      = $this->api->notify_disconnect($connector_id, $secret_hash);
+
+        WP2AI_Storage::reset_connection();
+
+        if (true === $result) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: site disconnected; wp2ai confirmed the revocation of connector %s.', $connector_id));
+            return true;
+        }
+
+        $error = $result->get_error_message();
+        update_option(WP2AI_Storage::PENDING_REVOCATION_OPTION, array(
+            'connector_id'          => $connector_id,
+            'connector_secret_hash' => $secret_hash,
+            'attempts'              => 1,
+            'next_at'               => time() + 300,
+            'last_error'            => $error,
+            'requested_at'          => time(),
+        ), false);
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf(
+            'wp2ai: site disconnected locally; wp2ai did not confirm the revocation of connector %s — %s. Credentials wiped; id and secret hash kept only to retry the revocation automatically.',
+            $connector_id,
+            $error
+        ));
+        return false;
     }
 
     /**
@@ -428,6 +435,7 @@ class WP2AI_Admin
             <h1 class="screen-reader-text"><?php echo esc_html__('wp2ai', 'mcp-connector-for-wp2ai'); ?></h1>
             <hr class="wp-header-end">
             <?php $this->render_notices(); ?>
+            <?php $this->render_revocation_state(); ?>
 
             <div class="wp2ai-shell">
                 <div class="wp2ai-card wp2ai-hero">
@@ -481,20 +489,47 @@ class WP2AI_Admin
                         <?php if (! is_array($last_sync) || empty($last_sync['finished_at'])) : ?>
                             <p class="wp2ai-muted"><?php echo esc_html__('No full sync has finished on this site yet.', 'mcp-connector-for-wp2ai'); ?></p>
                         <?php else : ?>
-                            <div class="wp2ai-status-chip <?php echo ! empty($last_sync['success']) ? 'is-connected' : 'is-failed'; ?>">
-                                <span><?php echo esc_html(! empty($last_sync['success']) ? __('Completed', 'mcp-connector-for-wp2ai') : __('Failed', 'mcp-connector-for-wp2ai')); ?></span>
+                            <?php
+                            // Completed, but with posts left out: their content could
+                            // not be read. Neither a clean success nor a failure.
+                            $unsynced = ! empty($last_sync['success']) && ! empty($last_sync['unsynced']) ? (int) $last_sync['unsynced'] : 0;
+                            if ($unsynced > 0) {
+                                $chip_class = 'is-partial';
+                                $chip_label = __('Completed, with content not synced', 'mcp-connector-for-wp2ai');
+                            } elseif (! empty($last_sync['success'])) {
+                                $chip_class = 'is-connected';
+                                $chip_label = __('Completed', 'mcp-connector-for-wp2ai');
+                            } else {
+                                $chip_class = 'is-failed';
+                                $chip_label = __('Failed', 'mcp-connector-for-wp2ai');
+                            }
+                            $finished_on = wp_date(get_option('date_format') . ' ' . get_option('time_format'), (int) $last_sync['finished_at']);
+                            $read_total  = isset($last_sync['total']) ? (int) $last_sync['total'] : 0;
+                            ?>
+                            <div class="wp2ai-status-chip <?php echo esc_attr($chip_class); ?>">
+                                <span><?php echo esc_html($chip_label); ?></span>
                             </div>
                             <p class="wp2ai-help">
                                 <?php
-                                echo esc_html(sprintf(
-                                    /* translators: 1: date and time the sync finished, 2: number of posts synced */
-                                    __('Finished on %1$s — %2$d posts synced.', 'mcp-connector-for-wp2ai'),
-                                    wp_date(get_option('date_format') . ' ' . get_option('time_format'), (int) $last_sync['finished_at']),
-                                    isset($last_sync['total']) ? (int) $last_sync['total'] : 0
-                                ));
+                                if ($unsynced > 0) {
+                                    echo esc_html(sprintf(
+                                        /* translators: 1: date and time the sync finished, 2: number of posts synced, 3: number of posts whose content could not be read */
+                                        __('Finished on %1$s — %2$d posts synced, %3$d not synced: their content could not be read.', 'mcp-connector-for-wp2ai'),
+                                        $finished_on,
+                                        max(0, $read_total - $unsynced),
+                                        $unsynced
+                                    ));
+                                } else {
+                                    echo esc_html(sprintf(
+                                        /* translators: 1: date and time the sync finished, 2: number of posts synced */
+                                        __('Finished on %1$s — %2$d posts synced.', 'mcp-connector-for-wp2ai'),
+                                        $finished_on,
+                                        $read_total
+                                    ));
+                                }
                                 ?>
                             </p>
-                            <?php if (empty($last_sync['success']) && ! empty($last_sync['error'])) : ?>
+                            <?php if ((empty($last_sync['success']) || $unsynced > 0) && ! empty($last_sync['error'])) : ?>
                                 <pre class="wp2ai-diagnostic"><?php echo esc_html((string) $last_sync['error']); ?></pre>
                             <?php endif; ?>
                         <?php endif; ?>
@@ -528,6 +563,30 @@ class WP2AI_Admin
      *
      * @return void
      */
+    /**
+     * Tells the admin where the end of the connection stands on the wp2ai side,
+     * while it is not confirmed: being finalized, or given up.
+     *
+     * @return void
+     */
+    public function render_revocation_state()
+    {
+        $pending = get_option(WP2AI_Storage::PENDING_REVOCATION_OPTION);
+        if (is_array($pending) && ! empty($pending['connector_id'])) {
+            echo '<div class="notice notice-warning"><p>' . esc_html(sprintf(
+                /* translators: 1: attempts made so far, 2: maximum attempts. */
+                __('Your site is disconnected. wp2ai has not yet confirmed that the connection is ended on its side; this is retried automatically (attempt %1$d of %2$d).', 'mcp-connector-for-wp2ai'),
+                (int) $pending['attempts'],
+                WP2AI_Storage::REVOCATION_MAX_ATTEMPTS
+            )) . '</p></div>';
+        }
+
+        $unconfirmed = get_option(WP2AI_Storage::UNCONFIRMED_REVOCATION_OPTION);
+        if (is_array($unconfirmed) && ! empty($unconfirmed['connector_id'])) {
+            echo '<div class="notice notice-error"><p>' . esc_html__('wp2ai never confirmed that the previous connection of this site was ended. To be sure it is, remove this site from your wp2ai account.', 'mcp-connector-for-wp2ai') . '</p></div>';
+        }
+    }
+
     public function render_notices()
     {
         if (! current_user_can('manage_options')) {
@@ -548,6 +607,8 @@ class WP2AI_Admin
             $class = 'notice notice-success is-dismissible';
         } elseif (! empty($notice['type']) && 'error' === $notice['type']) {
             $class = 'notice notice-error is-dismissible';
+        } elseif (! empty($notice['type']) && 'warning' === $notice['type']) {
+            $class = 'notice notice-warning is-dismissible';
         }
 
         // Allow only anchor tags so notice messages can carry a clickable link

@@ -38,6 +38,47 @@ class WP2AI_API
     }
 
     /**
+     * Asks wp2ai to revoke a connector, and waits for its answer.
+     *
+     * Blocking, 5 s at most: the revocation only counts as done on a 2xx. The
+     * connector is identified as by every call of the plugin, id and SHA-256 of
+     * the secret; the plain secret is not needed, so it need not be kept.
+     *
+     * @param string $connector_id          Connector UUID.
+     * @param string $connector_secret_hash SHA-256 of the connector secret.
+     *
+     * @return true|WP_Error WP_Error with the status code in its data when refused.
+     */
+    public function notify_disconnect($connector_id, $connector_secret_hash)
+    {
+        $response = wp_remote_post(
+            trailingslashit($this->get_base_url()) . 'notify_disconnect',
+            array(
+                'timeout'  => 5,
+                'blocking' => true,
+                'headers'  => array('Content-Type' => 'application/json'),
+                'body'     => wp_json_encode(array(
+                    'connector_id'          => $connector_id,
+                    'connector_secret_hash' => $connector_secret_hash,
+                )),
+            )
+        );
+
+        if (is_wp_error($response)) {
+            return $response;
+        }
+
+        $status = (int) wp_remote_retrieve_response_code($response);
+        if ($status >= 200 && $status < 300) {
+            return true;
+        }
+
+        $body    = json_decode((string) wp_remote_retrieve_body($response), true);
+        $message = is_array($body) && isset($body['error']['message']) ? (string) $body['error']['message'] : '';
+        return new WP_Error('wp2ai_disconnect_refused', sprintf('HTTP %d%s', $status, '' !== $message ? ': ' . $message : ''), array('status_code' => $status));
+    }
+
+    /**
      * Performs a POST request to an Edge Function.
      *
      * @param string               $function_name Edge function name.

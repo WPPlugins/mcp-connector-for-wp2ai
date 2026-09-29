@@ -7,6 +7,53 @@ if (! defined('WP_UNINSTALL_PLUGIN')) {
     exit;
 }
 
+// A revocation wp2ai has not confirmed yet (see WP2AI_Admin::disconnect_site()):
+// once the plugin is gone, nothing would retry it. One last attempt, bounded to
+// 5 seconds, its outcome logged; whatever happens, even an exception, the
+// uninstall goes on. Only the connector id and the secret hash are sent, as by
+// every revocation.
+$wp2ai_pending_revocation = get_option('wp2ai_pending_revocation');
+if (is_array($wp2ai_pending_revocation) && ! empty($wp2ai_pending_revocation['connector_id']) && ! empty($wp2ai_pending_revocation['connector_secret_hash'])) {
+    $wp2ai_connector_id = (string) $wp2ai_pending_revocation['connector_id'];
+    try {
+        // The plugin's main file is not loaded during uninstall: same default
+        // as there, unless wp-config.php defines the constant.
+        $wp2ai_api_base = defined('WP2AI_API_BASE_URL') ? WP2AI_API_BASE_URL : 'https://api.wp2ai.app/functions/v1';
+        $wp2ai_response = wp_remote_post(
+            trailingslashit($wp2ai_api_base) . 'notify_disconnect',
+            array(
+                'timeout'  => 5,
+                'blocking' => true,
+                'headers'  => array('Content-Type' => 'application/json'),
+                'body'     => wp_json_encode(array(
+                    'connector_id'          => $wp2ai_connector_id,
+                    'connector_secret_hash' => (string) $wp2ai_pending_revocation['connector_secret_hash'],
+                )),
+            )
+        );
+        $wp2ai_status = is_wp_error($wp2ai_response) ? 0 : (int) wp_remote_retrieve_response_code($wp2ai_response);
+        if ($wp2ai_status >= 200 && $wp2ai_status < 300) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: plugin uninstalled; wp2ai confirmed the revocation of connector %s.', $wp2ai_connector_id));
+        } else {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: plugin uninstalled; wp2ai did not confirm the revocation of connector %s (%s). Remove this site from the wp2ai account to end the connection there.',
+                $wp2ai_connector_id,
+                is_wp_error($wp2ai_response) ? $wp2ai_response->get_error_message() : 'HTTP ' . $wp2ai_status
+            ));
+        }
+    } catch (\Throwable $e) {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf(
+            'wp2ai: plugin uninstalled; the last revocation of connector %s failed (%s: %s). Remove this site from the wp2ai account to end the connection there.',
+            $wp2ai_connector_id,
+            get_class($e),
+            $e->getMessage()
+        ));
+    }
+}
+
 // wp2ai_seo_scrape_queue is an option like the others, despite the name: it holds a
 // plain array of wp_post_ids waiting to be scraped, written with update_option() and
 // autoload false. No custom table is ever created by this plugin, and no transient
@@ -16,6 +63,16 @@ delete_option('wp2ai_sync_walk');
 delete_option('wp2ai_seo_scrape_queue');
 delete_option('wp2ai_loopback_fatal');
 delete_option('wp2ai_last_sync_walk');
+delete_option('wp2ai_client_walk_unsent');
+// Retry state of work the wp2ai API did not confirm yet: a batch of the SEO
+// scrape, refused save_post pushes, event outcomes, post change notifications,
+// and a revocation still to confirm or given up.
+delete_option('wp2ai_seo_scrape_retry');
+delete_option('wp2ai_post_push_retry');
+delete_option('wp2ai_pending_event_reports');
+delete_option('wp2ai_post_change_queue');
+delete_option('wp2ai_pending_revocation');
+delete_option('wp2ai_revocation_unconfirmed');
 delete_transient('wp2ai_admin_notice');
 
 // Both one-shot hooks can be scheduled when the plugin is removed — a walk in
