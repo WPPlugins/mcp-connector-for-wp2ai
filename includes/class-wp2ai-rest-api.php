@@ -102,6 +102,57 @@ class WP2AI_REST_API
     const POST_PUSH_TIMEOUT = 5; // 5 seconds
 
     /**
+     * Longest timeout, in seconds, of one enqueue_post_processing call made at
+     * the end of a request that changed a post, where the response has already
+     * been handed back (PHP-FPM, LiteSpeed: finish_response_to_visitor()). The
+     * call only records the request on wp2ai's side.
+     */
+    const POST_PROCESSING_TIMEOUT = 3; // 3 seconds
+
+    /**
+     * Total time, in seconds, those blocking calls may spend on one request.
+     * A bulk edit of many posts sends one call per post: past this budget the
+     * rest are logged as not queued rather than hold the PHP worker.
+     */
+    const POST_PROCESSING_BUDGET = 3; // 3 seconds
+
+    /**
+     * Timeout, in seconds, of an enqueue_post_processing call where the
+     * response cannot be handed back first (neither fastcgi_finish_request()
+     * nor litespeed_finish_request(), e.g. mod_php): the call is non-blocking and the visitor waits at most this
+     * long per post, however slow wp2ai answers. Applied to the curl handle
+     * by shorten_post_processing_curl(): WordPress' own floor is 1 s.
+     */
+    const POST_PROCESSING_NONBLOCKING_TIMEOUT = 0.5; // 500 ms
+
+    /**
+     * Post meta whose change, on its own, makes wp2ai process the post again:
+     * the featured image, the page builders' content, and the title,
+     * description, canonical and robots meta of the SEO plugins the sync reads
+     * (Yoast, Rank Math, SEOPress, AIOSEO). AIOSEO keeps its values in its own
+     * table and mirrors them here; its aioseo_insert_post action is hooked too.
+     */
+    const POST_PROCESSING_META_KEYS = array(
+        '_thumbnail_id',
+        '_elementor_data',
+        '_bricks_page_content_2',
+        '_yoast_wpseo_title',
+        '_yoast_wpseo_metadesc',
+        '_yoast_wpseo_canonical',
+        '_yoast_wpseo_meta-robots-noindex',
+        'rank_math_title',
+        'rank_math_description',
+        'rank_math_canonical_url',
+        'rank_math_robots',
+        '_seopress_titles_title',
+        '_seopress_titles_desc',
+        '_seopress_robots_canonical',
+        '_seopress_robots_index',
+        '_aioseo_title',
+        '_aioseo_description',
+    );
+
+    /**
      * Option holding the position of an in-progress full-site sync walk.
      *
      * Shape: event_id, offset, total, batches, started_at, updated_at.
@@ -293,6 +344,40 @@ class WP2AI_REST_API
     private static $push_shutdown_hooked = false;
 
     /**
+     * Posts changed in WordPress during this request, sent to wp2ai's
+     * post-processing queue once on 'shutdown' — see queue_post_processing().
+     *
+     * @var array<int, string> Post ID => reason sent with the request.
+     */
+    private static $pending_processing = array();
+
+    /**
+     * True while the request is wp2ai's own work — a wp2ai/v1 REST route (MCP
+     * writes, validations, sync-and-scrape) or the event poll. wp2ai queues
+     * those writes itself, and a resync it triggered must never queue the post
+     * again.
+     *
+     * @var bool
+     */
+    private static $post_processing_suppressed = false;
+
+    /**
+     * True during a non-blocking enqueue_post_processing call: its curl handle
+     * gets POST_PROCESSING_NONBLOCKING_TIMEOUT (shorten_post_processing_curl()).
+     *
+     * @var bool
+     */
+    private static $post_processing_nonblocking_call = false;
+
+    /**
+     * Whether finish_response_to_visitor() already handed the response back
+     * during this request.
+     *
+     * @var bool
+     */
+    private static $response_finished = false;
+
+    /**
      * Whether the post change queue's 'shutdown' flusher is registered this request.
      *
      * @var bool
@@ -457,6 +542,15 @@ class WP2AI_REST_API
         add_filter('rest_authentication_errors', array($this, 'allow_public_favicon_route'), 5);
         add_action('save_post', array($this, 'on_save_post'), 10, 2);
         add_action('after_delete_post', array($this, 'on_after_delete_post'), 10, 2);
+        // Changes made in WordPress outside save_post: categories and tags, the
+        // featured image, SEO meta. See queue_post_processing().
+        add_action('set_object_terms', array($this, 'on_set_object_terms'), 10, 6);
+        add_action('added_post_meta', array($this, 'on_post_meta_change'), 10, 3);
+        add_action('updated_post_meta', array($this, 'on_post_meta_change'), 10, 3);
+        add_action('deleted_post_meta', array($this, 'on_post_meta_change'), 10, 3);
+        add_action('aioseo_insert_post', array($this, 'on_aioseo_insert_post'), 10, 1);
+        add_action('_wp_put_post_revision', array($this, 'mark_own_write_revision'), 10, 1);
+        add_filter('rest_request_before_callbacks', array($this, 'suppress_post_processing_for_own_routes'), 10, 3);
         add_action(self::CRON_HOOK, array($this, 'poll_and_execute_events'));
         add_action(self::SYNC_WALK_STEP_HOOK, array($this, 'run_sync_walk_step'));
         add_action('wp2ai_scrape_seo_immediate', array($this, 'scrape_seo_batch'));
@@ -1703,10 +1797,7 @@ class WP2AI_REST_API
 
             // Capture the pre-action state as a WP revision so the MCP can store a
             // revision_id in action_logs and offer rollback via wp_restore_post_revision().
-            $rollback_revision_id = wp_save_post_revision($post_id);
-            if (is_wp_error($rollback_revision_id) || ! $rollback_revision_id) {
-                $rollback_revision_id = null;
-            }
+            $rollback_revision_id = $this->save_rollback_revision($post_id);
 
             self::$wp2ai_saving = true;
             add_filter('wp_insert_post_data', array('WP2AI_REST_API', 'fix_block_json_escapes'), 99);
@@ -1781,6 +1872,90 @@ class WP2AI_REST_API
         ), 200);
     }
 
+    /**
+     * Saves the revision wp2ai rolls a post back to before changing it, and
+     * returns its ID.
+     *
+     * wp_save_post_revision() creates no revision when the latest one already
+     * holds the post's current title, content and excerpt: it returns null.
+     * That latest revision is then the post's state before the change, and is
+     * returned instead — once checked against the post, builder data included,
+     * since restoring a revision that differs would lose work. When it does
+     * differ, a new revision is forced, as Bricks does for its own saves.
+     *
+     * @param int $post_id Post ID.
+     * @return int|null Revision ID, or null when revisions are disabled for the post.
+     */
+    private function save_rollback_revision($post_id)
+    {
+        $revision_id = wp_save_post_revision($post_id);
+        if (!is_wp_error($revision_id) && $revision_id) {
+            return (int) $revision_id;
+        }
+
+        $post = get_post($post_id);
+        if (!$post || !wp_revisions_enabled($post)) {
+            return null;
+        }
+
+        $latest = wp_get_post_revisions($post_id, array(
+            'numberposts' => 1,
+            'orderby'     => 'ID',
+            'order'       => 'DESC',
+        ));
+        $latest = !empty($latest) ? reset($latest) : null;
+        if ($latest && $this->revision_matches_post($latest, $post)) {
+            return (int) $latest->ID;
+        }
+
+        add_filter('wp_save_post_revision_check_for_changes', '__return_false');
+        try {
+            $revision_id = wp_save_post_revision($post_id);
+        } finally {
+            remove_filter('wp_save_post_revision_check_for_changes', '__return_false');
+        }
+        return (!is_wp_error($revision_id) && $revision_id) ? (int) $revision_id : null;
+    }
+
+    /**
+     * Whether restoring a revision would give the post back exactly as it is:
+     * same revisioned fields, and the same builder data when the post has any.
+     *
+     * @param WP_Post $revision Revision.
+     * @param WP_Post $post     Its post.
+     * @return bool
+     */
+    private function revision_matches_post($revision, $post)
+    {
+        // The fields WordPress revisions by default and compares before creating one.
+        foreach (array('post_title', 'post_content', 'post_excerpt') as $field) {
+            if (normalize_whitespace($post->$field) !== normalize_whitespace($revision->$field)) {
+                return false;
+            }
+        }
+        foreach (array('_elementor_data', '_bricks_page_content_2') as $key) {
+            $current = get_post_meta($post->ID, $key, true);
+            if ('' !== $current && null !== $current && $current !== get_metadata('post', $revision->ID, $key, true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Marks the revision WordPress creates while wp2ai itself writes a post
+     * ($wp2ai_saving): the rollback guard tells it apart from a human edit.
+     *
+     * @param int $revision_id Revision just inserted.
+     * @return void
+     */
+    public function mark_own_write_revision($revision_id)
+    {
+        if (self::$wp2ai_saving) {
+            add_metadata('post', (int) $revision_id, '_wp2ai_write', '1', true);
+        }
+    }
+
     // ─── Endpoint: POST /rollback ────────────────────────────────────────────
 
     /**
@@ -1842,7 +2017,9 @@ class WP2AI_REST_API
                 $latest = ! empty($recent) ? reset($recent) : null;
 
                 if ($latest && (int) $latest->ID > $revision_id) {
-                    $is_wp2ai = ! empty(get_metadata('post', (int) $latest->ID, '_wp2ai_fields_changed', true));
+                    // A proposal of wp2ai's, or the revision one of its own writes created.
+                    $is_wp2ai = ! empty(get_metadata('post', (int) $latest->ID, '_wp2ai_fields_changed', true))
+                        || ! empty(get_metadata('post', (int) $latest->ID, '_wp2ai_write', true));
                     if (! $is_wp2ai) {
                         return $this->error_response(
                             'foreign_revision_intercalated',
@@ -5783,7 +5960,8 @@ class WP2AI_REST_API
     // ─── Hook: save_post ─────────────────────────────────────────────────────
 
     /**
-     * Fires when a post is saved — queues the post for an end-of-request push.
+     * Fires when a post is saved — queues it for wp2ai's post-processing queue
+     * and, when published, for an end-of-request push.
      *
      * Skips: autosaves, revisions, non-public post types.
      *
@@ -5821,12 +5999,150 @@ class WP2AI_REST_API
             return;
         }
 
-        // Determine event type — only notify for published content
+        // Every status but the trash and auto-drafts: wp2ai processes drafts too.
+        $this->queue_post_processing($post_id, 'plugin_edit');
+
+        // The immediate push stays limited to published content.
         if ('publish' !== $post->post_status) {
             return;
         }
 
         $this->queue_post_push($post_id);
+    }
+
+    /**
+     * Queues a post whose categories or tags changed.
+     *
+     * @param int    $object_id  Object ID.
+     * @param array  $terms      Terms as passed.
+     * @param array  $tt_ids     Term taxonomy IDs now set.
+     * @param string $taxonomy   Taxonomy.
+     * @param bool   $append     Whether terms were appended.
+     * @param array  $old_tt_ids Term taxonomy IDs set before.
+     * @return void
+     */
+    public function on_set_object_terms($object_id, $terms, $tt_ids, $taxonomy, $append, $old_tt_ids)
+    {
+        if ('category' !== $taxonomy && 'post_tag' !== $taxonomy) {
+            return;
+        }
+        $before = array_map('intval', (array) $old_tt_ids);
+        $now    = array_map('intval', (array) $tt_ids);
+        // Appended: $tt_ids only holds the terms passed, added to the others.
+        if ($append) {
+            $now = array_values(array_unique(array_merge($before, $now)));
+        }
+        sort($now);
+        sort($before);
+        if ($now === $before) {
+            return;
+        }
+        $this->queue_post_processing($object_id, 'plugin_terms');
+    }
+
+    /**
+     * Queues a post whose featured image, builder content or SEO meta changed
+     * (POST_PROCESSING_META_KEYS). Hooked to added_, updated_ and
+     * deleted_post_meta; updated_post_meta only fires for a new value.
+     *
+     * @param int|int[] $meta_id   Meta ID, or IDs for a deletion.
+     * @param int       $object_id Post ID.
+     * @param string    $meta_key  Meta key.
+     * @return void
+     */
+    public function on_post_meta_change($meta_id, $object_id, $meta_key)
+    {
+        if (!in_array($meta_key, self::POST_PROCESSING_META_KEYS, true)) {
+            return;
+        }
+        if ('_thumbnail_id' === $meta_key) {
+            $reason = 'plugin_featured_image';
+        } elseif ('_elementor_data' === $meta_key || '_bricks_page_content_2' === $meta_key) {
+            $reason = 'plugin_edit';
+        } else {
+            $reason = 'plugin_seo_meta';
+        }
+        $this->queue_post_processing($object_id, $reason);
+    }
+
+    /**
+     * Queues a post whose AIOSEO values were saved: AIOSEO stores them in its
+     * own aioseo_posts table.
+     *
+     * @param int $post_id Post ID.
+     * @return void
+     */
+    public function on_aioseo_insert_post($post_id)
+    {
+        $this->queue_post_processing($post_id, 'plugin_seo_meta');
+    }
+
+    /**
+     * Marks a request to a wp2ai/v1 route as wp2ai's own work: nothing it
+     * changes is queued from here (see $post_processing_suppressed).
+     *
+     * @param mixed           $response Response so far, returned unchanged.
+     * @param array           $handler  Route handler.
+     * @param WP_REST_Request $request  Request.
+     * @return mixed
+     */
+    public function suppress_post_processing_for_own_routes($response, $handler, $request)
+    {
+        if ($request instanceof WP_REST_Request && 0 === strpos((string) $request->get_route(), '/' . self::NAMESPACE . '/')) {
+            self::$post_processing_suppressed = true;
+        }
+        return $response;
+    }
+
+    /**
+     * Queues a post changed in WordPress for wp2ai's post-processing queue
+     * (enqueue_post_processing), sent once for the request on 'shutdown'.
+     *
+     * Only posts and pages, in any status but the trash, auto-drafts and
+     * revisions; never during an autosave, nor during wp2ai's own work.
+     * Called from save, term and meta hooks: it never throws into them.
+     *
+     * @param int    $post_id Post ID.
+     * @param string $reason  snake_case reason; 'plugin_edit' takes over any other.
+     * @return void
+     */
+    private function queue_post_processing($post_id, $reason)
+    {
+        try {
+            if (self::$post_processing_suppressed || (defined('DOING_AUTOSAVE') && DOING_AUTOSAVE)) {
+                return;
+            }
+            $post_id = (int) $post_id;
+            if ($post_id <= 0 || (isset(self::$pending_processing[$post_id]) && 'plugin_edit' !== $reason)) {
+                return;
+            }
+            $post = get_post($post_id);
+            if (!$this->is_post_processing_eligible($post)) {
+                return;
+            }
+            if ('' === (string) WP2AI_Storage::get('connector_id') || '' === (string) WP2AI_Storage::get('connector_secret')) {
+                return;
+            }
+            self::$pending_processing[$post_id] = $reason;
+            $this->arm_post_shutdown_flush();
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: post %d not queued for wp2ai processing — %s: %s in %s:%d.', (int) $post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+        }
+    }
+
+    /**
+     * Whether wp2ai processes this post: a post or page, not a revision or an
+     * autosave, in any status but the trash and auto-drafts.
+     *
+     * @param WP_Post|null $post Post.
+     * @return bool
+     */
+    private function is_post_processing_eligible($post)
+    {
+        return $post instanceof WP_Post
+            && in_array($post->post_type, self::SEO_SYNCED_POST_TYPES, true)
+            && !in_array($post->post_status, array('trash', 'auto-draft', 'inherit'), true);
     }
 
     /**
@@ -5839,7 +6155,16 @@ class WP2AI_REST_API
     private function queue_post_push($post_id)
     {
         self::$pending_push_ids[(int) $post_id] = true;
+        $this->arm_post_shutdown_flush();
+    }
 
+    /**
+     * Registers flush_pending_post_pushes() on 'shutdown', once per request.
+     *
+     * @return void
+     */
+    private function arm_post_shutdown_flush()
+    {
         if (self::$push_shutdown_hooked) {
             return;
         }
@@ -5864,8 +6189,8 @@ class WP2AI_REST_API
      *
      *  - Blocking, with a short timeout (POST_PUSH_TIMEOUT). 'blocking' => false is
      *    what caused the PHP-FPM 503 incident fixed in 113bb09 and is never used here.
-     *  - Deferred to 'shutdown', and preceded by fastcgi_finish_request() when the SAPI
-     *    provides it, so the editor gets its response before the push starts. Without
+     *  - Deferred to 'shutdown', and preceded by finish_response_to_visitor() (PHP-FPM,
+     *    LiteSpeed), so the editor gets its response before the push starts. Without
      *    it the user absorbs the wait — bounded by POST_PUSH_TIMEOUT, and accepted.
      *  - Debounced per post (POST_PUSH_DEBOUNCE_TTL), because a single Gutenberg edit
      *    fires save_post across several consecutive requests.
@@ -5874,15 +6199,28 @@ class WP2AI_REST_API
      */
     public function flush_pending_post_pushes()
     {
-        if (empty(self::$pending_push_ids)) {
-            return;
+        $pushed = array();
+        if (!empty(self::$pending_push_ids)) {
+            $pushed = $this->flush_pending_post_pushes_now();
         }
 
+        // After the push, which tells it which posts wp2ai already holds fresh.
+        $this->flush_pending_post_processing($pushed);
+    }
+
+    /**
+     * Pushes the queued posts; the part of flush_pending_post_pushes() that
+     * existed before the post-processing queue.
+     *
+     * @return int[] IDs of the posts upsert_wp_posts confirmed.
+     */
+    private function flush_pending_post_pushes_now()
+    {
         $post_ids = array_keys(self::$pending_push_ids);
         self::$pending_push_ids = array();
 
         try {
-            $this->flush_post_pushes($post_ids);
+            return $this->flush_post_pushes($post_ids);
         } catch (\Throwable $e) {
             $this->log_entry_point_failure('save_post push', $e);
             // The in-memory list is already empty: keep the posts for the
@@ -5893,6 +6231,7 @@ class WP2AI_REST_API
                 $this->log_entry_point_failure('save_post push retry list', $e2);
             }
         }
+        return array();
     }
 
     /**
@@ -5903,7 +6242,7 @@ class WP2AI_REST_API
      * below turned into an error is logged here, never left uncaught.
      *
      * @param int[] $post_ids Posts saved during this request.
-     * @return void
+     * @return int[] IDs of the posts upsert_wp_posts confirmed.
      */
     private function flush_post_pushes(array $post_ids)
     {
@@ -5911,7 +6250,7 @@ class WP2AI_REST_API
         $connector_secret = (string) WP2AI_Storage::get('connector_secret');
 
         if (empty($connector_id) || empty($connector_secret)) {
-            return;
+            return array();
         }
 
         $posts = array();
@@ -5924,7 +6263,8 @@ class WP2AI_REST_API
             }
 
             // Re-read the post: the request may have changed its status after
-            // on_save_post ran, and only published content is indexed.
+            // on_save_post ran, and this push only sends published content. The
+            // full sync indexes the other statuses too.
             $post = get_post($post_id);
 
             if (! $post || 'publish' !== $post->post_status) {
@@ -5940,15 +6280,13 @@ class WP2AI_REST_API
         }
 
         if (empty($posts)) {
-            return;
+            return array();
         }
 
         // Hand the response back to the browser before the blocking call, when the
-        // SAPI allows it (PHP-FPM). Under mod_php the function does not exist and the
-        // push simply happens before the request ends.
-        if (function_exists('fastcgi_finish_request')) {
-            fastcgi_finish_request();
-        }
+        // server API allows it (PHP-FPM, LiteSpeed). Under mod_php it cannot, and
+        // the push simply happens before the request ends.
+        $this->finish_response_to_visitor();
 
         $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post', self::POST_PUSH_TIMEOUT);
 
@@ -5963,7 +6301,182 @@ class WP2AI_REST_API
                 $result->get_error_message()
             ));
             $this->keep_failed_post_pushes(wp_list_pluck($posts, 'ID'));
+            return array();
         }
+
+        // A post left out of the batch (unreadable content) was not sent.
+        return array_values(array_diff(array_map('intval', wp_list_pluck($posts, 'ID')), array_map('intval', array_keys($this->unsent_posts))));
+    }
+
+    /**
+     * Sends the posts changed in WordPress during this request to wp2ai's
+     * post-processing queue (enqueue_post_processing), in deferred mode.
+     *
+     * needs_resync is false only for a post the push above just delivered to
+     * upsert_wp_posts: wp2ai already holds its current content, and a resync
+     * would fetch it a second time. Any other post — a draft, a post the
+     * debounce kept from being pushed again, a refused push — asks for one.
+     * On wp2ai's side a later request for the same post only moves its due
+     * time, and a resync once asked for stays asked for, so several saves in a
+     * row end up in one processing, with a resync if any of them needed it.
+     *
+     * Runs on 'shutdown'. Where the response can be handed back first
+     * (finish_response_to_visitor(): PHP-FPM, LiteSpeed) the calls are blocking,
+     * within POST_PROCESSING_BUDGET: a refusal or a transport failure is logged.
+     * Otherwise the visitor is still waiting, so each call is non-blocking and gives up
+     * after POST_PROCESSING_NONBLOCKING_TIMEOUT; its answer is not read. Either
+     * way nothing is retried: the post's next edit queues it again.
+     *
+     * @param int[] $pushed IDs upsert_wp_posts just confirmed in this request.
+     * @return void
+     */
+    private function flush_pending_post_processing(array $pushed)
+    {
+        if (empty(self::$pending_processing)) {
+            return;
+        }
+
+        $queue = self::$pending_processing;
+        self::$pending_processing = array();
+
+        try {
+            $this->send_post_processing($queue, $pushed);
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: posts %s not queued for wp2ai processing — %s: %s in %s:%d. Not retried.', implode(', ', array_keys($queue)), get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+        }
+    }
+
+    /**
+     * Hands the response back to the visitor before the end-of-request work,
+     * when the server API allows it: fastcgi_finish_request() under PHP-FPM,
+     * litespeed_finish_request() under LiteSpeed's LSAPI (LiteSpeed Enterprise
+     * and OpenLiteSpeed, e.g. o2switch). Anything after it no longer delays
+     * the visitor.
+     *
+     * Called by each end-of-request task in turn (push, post-processing
+     * enqueue, change notifications): once the response is handed back, later
+     * calls say so without finishing it again.
+     *
+     * @return bool Whether the visitor has its response: false under mod_php,
+     *              CGI or the CLI, and when LiteSpeed could not finish it.
+     */
+    private function finish_response_to_visitor()
+    {
+        if (self::$response_finished) {
+            return true;
+        }
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+            self::$response_finished = true;
+        } elseif (function_exists('litespeed_finish_request')) {
+            self::$response_finished = false !== litespeed_finish_request();
+        }
+        return self::$response_finished;
+    }
+
+    /**
+     * The work of flush_pending_post_processing(), which guards it.
+     *
+     * @param array<int, string> $queue  Post ID => reason.
+     * @param int[]              $pushed IDs upsert_wp_posts just confirmed.
+     * @return void
+     */
+    private function send_post_processing(array $queue, array $pushed)
+    {
+        $connector_id     = (string) WP2AI_Storage::get('connector_id');
+        $connector_secret = (string) WP2AI_Storage::get('connector_secret');
+        if ('' === $connector_id || '' === $connector_secret) {
+            return;
+        }
+
+        // Response already handed back: blocking calls, answers read. Otherwise
+        // the visitor waits on this request: non-blocking calls, short timeout.
+        $blocking = $this->finish_response_to_visitor();
+
+        $secret_hash = hash('sha256', $connector_secret);
+        $deadline    = microtime(true) + self::POST_PROCESSING_BUDGET;
+        $skipped     = array();
+
+        foreach ($queue as $post_id => $reason) {
+            // Re-read: the request may have trashed the post after queueing it.
+            if (!$this->is_post_processing_eligible(get_post($post_id))) {
+                continue;
+            }
+            // WordPress never waits less than 1 s on a blocking call: one is only
+            // started with a full second left, so the budget holds.
+            $remaining = $deadline - microtime(true);
+            if ($remaining < ($blocking ? 1 : self::POST_PROCESSING_NONBLOCKING_TIMEOUT)) {
+                $skipped[] = $post_id;
+                continue;
+            }
+
+            self::$post_processing_nonblocking_call = !$blocking;
+            if (!$blocking) {
+                add_action('http_api_curl', array($this, 'shorten_post_processing_curl'), 10, 3);
+            }
+            try {
+                $response = wp_remote_post(
+                    trailingslashit(WP2AI_API_BASE_URL) . 'enqueue_post_processing',
+                    array(
+                        // 'blocking' => false only where the response cannot be
+                        // handed back first: the PHP-FPM 503s of 113bb09 came from
+                        // non-blocking calls under PHP-FPM, which stays blocking.
+                        'timeout'  => $blocking ? min(self::POST_PROCESSING_TIMEOUT, $remaining) : self::POST_PROCESSING_NONBLOCKING_TIMEOUT,
+                        'blocking' => $blocking,
+                        'headers'  => array('Content-Type' => 'application/json'),
+                        'body'     => wp_json_encode(array(
+                            'connector_id'          => $connector_id,
+                            'connector_secret_hash' => $secret_hash,
+                            'wp_post_id'            => (int) $post_id,
+                            'mode'                  => 'deferred',
+                            'needs_resync'          => !in_array((int) $post_id, $pushed, true),
+                            'reason'                => $reason,
+                        )),
+                    )
+                );
+            } catch (\Throwable $e) {
+                $response = new WP_Error('http_request_failed', sprintf('The HTTP request to enqueue_post_processing threw %s: %s', get_class($e), $e->getMessage()));
+            } finally {
+                self::$post_processing_nonblocking_call = false;
+                remove_action('http_api_curl', array($this, 'shorten_post_processing_curl'), 10);
+            }
+
+            // A non-blocking call has no answer to read: only a failure to send it shows.
+            $failure = $blocking || is_wp_error($response) ? $this->api_response_failure($response) : null;
+            if (null !== $failure) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: post %d not queued for wp2ai processing — %s. Not retried: its next edit queues it again.', (int) $post_id, $this->describe_api_failure($failure)));
+            }
+        }
+
+        if (!empty($skipped)) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: posts %s not queued for wp2ai processing — the request ran out of its %ds budget. Not retried: their next edit queues them again.', implode(', ', $skipped), self::POST_PROCESSING_BUDGET));
+        }
+    }
+
+    /**
+     * Gives the curl handle of a non-blocking enqueue_post_processing call its
+     * POST_PROCESSING_NONBLOCKING_TIMEOUT. WordPress runs a non-blocking call
+     * through curl_exec() all the same, with a 1 s floor on the timeout that
+     * only exists for the signal-based DNS timer; CURLOPT_NOSIGNAL lifts it.
+     * Hooked to http_api_curl only around that call.
+     *
+     * @param resource|\CurlHandle $handle Curl handle, by reference.
+     * @param array                $args   Request arguments.
+     * @param string               $url    Request URL.
+     * @return void
+     */
+    public function shorten_post_processing_curl($handle, $args, $url)
+    {
+        if (!self::$post_processing_nonblocking_call || !empty($args['blocking'])) {
+            return;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- Adjusts the handle WordPress' own HTTP API passes to http_api_curl for this purpose.
+        curl_setopt($handle, CURLOPT_NOSIGNAL, true);
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- Same handle, same reason.
+        curl_setopt($handle, CURLOPT_TIMEOUT_MS, (int) round(self::POST_PROCESSING_NONBLOCKING_TIMEOUT * 1000));
     }
 
     /**
@@ -6007,7 +6520,8 @@ class WP2AI_REST_API
      * up to 25 per poll.
      *
      * A post leaves the list only when upsert_wp_posts confirmed it with a 2xx,
-     * or when it no longer is published content, which the sync does not index.
+     * or when it no longer is published content, which this push does not send
+     * (the full sync indexes the other statuses).
      * A refusal counts one attempt for each post of the request and holds the
      * list back for api_retry_delay() — 5 min, doubling, at most 1 h; a post
      * refused SEO_SCRAPE_MAX_ATTEMPTS times is dropped, logged: the next full
@@ -6221,7 +6735,8 @@ class WP2AI_REST_API
 
     /**
      * Shutdown flush of the post change queue: hands the response back to the
-     * browser first when the SAPI allows it (PHP-FPM), as the post push does.
+     * browser first when the server API allows it (PHP-FPM, LiteSpeed), as the
+     * post push does.
      *
      * @return void
      */
@@ -6232,9 +6747,7 @@ class WP2AI_REST_API
         if (empty($connector_id) || empty($connector_secret)) {
             return;
         }
-        if (function_exists('fastcgi_finish_request')) {
-            fastcgi_finish_request();
-        }
+        $this->finish_response_to_visitor();
         $this->flush_post_change_notifications($connector_id, $connector_secret);
     }
 
@@ -6822,10 +7335,7 @@ class WP2AI_REST_API
         // Capture the current live state as a WP revision BEFORE applying the
         // proposed revision. The MCP stores this ID in action_logs so the
         // apply action can be rolled back via wp_restore_post_revision().
-        $pre_apply_revision_id = wp_save_post_revision($parent_id);
-        if (is_wp_error($pre_apply_revision_id) || ! $pre_apply_revision_id) {
-            $pre_apply_revision_id = null;
-        }
+        $pre_apply_revision_id = $this->save_rollback_revision($parent_id);
 
         // Read SEO meta from the revision BEFORE restoring.
         // wp_restore_post_revision() only restores core fields; we handle SEO meta separately.
@@ -8201,12 +8711,17 @@ class WP2AI_REST_API
      */
     public function poll_and_execute_events()
     {
+        // The events are wp2ai's own work: what they change is not queued back.
+        $suppressed = self::$post_processing_suppressed;
+        self::$post_processing_suppressed = true;
         try {
             $this->poll_and_execute_events_guarded_body();
         } catch (\Throwable $e) {
             // An event not marked done yet stays pending on wp2ai: the next poll
             // fetches it again.
             $this->log_entry_point_failure('poll', $e);
+        } finally {
+            self::$post_processing_suppressed = $suppressed;
         }
     }
 
@@ -10788,6 +11303,36 @@ class WP2AI_REST_API
     }
 
     /**
+     * WooCommerce's role for a page: the page its settings name as the shop,
+     * cart, checkout or My Account page, read from the woocommerce_*_page_id
+     * options — never guessed from a slug or a title.
+     *
+     * Null for anything else, and whenever WooCommerce is not active: the
+     * options outlive its deactivation, but the page then plays no such role.
+     * An option that cannot be read gives null too, never a post left out.
+     *
+     * @param WP_Post $post Post being serialised.
+     * @return string|null 'shop' | 'cart' | 'checkout' | 'myaccount' | null.
+     */
+    private function detect_woocommerce_page_role($post)
+    {
+        if ('page' !== $post->post_type || !class_exists('WooCommerce')) {
+            return null;
+        }
+        try {
+            foreach (array('shop', 'cart', 'checkout', 'myaccount') as $role) {
+                if ((int) get_option('woocommerce_' . $role . '_page_id') === (int) $post->ID) {
+                    return $role;
+                }
+            }
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: WooCommerce page role of post %d not read — %s: %s. Sent as none.', (int) $post->ID, get_class($e), $e->getMessage()));
+        }
+        return null;
+    }
+
+    /**
      * Serialises WordPress posts and sends them to the upsert_wp_posts EF.
      *
      * @param WP_Post[] $posts            Array of WP_Post objects.
@@ -10974,6 +11519,10 @@ class WP2AI_REST_API
                         // status 200 = published, status 1 = draft/pending/private (not broken).
                         // External links are excluded — evaluate_content handles those via HTTP.
                         'links_cache_partial' => $this->extract_internal_link_statuses( (string) $post->post_content ),
+                        // woocommerce_page_role: 'shop' | 'cart' | 'checkout' | 'myaccount'
+                        // when this page is one of WooCommerce's own pages, null otherwise.
+                        // See detect_woocommerce_page_role().
+                        'woocommerce_page_role' => $this->detect_woocommerce_page_role($post),
                     );
                     $posts_data[] = $item;
                     $sent_posts[] = $post;

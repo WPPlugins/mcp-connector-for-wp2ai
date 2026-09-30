@@ -4,7 +4,7 @@ Tags: ai, mcp, content, automation, seo
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.6.137
+Stable tag: 0.6.138
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -63,6 +63,10 @@ The plugin calls the wp2ai API, at https://api.wp2ai.app/functions/v1. It is con
 * When the plugin polls for pending work. Sends the connector identifier and secret hash to retrieve the actions the service wants applied, and reports back whether each action succeeded or failed, with any error message, and the plugin and WordPress versions.
 * When you disconnect the site. Sends the connector identifier and secret hash so the service can revoke the connection.
 
+When a post, page or draft is saved, or when its categories, tags, featured image or SEO title, description, canonical URL or robots settings change, the plugin notifies wp2ai with the content ID so that the content can be analyzed again. This notification is sent from your server to the wp2ai API (api.wp2ai.app) and contains no content: only that identifier, your site's connector credentials, and technical fields stating the kind of change and whether the content needs to be read again.
+
+If WooCommerce is active, the content data sent during synchronization also states whether a page is the shop, cart, checkout or account page, so that these pages are analyzed appropriately.
+
 No visitor data, no site user accounts and no administrator email addresses are sent.
 
 app.wp2ai.io
@@ -117,6 +121,12 @@ Uninstalling removes the connector credentials and the plugin options stored on 
 2. Once connected, with the plugin page confirming the link.
 
 == Changelog ==
+
+= 0.6.138 =
+* New: your edits in WordPress, drafts included, are now checked automatically
+* Improved: every save is taken into account, even several in quick succession
+* Improved: content changes made by your AI assistant can always be undone
+* Improved: faster saves on LiteSpeed hosting
 
 = 0.6.137 =
 * Improved: full compatibility with Yoast SEO, Rank Math, SEOPress and All in One SEO, SEO titles, descriptions and title separators match what each page displays
