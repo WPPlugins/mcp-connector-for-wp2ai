@@ -490,10 +490,11 @@ class WP2AI_Admin
                             <p class="wp2ai-muted"><?php echo esc_html__('No full sync has finished on this site yet.', 'mcp-connector-for-wp2ai'); ?></p>
                         <?php else : ?>
                             <?php
-                            // Completed, but with posts left out: their content could
-                            // not be read. Neither a clean success nor a failure.
-                            $unsynced = ! empty($last_sync['success']) && ! empty($last_sync['unsynced']) ? (int) $last_sync['unsynced'] : 0;
-                            if ($unsynced > 0) {
+                            // Posts left out — their content could not be read — are
+                            // counted whether the sync completed or stopped. Completed
+                            // with posts left out: neither a clean success nor a failure.
+                            $unsynced = ! empty($last_sync['unsynced']) ? (int) $last_sync['unsynced'] : 0;
+                            if ($unsynced > 0 && ! empty($last_sync['success'])) {
                                 $chip_class = 'is-partial';
                                 $chip_label = __('Completed, with content not synced', 'mcp-connector-for-wp2ai');
                             } elseif (! empty($last_sync['success'])) {

@@ -551,6 +551,8 @@ class WP2AI_REST_API
         add_action('aioseo_insert_post', array($this, 'on_aioseo_insert_post'), 10, 1);
         add_action('_wp_put_post_revision', array($this, 'mark_own_write_revision'), 10, 1);
         add_filter('rest_request_before_callbacks', array($this, 'suppress_post_processing_for_own_routes'), 10, 3);
+        // A write of the AI holding an element never closed is refused, not cut.
+        add_filter('rest_dispatch_request', array($this, 'dispatch_refusing_unclosed_elements'), 10, 4);
         add_action(self::CRON_HOOK, array($this, 'poll_and_execute_events'));
         add_action(self::SYNC_WALK_STEP_HOOK, array($this, 'run_sync_walk_step'));
         add_action('wp2ai_scrape_seo_immediate', array($this, 'scrape_seo_batch'));
@@ -1495,7 +1497,7 @@ class WP2AI_REST_API
                     case 'replace_all':
                         if (empty($content)) { $failed[] = array('op' => $op, 'reason' => '"content" is required for replace_all.'); break; }
 
-                        $gb_blocks   = parse_blocks(wp_kses_post($content));
+                        $gb_blocks   = parse_blocks($this->kses_written_content($content));
                         $gb_path_map = array();
                         $this->gb_build_path_map($gb_blocks, array(), true, $gb_path_map);
                         $pending_deletes = array();
@@ -1646,7 +1648,7 @@ class WP2AI_REST_API
                         break;
                     }
 
-                    $post_content = wp_kses_post($content);
+                    $post_content = $this->kses_written_content($content);
                     $applied[] = array('op' => 'replace_all');
                     $dirty = true;
                     break;
@@ -1787,6 +1789,7 @@ class WP2AI_REST_API
                     }
                 }
 
+                $edit_blocks_response = $this->with_removed_elements($edit_blocks_response);
                 return new WP_REST_Response($edit_blocks_response, 200);
             }
 
@@ -1858,7 +1861,7 @@ class WP2AI_REST_API
             }
         }
 
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'        => count($applied) > 0 && count($failed) === 0,
             'post_id'        => $post_id,
             'editor_type'    => $editor_type,
@@ -1869,7 +1872,7 @@ class WP2AI_REST_API
             // paths (create_revision=false). The MCP stores this in action_logs
             // so the action can be rolled back via wp_restore_post_revision().
             'wp_revision_id' => $rollback_revision_id ?? null,
-        ), 200);
+        )), 200);
     }
 
     /**
@@ -1888,8 +1891,11 @@ class WP2AI_REST_API
      */
     private function save_rollback_revision($post_id)
     {
+        $state       = $this->rollback_state($post_id);
         $revision_id = wp_save_post_revision($post_id);
         if (!is_wp_error($revision_id) && $revision_id) {
+            $this->store_rollback_state((int) $revision_id, $state);
+            $this->mark_rollback_point((int) $revision_id);
             return (int) $revision_id;
         }
 
@@ -1904,8 +1910,14 @@ class WP2AI_REST_API
             'order'       => 'DESC',
         ));
         $latest = !empty($latest) ? reset($latest) : null;
+        // Reused only when it also holds the same SEO and Bricks state: an
+        // earlier action that changed only those has its own state on it.
         if ($latest && $this->revision_matches_post($latest, $post)) {
-            return (int) $latest->ID;
+            $stored = get_metadata('post', (int) $latest->ID, self::ROLLBACK_STATE_META, true);
+            if (!is_array($stored) || $stored === $state) {
+                $this->store_rollback_state((int) $latest->ID, $state);
+                return (int) $latest->ID;
+            }
         }
 
         add_filter('wp_save_post_revision_check_for_changes', '__return_false');
@@ -1914,7 +1926,139 @@ class WP2AI_REST_API
         } finally {
             remove_filter('wp_save_post_revision_check_for_changes', '__return_false');
         }
-        return (!is_wp_error($revision_id) && $revision_id) ? (int) $revision_id : null;
+        if (is_wp_error($revision_id) || !$revision_id) {
+            return null;
+        }
+        $this->store_rollback_state((int) $revision_id, $state);
+        $this->mark_rollback_point((int) $revision_id);
+        return (int) $revision_id;
+    }
+
+    /**
+     * Marks a revision save_rollback_revision() created itself: a copy of the
+     * post as it was just before a wp2ai write, never an edit. The undo guard
+     * counts it as wp2ai's, so a later wp2ai write does not block the undo of
+     * an earlier one. A revision it reuses is not marked: it may be the one a
+     * person's edit created.
+     *
+     * @param int $revision_id Revision just created.
+     * @return void
+     */
+    private function mark_rollback_point($revision_id)
+    {
+        update_metadata('post', (int) $revision_id, '_wp2ai_rollback_point', '1');
+    }
+
+    /**
+     * Meta of a rollback revision holding the post's state that WordPress
+     * revisions do not keep and wp2ai writes: rollback_state().
+     */
+    const ROLLBACK_STATE_META = '_wp2ai_rollback_state';
+
+    /**
+     * The SEO title and description wp2ai writes (Yoast and Rank Math keys)
+     * and the Bricks data (content, header, footer, editor mode), as stored
+     * on the post: meta key => value, null when absent. Restored by the
+     * revision undo (restore_rollback_state()). SEOPress and All in One SEO
+     * are not written by wp2ai, so not kept.
+     *
+     * @param int $post_id Post ID.
+     * @return array<string, mixed>
+     */
+    private function rollback_state($post_id)
+    {
+        $keys = array('_yoast_wpseo_title', '_yoast_wpseo_metadesc', 'rank_math_title', 'rank_math_description');
+        foreach (self::BRICKS_AREA_META_KEYS as $key) {
+            $keys[] = $key;
+        }
+        $keys[] = '_bricks_editor_mode';
+
+        $state = array();
+        foreach (array_unique($keys) as $key) {
+            $state[$key] = metadata_exists('post', (int) $post_id, $key) ? get_post_meta((int) $post_id, $key, true) : null;
+        }
+        return $state;
+    }
+
+    /**
+     * Stores rollback_state() on the rollback revision, slashed as
+     * update_metadata() unslashes it.
+     *
+     * @param int   $revision_id Rollback revision.
+     * @param array $state       rollback_state().
+     * @return void
+     */
+    private function store_rollback_state($revision_id, array $state)
+    {
+        update_metadata('post', (int) $revision_id, self::ROLLBACK_STATE_META, wp_slash($state));
+    }
+
+    /**
+     * Puts back, after a revision undo, the state rollback_state() kept on the
+     * revision: each SEO meta restored or deleted as it was, the Bricks areas
+     * through put_bricks_elements() (Bricks' own storage, read back), the
+     * editor mode. A revision without it (created before 0.6.139) restores
+     * nothing more, as before.
+     *
+     * @param int $post_id     Post.
+     * @param int $revision_id Rollback revision.
+     * @return string[] The meta keys put back.
+     */
+    private function restore_rollback_state($post_id, $revision_id)
+    {
+        $state = get_metadata('post', (int) $revision_id, self::ROLLBACK_STATE_META, true);
+        if (!is_array($state)) {
+            return array();
+        }
+        $areas    = array_flip(self::BRICKS_AREA_META_KEYS);
+        $restored = array();
+        foreach ($state as $key => $value) {
+            $current = metadata_exists('post', (int) $post_id, $key) ? get_post_meta((int) $post_id, $key, true) : null;
+            if ($current === $value) {
+                continue;
+            }
+            if (null === $value) {
+                delete_post_meta((int) $post_id, $key);
+            } elseif (isset($areas[$key]) && is_array($value)) {
+                if ('stored' !== $this->put_bricks_elements((int) $post_id, $value, $areas[$key])) {
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf('wp2ai: undo of post %d — Bricks %s could not be put back as it was.', (int) $post_id, $areas[$key]));
+                    continue;
+                }
+            } else {
+                update_post_meta((int) $post_id, $key, wp_slash($value));
+            }
+            $restored[] = $key;
+        }
+        return $restored;
+    }
+
+    /**
+     * Drops what Elementor keeps of a page's render after a revision undo:
+     * the element cache (_elementor_element_cache, rendered from the data
+     * the undo replaced, kept up to 24 h) and the page's CSS file, rebuilt by
+     * Elementor on the next view. Never throws: logged.
+     *
+     * @param int $post_id Post.
+     * @return bool Whether there was Elementor data to purge for.
+     */
+    private function purge_elementor_caches($post_id)
+    {
+        if ('' === (string) get_post_meta((int) $post_id, '_elementor_data', true)) {
+            return false;
+        }
+        delete_post_meta((int) $post_id, '_elementor_element_cache');
+        try {
+            if (class_exists('\Elementor\Core\Files\CSS\Post')) {
+                \Elementor\Core\Files\CSS\Post::create((int) $post_id)->delete();
+            } else {
+                delete_post_meta((int) $post_id, '_elementor_css');
+            }
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: Elementor CSS of post %d not purged after the undo — %s: %s in %s:%d.', (int) $post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+        }
+        return true;
     }
 
     /**
@@ -2005,26 +2149,31 @@ class WP2AI_REST_API
                     return $this->error_response('post_not_found', "Post {$post_id} not found.", 404);
                 }
 
-                // Guard: detect foreign revisions intercalated since our snapshot.
-                // If the most recent revision is newer than ours AND has no
-                // _wp2ai_fields_changed meta, it was created by a human edit in
-                // Gutenberg — restoring would silently overwrite that work.
-                $recent = wp_get_post_revisions($post_id, array(
-                    'numberposts' => 1,
+                // Guard: every revision made since the one we roll back to must
+                // be wp2ai's own — a proposal (_wp2ai_fields_changed), the
+                // revision one of its writes created (_wp2ai_write), or a
+                // rollback point it saved before a write (_wp2ai_rollback_point).
+                // Any other is a human edit made in between, even when a later
+                // wp2ai write sits on top of it: restoring would silently
+                // overwrite it.
+                $since = wp_get_post_revisions($post_id, array(
+                    'numberposts' => -1,
                     'orderby'     => 'ID',
                     'order'       => 'DESC',
                 ));
-                $latest = ! empty($recent) ? reset($recent) : null;
-
-                if ($latest && (int) $latest->ID > $revision_id) {
-                    // A proposal of wp2ai's, or the revision one of its own writes created.
-                    $is_wp2ai = ! empty(get_metadata('post', (int) $latest->ID, '_wp2ai_fields_changed', true))
-                        || ! empty(get_metadata('post', (int) $latest->ID, '_wp2ai_write', true));
+                foreach ($since as $later) {
+                    if ((int) $later->ID <= $revision_id) {
+                        break;
+                    }
+                    $is_wp2ai = ! empty(get_metadata('post', (int) $later->ID, '_wp2ai_fields_changed', true))
+                        || ! empty(get_metadata('post', (int) $later->ID, '_wp2ai_write', true))
+                        || ! empty(get_metadata('post', (int) $later->ID, '_wp2ai_rollback_point', true));
                     if (! $is_wp2ai) {
                         return $this->error_response(
                             'foreign_revision_intercalated',
-                            'A manual Gutenberg edit was made after this wp2ai action. Rollback blocked to protect that human edit.',
-                            409
+                            'A manual edit was made in WordPress after this wp2ai action (revision ' . (int) $later->ID . '). Rollback blocked to protect that human edit.',
+                            409,
+                            array('foreign_revision_id' => (int) $later->ID)
                         );
                     }
                 }
@@ -2045,12 +2194,19 @@ class WP2AI_REST_API
                     return $this->error_response('restore_failed', "wp_restore_post_revision failed: {$msg}", 500);
                 }
 
+                // What a revision does not carry: the SEO metas and Bricks data
+                // kept when the revision was saved, then Elementor's render caches.
+                $restored_meta = $this->restore_rollback_state($post_id, $revision_id);
+                $purged        = $this->purge_elementor_caches($post_id);
+
                 return new WP_REST_Response(array(
-                    'success'     => true,
-                    'strategy'    => 'revision',
-                    'revision_id' => $revision_id,
-                    'wp_post_id'  => $post_id,
-                    'post_url'    => get_permalink($post_id),
+                    'success'          => true,
+                    'strategy'         => 'revision',
+                    'revision_id'      => $revision_id,
+                    'wp_post_id'       => $post_id,
+                    'post_url'         => get_permalink($post_id),
+                    'restored_meta'    => $restored_meta,
+                    'elementor_purged' => $purged,
                 ), 200);
             }
 
@@ -2098,6 +2254,23 @@ class WP2AI_REST_API
                         $update_args['post_status'] = $status;
                         $restored_fields[] = 'post_status';
                     }
+                }
+                // The dates a status or date change moved, put back with the
+                // status (edit_date, or WordPress keeps the current ones). A
+                // floating draft date ('0000-00-00 00:00:00' GMT) stays floating:
+                // WordPress keeps it zero for a draft.
+                if (array_key_exists('post_date', $snapshot_before) && isset($update_args['post_status'])) {
+                    $update_args['post_date'] = (string) $snapshot_before['post_date'];
+                    if (array_key_exists('post_date_gmt', $snapshot_before)) {
+                        $update_args['post_date_gmt'] = (string) $snapshot_before['post_date_gmt'];
+                    }
+                    $update_args['edit_date'] = true;
+                    $restored_fields[]        = 'post_date';
+                } elseif (array_key_exists('post_date', $snapshot_before) && !array_key_exists('post_status', $snapshot_before)) {
+                    $update_args['post_date']     = (string) $snapshot_before['post_date'];
+                    $update_args['post_date_gmt'] = array_key_exists('post_date_gmt', $snapshot_before) ? (string) $snapshot_before['post_date_gmt'] : get_gmt_from_date((string) $snapshot_before['post_date']);
+                    $update_args['edit_date']     = true;
+                    $restored_fields[]            = 'post_date';
                 }
 
                 if (count($update_args) > 1) {
@@ -3291,7 +3464,7 @@ class WP2AI_REST_API
                 // serialize_blocks() adds its own block comments on top of the ones in innerHTML,
                 // which causes blocks to appear as "invalid content" in the Gutenberg editor while
                 // still rendering correctly on the front-end.
-                $safe_content = wp_kses_post($content);
+                $safe_content = $this->kses_written_content($content);
                 if (function_exists('parse_blocks') && strpos(ltrim($safe_content), '<!-- wp:') === 0) {
                     $parsed = parse_blocks($safe_content);
                     foreach ($parsed as $parsed_block) {
@@ -3356,7 +3529,7 @@ class WP2AI_REST_API
                 // ran wp_kses_post() on it — an inconsistency, not a deliberate
                 // policy. (The separate non-sanitising policy of apply_content_patch
                 // is deliberate and documented there; it does not apply here.)
-                $result = $this->patch_elementor_widget($elementor_data, $el_target['widget_id'], $field, wp_kses_post($content));
+                $result = $this->patch_elementor_widget($elementor_data, $el_target['widget_id'], $field, $this->kses_written_content($content));
                 if (!$result) {
                     return array(
                         'success' => false,
@@ -3376,7 +3549,7 @@ class WP2AI_REST_API
                 // ran wp_kses_post() on it — an inconsistency, not a deliberate
                 // policy. (The separate non-sanitising policy of apply_content_patch
                 // is deliberate and documented there; it does not apply here.)
-                $result = $this->patch_bricks_element($bricks_data, $id, $field, wp_kses_post($content));
+                $result = $this->patch_bricks_element($bricks_data, $id, $field, $this->kses_written_content($content));
                 if (!$result) {
                     $elsewhere = $this->rendered_elsewhere_hint($editor_type, $bricks_data, $id);
                     return array('success' => false, 'reason' => ($elsewhere !== null) ? $elsewhere : "Element '{$id}' not found in _bricks_page_content_2.");
@@ -3387,7 +3560,7 @@ class WP2AI_REST_API
                 // Classic: replace cl-N paragraph
                 if (strpos($id, 'cl-') === 0) {
                     $index  = (int) substr($id, 3);
-                    $result = $this->classic_replace_by_index($post_content, $index, wp_kses_post($content));
+                    $result = $this->classic_replace_by_index($post_content, $index, $this->kses_written_content($content));
                     if (!$result['success']) {
                         return array('success' => false, 'reason' => $result['reason']);
                     }
@@ -3439,7 +3612,7 @@ class WP2AI_REST_API
             }
 
             $blocks      = parse_blocks($post_content);
-            $new_blocks  = parse_blocks(wp_kses_post($content));
+            $new_blocks  = parse_blocks($this->kses_written_content($content));
             // Filter out empty freeform fragments that parse_blocks adds at the boundaries
             $new_blocks  = array_values(array_filter($new_blocks, function($b) { return !empty($b['blockName']); }));
 
@@ -3452,7 +3625,7 @@ class WP2AI_REST_API
         // Classic Editor
         if (strpos($id, 'cl-') === 0) {
             $index  = (int) substr($id, 3);
-            $result = $this->classic_insert_by_index($post_content, $index, wp_kses_post($content), $before);
+            $result = $this->classic_insert_by_index($post_content, $index, $this->kses_written_content($content), $before);
             return $result;
         }
 
@@ -3757,7 +3930,7 @@ class WP2AI_REST_API
             return array('success' => false, 'reason' => "Block '{$id}' not found. Re-call GET /blocks to get the current block list.");
         }
 
-        $safe_content = wp_kses_post($content);
+        $safe_content = $this->kses_written_content($content);
 
         // Strip Gutenberg block comment wrappers when the AI supplies full block
         // markup — prevents double-wrapping where serialize_blocks() would add
@@ -3826,7 +3999,7 @@ class WP2AI_REST_API
             return array('success' => false, 'reason' => "Block '{$id}' is nested inside a structural container. {$dir} only works on top-level blocks (top_level=true in GET /blocks). Use replace for nested blocks.");
         }
 
-        $new_blocks = parse_blocks(wp_kses_post($content));
+        $new_blocks = parse_blocks($this->kses_written_content($content));
         $new_blocks = array_values(array_filter($new_blocks, function($b) { return !empty($b['blockName']); }));
         if (empty($new_blocks)) {
             return array('success' => false, 'reason' => 'No valid blocks found in the provided content.');
@@ -5499,14 +5672,14 @@ class WP2AI_REST_API
         ));
 
         if (is_wp_error($result)) {
-            return $this->error_response($result->get_error_code(), $result->get_error_message(), 422);
+            return $this->error_response($result->get_error_code(), $result->get_error_message(), 422, $this->error_element($result));
         }
 
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'    => true,
             'wp_post_id' => $post_id,
             'result'     => $result,
-        ), 200);
+        )), 200);
     }
 
     // ─── Endpoint: set-status (atomic bulk) ──────────────────────────────────
@@ -5565,42 +5738,12 @@ class WP2AI_REST_API
         // as an input status here.
         $date = null;
         if (isset($body['date'])) {
-            // Strict Y-m-d H:i:s only. A plain strtotime() check would let
-            // relative forms such as "tomorrow" or "+3 days" through, and
-            // execute_update_post() writes the value verbatim into post_date,
-            // a field where WordPress expects exactly this format.
-            $date_parts = array();
-            if (! is_string($body['date'])
-                || ! preg_match('/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/', trim($body['date']), $date_parts)
-            ) {
-                return $this->error_response(
-                    'invalid_date',
-                    'date must be a string in the exact format Y-m-d H:i:s (e.g. "2026-01-31 09:00:00").',
-                    400
-                );
+            // Checked here, before any post is touched, with the same rules
+            // execute_update_post() applies (parse_schedule_date()).
+            $parsed = $this->parse_schedule_date($body['date']);
+            if (is_wp_error($parsed)) {
+                return $this->error_response($parsed->get_error_code(), $parsed->get_error_message(), 400);
             }
-
-            // The regex only guarantees the shape, not the calendar: reject
-            // impossible days such as 2026-13-45 before they reach post_date.
-            if (! checkdate((int) $date_parts[2], (int) $date_parts[3], (int) $date_parts[1])) {
-                return $this->error_response(
-                    'invalid_date',
-                    'date is not a valid calendar date (e.g. "2026-01-31 09:00:00").',
-                    400
-                );
-            }
-
-            // checkdate() covers the calendar but not the clock, and \d{2} can
-            // never be negative, so only the upper bounds are worth testing:
-            // without this, "2026-01-31 99:99:99" would reach post_date.
-            if ((int) $date_parts[4] > 23 || (int) $date_parts[5] > 59 || (int) $date_parts[6] > 59) {
-                return $this->error_response(
-                    'invalid_date',
-                    'date must carry a valid time between 00:00:00 and 23:59:59.',
-                    400
-                );
-            }
-
             $date = trim($body['date']);
         }
 
@@ -5695,15 +5838,70 @@ class WP2AI_REST_API
         }
 
         if (is_wp_error($result)) {
-            return $this->error_response($result->get_error_code(), $result->get_error_message(), 422);
+            return $this->error_response($result->get_error_code(), $result->get_error_message(), 422, $this->error_element($result));
         }
 
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'    => true,
             'event_id'   => $event_id,
             'action_type'=> $action_type,
             'result'     => $result,
-        ), 200);
+        )), 200);
+    }
+
+    /**
+     * Validates a publication date sent by wp2ai and returns it as WordPress
+     * stores it — the one rule of every path that sets a date (set-status,
+     * update-post, execute-action, sync-content, update_post events):
+     *
+     *   - "2026-10-05 08:00:00" (the format the MCP server sends today), or
+     *     the same with "T" and/or without seconds: the site's local time, as
+     *     before;
+     *   - the same with an explicit offset — "2026-10-05T06:00:00Z",
+     *     "2026-10-05T08:00:00+02:00", "+0200" — converted by WordPress to the
+     *     site's timezone (wp_timezone()).
+     * Relative forms ("tomorrow", "+3 days"), impossible days and times are
+     * refused.
+     *
+     * @param mixed $value Date as received.
+     * @return array{local: string, gmt: string}|WP_Error post_date and
+     *         post_date_gmt (Y-m-d H:i:s), or invalid_date.
+     */
+    private function parse_schedule_date($value)
+    {
+        $invalid = new WP_Error(
+            'invalid_date',
+            'date must be "Y-m-d H:i:s" in the site\'s local time (e.g. "2026-01-31 09:00:00"), or an ISO 8601 date with an explicit offset (e.g. "2026-01-31T08:00:00Z" or "2026-01-31T09:00:00+01:00"), and a real calendar date and time.'
+        );
+        if (!is_string($value)) {
+            return $invalid;
+        }
+        $m = array();
+        if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:?\d{2})?$/i', trim($value), $m)) {
+            return $invalid;
+        }
+        $seconds = isset($m[6]) && '' !== $m[6] ? (int) $m[6] : 0;
+        if (!checkdate((int) $m[2], (int) $m[3], (int) $m[1]) || (int) $m[4] > 23 || (int) $m[5] > 59 || $seconds > 59) {
+            return $invalid;
+        }
+        $wall = sprintf('%04d-%02d-%02d %02d:%02d:%02d', (int) $m[1], (int) $m[2], (int) $m[3], (int) $m[4], (int) $m[5], $seconds);
+
+        if (!isset($m[7]) || '' === $m[7]) {
+            // No offset: the site's local time, as the MCP server sends it.
+            return array('local' => $wall, 'gmt' => get_gmt_from_date($wall));
+        }
+
+        $offset = strtoupper($m[7]);
+        $offset = ('Z' === $offset) ? '+00:00' : substr($offset, 0, 3) . ':' . substr(str_replace(':', '', $offset), 3, 2);
+        try {
+            $moment = new DateTimeImmutable($wall, new DateTimeZone($offset));
+            return array(
+                'local' => $moment->setTimezone(wp_timezone())->format('Y-m-d H:i:s'),
+                'gmt'   => $moment->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
+            );
+        } catch (\Throwable $e) {
+            return $invalid;
+        }
     }
 
     /**
@@ -5731,12 +5929,43 @@ class WP2AI_REST_API
             return new WP_Error('post_not_found', "Post {$wp_post_id} not found on this site.");
         }
 
+        // An element never closed in a written text refuses the whole update,
+        // before any field is written. Also the only trace on the cron path,
+        // which has no response to carry it: logged.
+        try {
+            $this->preflight_written_markup(function () use ($fields) {
+                foreach (array('title', 'content', 'excerpt') as $key) {
+                    if (isset($fields[$key])) {
+                        $this->remove_undisplayed_elements((string) $fields[$key]);
+                    }
+                }
+            });
+        } catch (WP2AI_Unclosed_Element_Exception $e) {
+            return new WP_Error('unclosed_element', $this->unclosed_element_message($e, 'update_post of post ' . $wp_post_id), array('element' => $e->get_tag()));
+        }
+
+        // An invalid date refuses the update before any field is written.
+        $schedule = null;
+        if (isset($fields['date']) && !(is_string($fields['date']) && '' === trim($fields['date']))) {
+            $schedule = $this->parse_schedule_date($fields['date']);
+            if (is_wp_error($schedule)) {
+                return $schedule;
+            }
+        }
+
         // Capture the current values of every field that will be modified.
         // Returned as snapshot_before so the MCP can persist it in action_logs
         // and restore individual fields without a full WP revision.
         $snapshot_before = array();
         if (isset($fields['slug']))            $snapshot_before['post_name']   = $existing->post_name;
         if (isset($fields['status']))          $snapshot_before['post_status'] = $existing->post_status;
+        // A status or date change moves the dates (WordPress sets post_date on
+        // publication, and a schedule sets both): both are kept, so an undo
+        // puts them back, a floating draft date included ('0000-00-00 00:00:00').
+        if (isset($fields['status']) || isset($fields['date'])) {
+            $snapshot_before['post_date']     = $existing->post_date;
+            $snapshot_before['post_date_gmt'] = $existing->post_date_gmt;
+        }
         if (isset($fields['title']))           $snapshot_before['post_title']  = $existing->post_title;
         if (isset($fields['excerpt']))         $snapshot_before['post_excerpt'] = $existing->post_excerpt;
         if (isset($fields['seo_title'])) {
@@ -5753,13 +5982,13 @@ class WP2AI_REST_API
         $updated     = array();
 
         if (isset($fields['title'])) {
-            $update_args['post_title'] = wp_strip_all_tags((string) $fields['title']);
+            $update_args['post_title'] = wp_strip_all_tags($this->remove_undisplayed_elements((string) $fields['title']));
             $updated[] = 'title';
         }
 
         if (isset($fields['content'])) {
             // Allow basic HTML in content
-            $update_args['post_content'] = wp_kses_post((string) $fields['content']);
+            $update_args['post_content'] = $this->kses_written_content((string) $fields['content']);
             $updated[] = 'content';
         }
 
@@ -5789,21 +6018,21 @@ class WP2AI_REST_API
             }
         }
 
-        // Optional publication date. The value is passed through verbatim with
-        // no conversion; post_date_gmt is derived from it. edit_date must be
-        // true or WordPress silently ignores a post_date change on an existing
-        // post.
-        if (isset($fields['date']) && is_string($fields['date']) && '' !== trim($fields['date'])) {
-            $post_date = trim($fields['date']);
-            $update_args['post_date']     = $post_date;
-            $update_args['post_date_gmt'] = get_gmt_from_date($post_date);
+        // Optional publication date, the same rules on every path
+        // (parse_schedule_date()): with an explicit offset it is converted by
+        // WordPress, without one it is the site's local time. edit_date must
+        // be true or WordPress silently ignores a post_date change on an
+        // existing post.
+        if (null !== $schedule) {
+            $update_args['post_date']     = $schedule['local'];
+            $update_args['post_date_gmt'] = $schedule['gmt'];
             $update_args['edit_date']     = true;
             $updated[] = 'date';
         }
 
         // Excerpt — plain text only, feeds SEO description when seo_desc_source = template
         if (isset($fields['excerpt'])) {
-            $update_args['post_excerpt'] = wp_strip_all_tags((string) $fields['excerpt']);
+            $update_args['post_excerpt'] = wp_strip_all_tags($this->remove_undisplayed_elements((string) $fields['excerpt']));
             $updated[] = 'excerpt';
         }
 
@@ -5905,7 +6134,8 @@ class WP2AI_REST_API
                     'wp_post_id' => isset($post_data['wp_post_id']) ? (int) $post_data['wp_post_id'] : null,
                     'success'    => false,
                     'error'      => $result->get_error_message(),
-                );
+                    'error_code' => $result->get_error_code(),
+                ) + $this->error_element($result);
                 $failures++;
             } else {
                 $results[] = array_merge($result, array('success' => true));
@@ -5913,12 +6143,12 @@ class WP2AI_REST_API
             }
         }
 
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'  => $failures === 0,
             'synced'   => $success,
             'failed'   => $failures,
             'results'  => $results,
-        ), 200);
+        )), 200);
     }
 
     // ─── Endpoint: revoke-connection ────────────────────────────────────────
@@ -6090,6 +6320,9 @@ class WP2AI_REST_API
     {
         if ($request instanceof WP_REST_Request && 0 === strpos((string) $request->get_route(), '/' . self::NAMESPACE . '/')) {
             self::$post_processing_suppressed = true;
+            // Each request reports only what it removed itself
+            // (with_removed_elements()), even within a batch of requests.
+            $this->removed_elements = array();
         }
         return $response;
     }
@@ -6967,6 +7200,32 @@ class WP2AI_REST_API
             ? array_values(array_intersect($body['fields_to_delete'], $allowed_delete))
             : array();
 
+        // The revision is created before its builder data is cleaned: an
+        // element never closed anywhere in what it would write is refused
+        // first (dispatch_refusing_unclosed_elements()), so no revision is left.
+        $this->preflight_written_markup(function () use ($proposed_fields, $post_id) {
+            foreach (array('title', 'content', 'excerpt') as $key) {
+                if (!empty($proposed_fields[$key])) {
+                    $this->remove_undisplayed_elements((string) $proposed_fields[$key]);
+                }
+            }
+            if (!empty($proposed_fields['elementor_data'])) {
+                $el_decoded = json_decode((string) $proposed_fields['elementor_data'], true);
+                if (is_array($el_decoded)) {
+                    $live_el = json_decode($this->get_elementor_json($post_id), true);
+                    $this->sanitize_changed_markup($el_decoded, is_array($live_el) ? $live_el : array());
+                }
+            }
+            if (!empty($proposed_fields['bricks_data'])) {
+                $bricks_decoded = is_array($proposed_fields['bricks_data'])
+                    ? $proposed_fields['bricks_data']
+                    : json_decode((string) $proposed_fields['bricks_data'], true);
+                if (is_array($bricks_decoded)) {
+                    $this->sanitize_changed_markup($bricks_decoded, $this->get_bricks_elements($post_id, 'content'));
+                }
+            }
+        });
+
         // Start from current post data — the revision inherits everything not explicitly changed
         $revision_data = get_post($post_id, ARRAY_A);
         if (!is_array($revision_data)) {
@@ -6982,16 +7241,16 @@ class WP2AI_REST_API
 
         // Apply allowed fields only — slug, status, featured_image_id are explicitly forbidden
         if (!empty($proposed_fields['title'])) {
-            $revision_data['post_title'] = wp_strip_all_tags((string) $proposed_fields['title']);
+            $revision_data['post_title'] = wp_strip_all_tags($this->remove_undisplayed_elements((string) $proposed_fields['title']));
         }
         if (!empty($proposed_fields['content'])) {
-            $revision_data['post_content'] = wp_kses_post((string) $proposed_fields['content']);
+            $revision_data['post_content'] = $this->kses_written_content((string) $proposed_fields['content']);
         }
         // Store the proposed excerpt on the revision so handle_apply_revision can apply it.
         // Without this, $revision->post_excerpt returns the current live excerpt (unchanged)
         // and the targeted update path in handle_apply_revision produces no diff.
         if (!empty($proposed_fields['excerpt'])) {
-            $revision_data['post_excerpt'] = wp_strip_all_tags((string) $proposed_fields['excerpt']);
+            $revision_data['post_excerpt'] = wp_strip_all_tags($this->remove_undisplayed_elements((string) $proposed_fields['excerpt']));
         }
 
         // _wp_put_post_revision() creates a real WP revision without altering the live post.
@@ -7131,6 +7390,7 @@ class WP2AI_REST_API
             }
         }
 
+        $create_revision_response = $this->with_removed_elements($create_revision_response);
         return new WP_REST_Response($create_revision_response, 200);
     }
 
@@ -7332,6 +7592,33 @@ class WP2AI_REST_API
             }
         }
 
+        // The post fields are written before the builder data is cleaned: an
+        // element never closed in what the revision changes in that data is
+        // refused first (dispatch_refusing_unclosed_elements()), before the
+        // rollback revision below, so a refused apply leaves no trace.
+        $this->preflight_written_markup(function () use ($revision_id, $parent_id) {
+            $el_data = get_metadata('post', $revision_id, '_elementor_data', true);
+            if (!empty($el_data)) {
+                $el_decoded = json_decode($el_data, true);
+                if (!is_array($el_decoded)) {
+                    $el_decoded = json_decode($this->repair_elementor_json($el_data), true);
+                }
+                if (is_array($el_decoded)) {
+                    $live_el = json_decode($this->get_elementor_json($parent_id), true);
+                    $live_el = is_array($live_el) ? $live_el : array();
+                    $this->sanitize_changed_markup($this->keep_live_over_lost_escapes($el_decoded, $live_el), $live_el);
+                }
+            }
+            $bricks_data = get_metadata('post', $revision_id, '_bricks_page_content_2', true);
+            if (!empty($bricks_data)) {
+                $bricks_decoded = is_array($bricks_data) ? $bricks_data : json_decode((string) $bricks_data, true);
+                if (is_array($bricks_decoded)) {
+                    $live_bricks = $this->get_bricks_elements($parent_id, 'content');
+                    $this->sanitize_changed_markup($this->keep_live_over_lost_escapes($bricks_decoded, $live_bricks), $live_bricks);
+                }
+            }
+        });
+
         // Capture the current live state as a WP revision BEFORE applying the
         // proposed revision. The MCP stores this ID in action_logs so the
         // apply action can be rolled back via wp_restore_post_revision().
@@ -7397,7 +7684,15 @@ class WP2AI_REST_API
                 remove_filter( 'wp_insert_post_data', array( 'WP2AI_REST_API', 'fix_block_json_escapes' ), 99 );
                 self::$wp2ai_saving = false;
             } else {
-                wp_update_post($update_args);
+                // Title or excerpt only: the revision WordPress creates is
+                // wp2ai's too (mark_own_write_revision()), or the undo guard
+                // would take it for a human edit and block the undo.
+                self::$wp2ai_saving = true;
+                try {
+                    wp_update_post($update_args);
+                } finally {
+                    self::$wp2ai_saving = false;
+                }
             }
         } else {
             // Legacy path: no _wp2ai_fields_changed meta — fall back to full restore.
@@ -7443,8 +7738,14 @@ class WP2AI_REST_API
                     delete_post_meta($parent_id, 'rank_math_description');   // RankMath
                     break;
                 case 'excerpt':
-                    // excerpt is a post field, not a meta — clear via wp_update_post.
-                    wp_update_post(array('ID' => $parent_id, 'post_excerpt' => ''));
+                    // excerpt is a post field, not a meta — clear via wp_update_post,
+                    // as wp2ai's own write (mark_own_write_revision()).
+                    self::$wp2ai_saving = true;
+                    try {
+                        wp_update_post(array('ID' => $parent_id, 'post_excerpt' => ''));
+                    } finally {
+                        self::$wp2ai_saving = false;
+                    }
                     break;
             }
         }
@@ -7544,7 +7845,7 @@ class WP2AI_REST_API
                 // The post fields (title / content / excerpt) and the SEO metas have
                 // already been applied at this point, so they are reported back —
                 // only the Bricks payload was rejected.
-                return new WP_REST_Response(array(
+                return new WP_REST_Response($this->with_removed_elements(array(
                     'success'        => false,
                     'error'          => array(
                         'code'    => 'bricks_data_undecodable',
@@ -7556,7 +7857,7 @@ class WP2AI_REST_API
                     'wp_post_id'     => $parent_id,
                     'fields_applied' => $fields_changed,
                     'seo_applied'    => !empty($seo_title) || !empty($seo_desc),
-                ), 422);
+                )), 422);
             }
 
             // Same as Elementor above: only what the revision changes is cleaned.
@@ -7583,7 +7884,7 @@ class WP2AI_REST_API
             }
         }
 
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'              => true,
             'wp_revision_id'       => $revision_id,
             'wp_post_id'           => $parent_id,
@@ -7592,7 +7893,7 @@ class WP2AI_REST_API
             // Revision ID of the pre-apply live state — stored by MCP in action_logs
             // so this apply action can be rolled back via wp_restore_post_revision().
             'pre_action_revision_id' => $pre_apply_revision_id,
-        ), 200);
+        )), 200);
     }
 
     /**
@@ -7788,7 +8089,8 @@ class WP2AI_REST_API
             // A targeted set, not a walk: the cron sync_post event lands here.
             $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post');
             // Posts push_posts() had to leave out: their content could not be read.
-            $unsent     = is_wp_error($result) ? array() : $this->unsent_posts;
+            // Posts of the chunks pushed before a failing one stay counted.
+            $unsent     = $this->unsent_posts;
             $unreadable = array_keys($unsent);
             $synced     = is_wp_error($result) ? array() : array_values(array_diff($found, $unreadable));
 
@@ -7841,7 +8143,9 @@ class WP2AI_REST_API
         // Every page of the walk, first and continuation alike, is part of a
         // full-site sync — sync_site, the app's refresh and the cron walk.
         $result = $this->push_posts($posts, $connector_id, $connector_secret, 'site');
-        $unsent = is_wp_error($result) ? array() : $this->unsent_posts;
+        // Left-out posts of the chunks pushed before a failing one stay
+        // counted: the walk keeps them even when this batch fails.
+        $unsent = $this->unsent_posts;
 
         if (!is_wp_error($result)) {
             $this->note_site_walk_batch($offset, $limit, count($posts), $unsent);
@@ -7962,6 +8266,8 @@ class WP2AI_REST_API
         if (!empty($decoded['error'])) {
             return new WP_Error('loopback_sync_error', (string) $decoded['error'], array(
                 'api_transient' => !empty($decoded['error_transient']),
+                // Posts the failing batch had already left out: the walk keeps them.
+                'unreadable'    => isset($decoded['unreadable']) ? (array) $decoded['unreadable'] : array(),
             ));
         }
 
@@ -8362,7 +8668,12 @@ class WP2AI_REST_API
                 // message. Retrying here is what would put us back inside a long
                 // execution; the caller can start a new sync. Only a refusal of the
                 // wp2ai API worth retrying is given a later step, above: a loopback
-                // that dies or times out is this site's own failure.
+                // that dies or times out is this site's own failure. The posts this
+                // batch had left out join the walk's count before it ends.
+                $failed_data = $page->get_error_data();
+                if (is_array($failed_data) && !empty($failed_data['unreadable'])) {
+                    $state = $this->add_unsent_to_walk($state, (array) $failed_data['unreadable']);
+                }
                 $this->finish_sync_walk(
                     $state,
                     false,
@@ -8514,13 +8825,17 @@ class WP2AI_REST_API
         // plain success: closed 'partial', with a message naming each post and
         // its cause (the report falls back to 'error' on a server that
         // does not know 'partial'). What it did sync is still scraped below.
-        $partial = $success && !empty($state['unsent_count']);
-        if ($partial) {
-            $error_message = $this->describe_partial_sync(
+        $unsent_count = !empty($state['unsent_count']) ? (int) $state['unsent_count'] : 0;
+        $partial      = $success && $unsent_count > 0;
+        if ($unsent_count > 0) {
+            $report = $this->describe_partial_sync(
                 isset($state['total']) ? (int) $state['total'] : 0,
                 isset($state['unsent']) ? (array) $state['unsent'] : array(),
-                (int) $state['unsent_count']
+                $unsent_count
             );
+            // A failed walk keeps the posts it had left out before stopping:
+            // its error says so too, after why it stopped.
+            $error_message = $partial ? $report : trim((string) $error_message) . "\n" . $report;
         }
 
         $this->record_last_sync_walk(
@@ -8529,7 +8844,7 @@ class WP2AI_REST_API
             isset($state['total']) ? (int) $state['total'] : 0,
             isset($state['batches']) ? (int) $state['batches'] : 0,
             isset($state['started_at']) ? (int) $state['started_at'] : 0,
-            $partial ? (int) $state['unsent_count'] : 0
+            $unsent_count
         );
 
         $this->mark_event_done(
@@ -8696,7 +9011,29 @@ class WP2AI_REST_API
         return array(
             'plugin_version' => WP2AI_CONNECTOR_VERSION,
             'wp_version'     => (string) get_bloginfo('version'),
+            // The site's timezone, as WordPress names it: an IANA zone
+            // ("Europe/Paris") or a fixed offset ("+02:00"). The dates of a
+            // schedule without an offset are in it. Null when it cannot be read.
+            'site_timezone'  => $this->read_site_timezone(),
         );
+    }
+
+    /**
+     * wp_timezone_string(), guarded: its options run filters any plugin can
+     * hook. Null, logged, when it throws or is empty.
+     *
+     * @return string|null
+     */
+    private function read_site_timezone()
+    {
+        try {
+            $tz = (string) wp_timezone_string();
+            return '' === $tz ? null : $tz;
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the site timezone could not be read — %s: %s in %s:%d. Sent as null.', get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            return null;
+        }
     }
 
     /**
@@ -8882,7 +9219,7 @@ class WP2AI_REST_API
             }
         }
 
-        // Process up to 5 posts from the SEO scrape queue each cron cycle.
+        // Read as many queued pages as fit in SEO_SCRAPE_READ_BUDGET seconds.
         // Runs after events to avoid competing for the cron execution window.
         $this->scrape_seo_batch();
     }
@@ -9125,7 +9462,7 @@ class WP2AI_REST_API
         return $this->guard_seo_setting_read( $plugin, $key, $post, function () use ( $plugin, $key ) {
             $value = $this->read_seo_plugin_settings( $plugin, $key );
             if ( ! is_string( $value ) ) {
-                throw new \UnexpectedValueException( sprintf( 'The %s setting read returned %s instead of a string.', $key, gettype( $value ) ) );
+                throw new \UnexpectedValueException( sprintf( 'The %s setting read returned %s instead of a string.', esc_html( $key ), esc_html( gettype( $value ) ) ) );
             }
             if ( 'site_name' === $key ) {
                 // Sent as stored: no decoding, no trim.
@@ -9216,7 +9553,7 @@ class WP2AI_REST_API
             return '';
         }
         if ( ! is_string( $value ) ) {
-            throw new \UnexpectedValueException( sprintf( 'The %s read returned %s instead of a string.', 'name' === $show ? 'blogname' : 'blogdescription', gettype( $value ) ) );
+            throw new \UnexpectedValueException( sprintf( 'The %s read returned %s instead of a string.', 'name' === $show ? 'blogname' : 'blogdescription', esc_html( gettype( $value ) ) ) );
         }
         return $value;
     }
@@ -9286,7 +9623,7 @@ class WP2AI_REST_API
                 return '';
             }
             if ( ! is_string( $value ) ) {
-                throw new \UnexpectedValueException( sprintf( 'The %s %s template read returned %s instead of a string.', $type, $kind, gettype( $value ) ) );
+                throw new \UnexpectedValueException( sprintf( 'The %s %s template read returned %s instead of a string.', esc_html( $type ), esc_html( $kind ), esc_html( gettype( $value ) ) ) );
             }
             return $value;
         } );
@@ -9463,33 +9800,70 @@ class WP2AI_REST_API
      * This is the only reliable way to get the true rendered values regardless
      * of the active SEO plugin (RankMath, Yoast, SEOPress, AIOSEO, none...).
      *
+     * On failure it returns null and leaves why in $this->page_read_failure
+     * (see page_read_failed()), for the caller to log and report.
+     *
      * @param  int $wp_post_id  WordPress post ID.
+     * @param  int $timeout     Seconds the HTTP read may take (1 or more).
      * @return array|null       Associative array of SEO fields, or null on failure.
      */
-    private function scrape_post_seo( $wp_post_id )
+    private function scrape_rendered_page( $wp_post_id, $timeout = 10 )
     {
+        $this->page_read_failure = null;
+
         $url = get_permalink( (int) $wp_post_id );
         if ( empty( $url ) ) {
-            return null;
+            return $this->page_read_failed( 'no_permalink', null, 'WordPress returned no permalink for the post', '' );
         }
+        $page_url = $url;
+
+        // Always the page as it is now, never a copy kept by a page cache
+        // (LiteSpeed Cache, WP Rocket, Varnish, a CDN) from before the last
+        // change: a query parameter no cache has seen yet, plus request
+        // headers asking every cache on the way not to answer from storage.
+        // The site's cache itself is never purged: other visitors keep it.
+        $url = add_query_arg( 'wp2ai_fresh', wp_generate_uuid4(), $url );
 
         $response = wp_remote_get( $url, array(
-            'timeout'    => 10,
+            'timeout'    => max( 1, (int) $timeout ),
             'user-agent' => 'wp2ai-scraper/1.0 (+https://app.wp2ai.io)',
+            'headers'    => array(
+                'Cache-Control' => 'no-cache, no-store, max-age=0',
+                'Pragma'        => 'no-cache',
+            ),
         ) );
 
         if ( is_wp_error( $response ) ) {
-            return null;
+            $message = (string) $response->get_error_message();
+            // cURL error 28 / "Operation timed out": the site did not answer in time.
+            $cause = preg_match( '/timed out|cURL error 28\b/i', $message ) ? 'timeout' : 'transport';
+            return $this->page_read_failed( $cause, null, $response->get_error_code() . ': ' . $message, $page_url );
         }
 
         $status = (int) wp_remote_retrieve_response_code( $response );
+        $html   = (string) wp_remote_retrieve_body( $response );
+
         if ( $status < 200 || $status >= 300 ) {
-            return null;
+            // WordPress core's own maintenance mode, and Elementor's, answer
+            // 503 with a Retry-After header.
+            $maintenance = 503 === $status && (
+                '' !== (string) wp_remote_retrieve_header( $response, 'retry-after' )
+                || false !== stripos( $html, 'Briefly unavailable for scheduled maintenance' )
+            );
+            return $maintenance
+                ? $this->page_read_failed( 'maintenance', $status, 'maintenance page served (HTTP 503 with Retry-After)', $page_url )
+                : $this->page_read_failed( 'http_' . $status, $status, 'HTTP ' . $status, $page_url );
         }
 
-        $html = wp_remote_retrieve_body( $response );
-        if ( empty( $html ) ) {
-            return null;
+        // A coming-soon page answers 200 in place of the post: reading it would
+        // record that page's title and description as the post's. Elementor
+        // marks its maintenance and coming-soon page with this body class.
+        if ( preg_match( '/<body\b[^>]*\bclass=["\'][^"\']*\belementor-maintenance-mode\b/i', $html ) ) {
+            return $this->page_read_failed( 'maintenance', $status, 'Elementor maintenance or coming-soon page served (HTTP ' . $status . ')', $page_url );
+        }
+
+        if ( '' === $html ) {
+            return $this->page_read_failed( 'empty_body', $status, 'HTTP ' . $status . ' with an empty body', $page_url );
         }
 
         // Extract <title>
@@ -9519,7 +9893,12 @@ class WP2AI_REST_API
             $robots = trim( $m[1] );
         }
 
-        return array(
+        // rendered_has_media, rendered_action_elements, rendered_anchor_ids:
+        // facts read from this same HTML, null when they cannot be read with
+        // certainty. Never a reason for the read above to fail.
+        $signals = $this->rendered_page_signals( $html, $page_url, (int) $wp_post_id );
+
+        return array_merge( array(
             'wp_post_id'               => (int) $wp_post_id,
             'seo_title'                => $seo_title,
             'seo_description'          => $seo_description,
@@ -9536,30 +9915,193 @@ class WP2AI_REST_API
             'seo_desc_source_inferred'  => $this->guard_scrape_inference(function () use ($wp_post_id, $seo_description) {
                 return $this->infer_seo_desc_source($wp_post_id, $seo_description);
             }),
-        );
+        ), $signals );
     }
 
     /**
-     * scrape_post_seo(), for callers that must not stop on one page: its
+     * scrape_rendered_page(), for callers that must not stop on one page: its
      * permalink and HTTP reads run filters any plugin can hook. A throw is a
      * page that could not be read, null, as when the fetch fails; logged.
      *
      * @param int $wp_post_id WordPress post ID.
+     * @param int $timeout    Seconds the page read may take, 1 or more.
      * @return array|null
      */
-    private function scrape_post_seo_guarded( $wp_post_id )
+    private function scrape_rendered_page_guarded( $wp_post_id, $timeout = 10 )
     {
         try {
-            return $this->scrape_post_seo( $wp_post_id );
+            return $this->scrape_rendered_page( $wp_post_id, $timeout );
         } catch ( \Throwable $e ) {
-            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-            error_log( sprintf( 'wp2ai: published page of post %d not read — %s: %s in %s:%d. Handled as a page that could not be fetched.', (int) $wp_post_id, get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
-            return null;
+            return $this->page_read_failed( 'exception', null, sprintf( '%s: %s in %s:%d', get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ), '' );
         }
     }
 
     /**
-     * Runs one source inference of scrape_post_seo(): null when it throws.
+     * Why the last scrape_rendered_page() call returned null: cause (a
+     * snake_case token: timeout, transport, http_<status>, maintenance,
+     * empty_body, no_permalink, exception), http_status (int|null), detail
+     * and url. Null after a successful read.
+     *
+     * @var array|null
+     */
+    private $page_read_failure = null;
+
+    /**
+     * Records why the page read failed, for page_read_failure; returns null.
+     *
+     * @param string   $cause       Snake_case token, used in the reason sent to wp2ai.
+     * @param int|null $http_status Status of the answer, when there was one.
+     * @param string   $detail      What happened, for the log.
+     * @param string   $url         Permalink read, without the cache-busting parameter.
+     * @return null
+     */
+    private function page_read_failed( $cause, $http_status, $detail, $url )
+    {
+        $this->page_read_failure = array(
+            'cause'       => (string) $cause,
+            'http_status' => null === $http_status ? null : (int) $http_status,
+            'detail'      => substr( (string) $detail, 0, 500 ),
+            'url'         => (string) $url,
+        );
+        return null;
+    }
+
+    /**
+     * Logs a failed page read with its cause and counts it against the page:
+     * the page stays to be read again, after the same backoff as the wp2ai API
+     * retries (api_retry_delay(): 5 min, doubling, at most 1 h), up to
+     * PAGE_READ_MAX_ATTEMPTS failures in a row. Shared by the cron read and
+     * sync-and-scrape, so a page failing on both is not hammered by either.
+     *
+     * Never throws: option filters any plugin can hook are guarded, and a
+     * failure to keep the count only loses the backoff, logged.
+     *
+     * @param int   $wp_post_id WordPress post ID.
+     * @param array $failure    $this->page_read_failure.
+     * @param string $path      'cron' | 'sync-and-scrape', for the log.
+     * @return bool Whether the page is still to be read (false once
+     *              PAGE_READ_MAX_ATTEMPTS is reached: the count is reset).
+     */
+    private function note_page_read_failure( $wp_post_id, array $failure, $path )
+    {
+        $wp_post_id = (int) $wp_post_id;
+        $attempts   = 1;
+        $retry      = true;
+        try {
+            $failures = (array) get_option( self::PAGE_READ_FAILURES_OPTION, array() );
+            $previous = isset( $failures[ $wp_post_id ]['attempts'] ) ? (int) $failures[ $wp_post_id ]['attempts'] : 0;
+            $attempts = $previous + 1;
+            if ( $attempts >= self::PAGE_READ_MAX_ATTEMPTS ) {
+                unset( $failures[ $wp_post_id ] );
+                $retry = false;
+            } else {
+                $failures[ $wp_post_id ] = array(
+                    'attempts' => $attempts,
+                    'next_at'  => time() + $this->api_retry_delay( $attempts ),
+                    'cause'    => $failure['cause'],
+                );
+            }
+            update_option( self::PAGE_READ_FAILURES_OPTION, $failures, false );
+        } catch ( \Throwable $e ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: the failed read of post %d could not be counted — %s: %s in %s:%d. It is read again on the next pass, without backoff.', $wp_post_id, get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
+        }
+
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log( sprintf(
+            'wp2ai: published page of post %d not read (%s, %s) — %s%s. %s',
+            $wp_post_id,
+            $path,
+            $failure['cause'],
+            $failure['detail'],
+            '' !== $failure['url'] ? ' at ' . $failure['url'] : '',
+            $retry
+                ? sprintf( 'Read again in %d min (failure %d of %d); reported to wp2ai.', (int) round( $this->api_retry_delay( $attempts ) / 60 ), $attempts, self::PAGE_READ_MAX_ATTEMPTS )
+                : sprintf( 'Failed %d times in a row: left out of the local read queue; reported to wp2ai, which reads it again later.', $attempts )
+        ) );
+
+        return $retry;
+    }
+
+    /**
+     * Forgets the failed-read count of pages that have just been read.
+     *
+     * @param int[] $wp_post_ids Post IDs read successfully.
+     * @return void
+     */
+    private function clear_page_read_failures( array $wp_post_ids )
+    {
+        // Option filters any plugin can hook: a throw only leaves a stale
+        // backoff behind, logged; the page was read all the same.
+        try {
+            $failures = (array) get_option( self::PAGE_READ_FAILURES_OPTION, array() );
+            if ( empty( $failures ) ) {
+                return;
+            }
+            $kept = array_diff_key( $failures, array_flip( array_map( 'intval', $wp_post_ids ) ) );
+            if ( count( $kept ) !== count( $failures ) ) {
+                update_option( self::PAGE_READ_FAILURES_OPTION, $kept, false );
+            }
+        } catch ( \Throwable $e ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: the failed-read count of posts %s could not be cleared — %s: %s in %s:%d.', implode( ', ', array_map( 'intval', $wp_post_ids ) ), get_class( $e ), $e->getMessage(), $e->getFile(), $e->getLine() ) );
+        }
+    }
+
+    /**
+     * Reports a failed cron page read to wp2ai through enqueue_post_processing,
+     * whose reason ("page_read_failed_<cause>", e.g. page_read_failed_timeout,
+     * page_read_failed_http_503, page_read_failed_maintenance) is kept on
+     * wp2ai's processing queue for diagnosis. The request also has wp2ai read
+     * the page itself before its next analysis (sync-and-scrape), so the page
+     * is read again from both sides.
+     *
+     * Only the cron read reports this way: sync-and-scrape is called by wp2ai
+     * itself and answers the cause in its response. Never throws; a report
+     * that cannot be sent is logged, not retried.
+     *
+     * @param int   $wp_post_id WordPress post ID.
+     * @param array $failure    $this->page_read_failure.
+     * @return void
+     */
+    private function report_page_read_failure( $wp_post_id, array $failure )
+    {
+        $connector_id     = (string) WP2AI_Storage::get( 'connector_id' );
+        $connector_secret = (string) WP2AI_Storage::get( 'connector_secret' );
+        if ( '' === $connector_id || '' === $connector_secret ) {
+            return;
+        }
+        // enqueue_post_processing accepts ^[a-z][a-z0-9_]{0,39}$.
+        $reason = substr( 'page_read_failed_' . preg_replace( '/[^a-z0-9_]/', '_', strtolower( $failure['cause'] ) ), 0, 40 );
+        try {
+            $response = wp_remote_post(
+                trailingslashit( WP2AI_API_BASE_URL ) . 'enqueue_post_processing',
+                array(
+                    'timeout'  => 3,
+                    'blocking' => true,
+                    'headers'  => array( 'Content-Type' => 'application/json' ),
+                    'body'     => wp_json_encode( array(
+                        'connector_id'          => $connector_id,
+                        'connector_secret_hash' => hash( 'sha256', $connector_secret ),
+                        'wp_post_id'            => (int) $wp_post_id,
+                        'mode'                  => 'deferred',
+                        'needs_resync'          => false,
+                        'reason'                => $reason,
+                    ) ),
+                )
+            );
+        } catch ( \Throwable $e ) {
+            $response = new WP_Error( 'http_request_failed', sprintf( 'The HTTP request to enqueue_post_processing threw %s: %s', get_class( $e ), $e->getMessage() ) );
+        }
+        $api_failure = $this->api_response_failure( $response );
+        if ( null !== $api_failure ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: failed read of post %d not reported to wp2ai — %s. Not retried: the page stays to be read.', (int) $wp_post_id, $this->describe_api_failure( $api_failure ) ) );
+        }
+    }
+
+    /**
+     * Runs one source inference of scrape_rendered_page(): null when it throws.
      *
      * @param callable $infer Returns the inferred source or null.
      * @return string|null
@@ -9639,8 +10181,507 @@ class WP2AI_REST_API
         return null;
     }
 
+    // ─── Rendered page signals ───────────────────────────────────────────────
+    //
+    // Facts read from the published page as served, not judgements: what is a
+    // CTA, or whether the media found is enough, is decided by wp2ai from these
+    // facts, so the definitions can change without a plugin release. A fact the
+    // page does not establish with certainty is sent null, never a default.
+
     /**
-     * Processes up to 10 posts from the SEO scrape queue each cron cycle.
+     * Largest page, in bytes, whose HTML is parsed for the rendered signals.
+     * A DOM costs several times the size of its source: past this, the
+     * signals are sent null rather than risk the memory of the request.
+     */
+    const RENDERED_PAGE_MAX_BYTES = 3145728;
+
+    /**
+     * The rendered-page signals sent in the seo_only payload, each null when
+     * the page could not be read or its content zone delimited:
+     *   rendered_has_media       bool|null   rendered_zone_has_media()
+     *   rendered_action_elements array|null  rendered_zone_action_elements()
+     *   rendered_anchor_ids      array|null  rendered_anchor_ids()
+     *
+     * @return array{rendered_has_media: null, rendered_action_elements: null, rendered_anchor_ids: null}
+     */
+    private function rendered_page_signals_unknown()
+    {
+        return array(
+            'rendered_has_media'       => null,
+            'rendered_action_elements' => null,
+            'rendered_anchor_ids'      => null,
+        );
+    }
+
+    /**
+     * Reads the rendered-page signals from the page's HTML.
+     *
+     * Never throws and never fails the page read: a page too heavy to parse
+     * (RENDERED_PAGE_MAX_BYTES), HTML that does not parse, a content zone
+     * that cannot be delimited with certainty or any Throwable gives the
+     * three signals null — wp2ai suspends the rules that need them — and is
+     * logged with the URL; an undelimited zone also names the active theme,
+     * so its landmarks can be added later.
+     *
+     * @param string $html       Page HTML.
+     * @param string $url        Permalink read, without the cache-busting parameter.
+     * @param int    $wp_post_id WordPress post ID, for the log.
+     * @return array See rendered_page_signals_unknown().
+     */
+    private function rendered_page_signals($html, $url, $wp_post_id)
+    {
+        $unknown = $this->rendered_page_signals_unknown();
+        try {
+            if (strlen($html) > self::RENDERED_PAGE_MAX_BYTES) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: rendered page of post %d not analysed — %d bytes, over the %d-byte limit, at %s. Its rendered signals are sent null.', (int) $wp_post_id, strlen($html), self::RENDERED_PAGE_MAX_BYTES, $url));
+                return $unknown;
+            }
+            $doc = $this->parse_rendered_html($html);
+            if (null === $doc) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: rendered page of post %d not analysed — %s, at %s. Its rendered signals are sent null.', (int) $wp_post_id, class_exists('DOMDocument') ? 'its HTML could not be parsed' : 'the PHP DOM extension is missing', $url));
+                return $unknown;
+            }
+            $zone = $this->rendered_content_zone($doc);
+            if (null === $zone['zone']) {
+                $theme = wp_get_theme();
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf(
+                    'wp2ai: rendered page of post %d: content zone not delimited — %s — at %s, active theme %s (%s, parent %s). Its rendered signals are sent null.',
+                    (int) $wp_post_id,
+                    $zone['reason'],
+                    $url,
+                    (string) $theme->get('Name'),
+                    (string) get_stylesheet(),
+                    (string) get_template()
+                ));
+                return $unknown;
+            }
+            return array(
+                'rendered_has_media'       => $this->rendered_zone_has_media($zone['zone']),
+                'rendered_action_elements' => $this->rendered_zone_action_elements($zone['zone']),
+                'rendered_anchor_ids'      => $this->rendered_anchor_ids($doc),
+            );
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: rendered page of post %d not analysed — %s: %s in %s:%d, at %s. Its rendered signals are sent null; the page read itself stands.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
+            return $unknown;
+        }
+    }
+
+    /**
+     * Parses a page's HTML into a DOM, quietly: real pages are rarely valid
+     * HTML, and libxml's warnings about HTML5 tags are noise.
+     *
+     * @param string $html Page HTML, UTF-8.
+     * @return DOMDocument|null Null when the DOM extension is missing or the
+     *                          HTML does not parse.
+     */
+    private function parse_rendered_html($html)
+    {
+        if (!class_exists('DOMDocument')) {
+            return null;
+        }
+        $previous = libxml_use_internal_errors(true);
+        try {
+            $doc = new DOMDocument();
+            // The XML declaration makes libxml read the page as UTF-8 rather
+            // than its HTML default, ISO-8859-1.
+            $ok = $doc->loadHTML('<?xml encoding="utf-8" ?>' . $html, LIBXML_NONET | LIBXML_COMPACT);
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
+        return $ok ? $doc : null;
+    }
+
+    /**
+     * The content zone of a rendered page: every element between the end of
+     * the site header and the start of the site footer, in document order,
+     * whatever the builder or theme.
+     *
+     * The header and footer are found from standard landmarks only:
+     *   - Elementor Theme Builder: class elementor-location-header / -footer;
+     *   - Bricks: id brx-header / brx-footer;
+     *   - block themes: header / footer template parts, which are <header> /
+     *     <footer> elements with class wp-block-template-part;
+     *   - any theme: a <header> / <footer> element, or role="banner" /
+     *     role="contentinfo", at the top level — not inside article, aside,
+     *     main, nav or section (an article's own header or footer), nor inside
+     *     another landmark.
+     *
+     * The zone is only returned when it is certain: exactly one header
+     * landmark followed by exactly one footer landmark. No header, no footer,
+     * a footer before the header, or more than one of either — the zone
+     * cannot be told apart from the rest — gives null and the reason.
+     *
+     * @param DOMDocument $doc Parsed page.
+     * @return array{zone: DOMElement[]|null, reason: string} Zone elements, or
+     *         null and why it could not be delimited.
+     */
+    private function rendered_content_zone(DOMDocument $doc)
+    {
+        $xpath    = new DOMXPath($doc);
+        $elements = array();
+        $order    = new SplObjectStorage();
+        foreach ($xpath->query('//body//*') as $i => $el) {
+            $elements[] = $el;
+            $order[$el] = $i;
+        }
+
+        $landmarks = array('header' => array(), 'footer' => array());
+        foreach ($elements as $el) {
+            $kind = $this->rendered_landmark_kind($el);
+            if (null === $kind) {
+                continue;
+            }
+            // Top level only: an article's header, or a landmark inside
+            // another one (Elementor's header inside a theme header), is not
+            // the site's.
+            $nested = false;
+            for ($p = $el->parentNode; $p instanceof DOMElement; $p = $p->parentNode) {
+                if (in_array(strtolower($p->nodeName), array('article', 'aside', 'main', 'nav', 'section'), true)
+                    || null !== $this->rendered_landmark_kind($p)) {
+                    $nested = true;
+                    break;
+                }
+            }
+            if (!$nested) {
+                $landmarks[$kind][] = $el;
+            }
+        }
+
+        if (1 !== count($landmarks['header']) || 1 !== count($landmarks['footer'])) {
+            return array('zone' => null, 'reason' => sprintf('%d header and %d footer landmarks found, one of each needed', count($landmarks['header']), count($landmarks['footer'])));
+        }
+        $header = $landmarks['header'][0];
+        $footer = $landmarks['footer'][0];
+        // Elements of a subtree are contiguous in document order.
+        $header_end   = $order[$header] + (int) $xpath->evaluate('count(descendant::*)', $header);
+        $footer_start = $order[$footer];
+        if ($footer_start <= $header_end) {
+            return array('zone' => null, 'reason' => 'the footer landmark does not follow the header landmark');
+        }
+
+        // The footer's ancestors (page wrappers) start before it but are not
+        // content: only what they hold between the two landmarks is.
+        $footer_ancestors = new SplObjectStorage();
+        for ($p = $footer->parentNode; $p instanceof DOMElement; $p = $p->parentNode) {
+            $footer_ancestors->attach($p);
+        }
+        $zone = array();
+        for ($i = $header_end + 1; $i < $footer_start; $i++) {
+            if (!$footer_ancestors->contains($elements[$i])) {
+                $zone[] = $elements[$i];
+            }
+        }
+        return array('zone' => $zone, 'reason' => '');
+    }
+
+    /**
+     * Whether an element is a header or footer landmark (see
+     * rendered_content_zone()), before the top-level test.
+     *
+     * @param DOMElement $el Element.
+     * @return string|null 'header', 'footer' or null.
+     */
+    private function rendered_landmark_kind(DOMElement $el)
+    {
+        $tag     = strtolower($el->nodeName);
+        $role    = strtolower(trim($el->getAttribute('role')));
+        $id      = $el->getAttribute('id');
+        $classes = $this->rendered_classes($el);
+        if ('header' === $tag || 'banner' === $role || 'brx-header' === $id || in_array('elementor-location-header', $classes, true)) {
+            return 'header';
+        }
+        if ('footer' === $tag || 'contentinfo' === $role || 'brx-footer' === $id || in_array('elementor-location-footer', $classes, true)) {
+            return 'footer';
+        }
+        return null;
+    }
+
+    /**
+     * The class tokens of an element.
+     *
+     * @param DOMElement $el Element.
+     * @return string[]
+     */
+    private function rendered_classes(DOMElement $el)
+    {
+        $class = trim($el->getAttribute('class'));
+        return '' === $class ? array() : preg_split('/\s+/', $class);
+    }
+
+    /**
+     * Hosts of the video providers whose player is embedded as an <iframe>.
+     */
+    const RENDERED_VIDEO_HOSTS = array(
+        'youtube.com', 'youtube-nocookie.com', 'youtu.be', 'vimeo.com',
+        'dailymotion.com', 'dai.ly', 'wistia.com', 'wistia.net', 'loom.com',
+        'videopress.com', 'video.wordpress.com', 'tiktok.com', 'twitch.tv',
+        'streamable.com', 'vidyard.com', 'rumble.com',
+    );
+
+    /**
+     * Class tokens of the containers of a video player that is only built in
+     * the browser, by JavaScript, so the served HTML holds no <iframe> or
+     * <video> yet: Elementor's classic video widget (YouTube:
+     * <div class="elementor-video">), the Atomic Editor's YouTube widget
+     * (e-youtube-base), and Bricks' video with a preview image, whose iframe
+     * loads on click (bricks-video-preview-image).
+     */
+    const RENDERED_VIDEO_PLAYER_CLASSES = array(
+        'elementor-video', 'e-youtube-base', 'bricks-video-preview-image',
+    );
+
+    /**
+     * rendered_has_media: whether the content zone shows at least one image
+     * or video — an <img>, <picture> or <video> element, an <iframe> of a
+     * video provider (RENDERED_VIDEO_HOSTS, its src or the lazy-load copy
+     * of it), the container of a video player built by JavaScript
+     * (RENDERED_VIDEO_PLAYER_CLASSES, or WordPress' video embed block,
+     * wp-block-embed is-type-video, whose iframe an optimisation plugin may
+     * defer), or an element with a background image declared in its inline
+     * style. Nothing else is excluded: a list of posts with thumbnails
+     * counts.
+     *
+     * @param DOMElement[] $zone rendered_content_zone().
+     * @return bool
+     */
+    private function rendered_zone_has_media(array $zone)
+    {
+        foreach ($zone as $el) {
+            if ($this->rendered_inside($el, array('template', 'script'))) {
+                continue;
+            }
+            $tag = strtolower($el->nodeName);
+            if (in_array($tag, array('img', 'picture', 'video'), true)) {
+                return true;
+            }
+            if ('iframe' === $tag) {
+                foreach (array('src', 'data-src', 'data-lazy-src') as $attr) {
+                    $host = strtolower((string) wp_parse_url(trim($el->getAttribute($attr)), PHP_URL_HOST));
+                    foreach (self::RENDERED_VIDEO_HOSTS as $video_host) {
+                        if ($host === $video_host || substr($host, -strlen('.' . $video_host)) === '.' . $video_host) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            $classes = $this->rendered_classes($el);
+            if (array_intersect($classes, self::RENDERED_VIDEO_PLAYER_CLASSES)
+                || (in_array('wp-block-embed', $classes, true) && in_array('is-type-video', $classes, true))) {
+                return true;
+            }
+            if (preg_match('/background(?:-image)?\s*:[^;]*url\s*\(/i', $el->getAttribute('style'))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether an element sits inside one of the given tags.
+     *
+     * @param DOMElement $el   Element.
+     * @param string[]   $tags Lowercase tag names.
+     * @return bool
+     */
+    private function rendered_inside(DOMElement $el, array $tags)
+    {
+        for ($p = $el->parentNode; $p instanceof DOMElement; $p = $p->parentNode) {
+            if (in_array(strtolower($p->nodeName), $tags, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Class tokens that present a link as a button, in the builders and
+     * themes: core button block, Elementor (classic widget, and the Atomic
+     * Editor's button, e-button-base), Bricks, Divi, WPBakery, and the
+     * generic button / btn of themes and CSS frameworks.
+     */
+    const RENDERED_BUTTON_CLASSES = array(
+        'wp-block-button__link', 'elementor-button', 'e-button-base', 'brxe-button',
+        'et_pb_button', 'vc_btn', 'vc_btn3', 'button', 'btn',
+    );
+
+    /**
+     * Most action elements sent per page, and most characters per text.
+     */
+    const RENDERED_ACTIONS_MAX = 50;
+    const RENDERED_ACTION_TEXT_MAX = 200;
+
+    /**
+     * rendered_action_elements: the action elements of the content zone, in
+     * page order, with no judgement on them — wp2ai decides what is a CTA:
+     *   - each <form>, except a search form (role="search" on it or around
+     *     it, or an input of type search or named s, WordPress' search
+     *     parameter): {"kind": "form", "text": null};
+     *   - each button — a <button> element, or a link carrying a button class
+     *     (RENDERED_BUTTON_CLASSES) — outside search forms:
+     *     {"kind": "button", "text": its visible text, else its aria-label,
+     *     else null}.
+     * At most RENDERED_ACTIONS_MAX elements, each text cut to
+     * RENDERED_ACTION_TEXT_MAX characters. An empty array when there is none.
+     *
+     * @param DOMElement[] $zone rendered_content_zone().
+     * @return array<int, array{kind: string, text: string|null}>
+     */
+    private function rendered_zone_action_elements(array $zone)
+    {
+        $elements = array();
+        foreach ($zone as $el) {
+            if (count($elements) >= self::RENDERED_ACTIONS_MAX) {
+                break;
+            }
+            if ($this->rendered_inside($el, array('template', 'script'))) {
+                continue;
+            }
+            $tag = strtolower($el->nodeName);
+            if ('form' === $tag) {
+                if (!$this->rendered_is_search_form($el)) {
+                    $elements[] = array('kind' => 'form', 'text' => null);
+                }
+                continue;
+            }
+            $is_button = 'button' === $tag
+                || ('a' === $tag && array_intersect($this->rendered_classes($el), self::RENDERED_BUTTON_CLASSES));
+            if (!$is_button || $this->rendered_in_search_form($el)) {
+                continue;
+            }
+            $text = $this->rendered_visible_text($el);
+            if ('' === $text) {
+                $text = trim(preg_replace('/\s+/', ' ', $el->getAttribute('aria-label')));
+            }
+            $elements[] = array(
+                'kind' => 'button',
+                'text' => '' === $text ? null : mb_substr($text, 0, self::RENDERED_ACTION_TEXT_MAX),
+            );
+        }
+        return $elements;
+    }
+
+    /**
+     * Whether a form is a search form: role="search" on it or around it, or
+     * an input of type search or named "s" (WordPress' search parameter).
+     *
+     * @param DOMElement $form <form> element.
+     * @return bool
+     */
+    private function rendered_is_search_form(DOMElement $form)
+    {
+        for ($p = $form; $p instanceof DOMElement; $p = $p->parentNode) {
+            if ('search' === strtolower(trim($p->getAttribute('role')))) {
+                return true;
+            }
+        }
+        foreach ($form->getElementsByTagName('input') as $input) {
+            if ('search' === strtolower($input->getAttribute('type')) || 's' === $input->getAttribute('name')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether an element sits inside a search form.
+     *
+     * @param DOMElement $el Element.
+     * @return bool
+     */
+    private function rendered_in_search_form(DOMElement $el)
+    {
+        for ($p = $el->parentNode; $p instanceof DOMElement; $p = $p->parentNode) {
+            if ('form' === strtolower($p->nodeName)) {
+                return $this->rendered_is_search_form($p);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The text of an element as shown on the page, whitespace collapsed:
+     * without what is not displayed — <script>, <style>, <svg> (an icon's
+     * <title>), <noscript>, <template>, elements hidden (hidden,
+     * aria-hidden="true") or kept for screen readers only
+     * (screen-reader-text, sr-only, elementor-screen-only, visually-hidden).
+     *
+     * @param DOMNode $node Element.
+     * @return string
+     */
+    private function rendered_visible_text(DOMNode $node)
+    {
+        $text = '';
+        foreach ($node->childNodes as $child) {
+            if (XML_TEXT_NODE === $child->nodeType || XML_CDATA_SECTION_NODE === $child->nodeType) {
+                $text .= $child->nodeValue;
+                continue;
+            }
+            if (!$child instanceof DOMElement) {
+                continue;
+            }
+            if (in_array(strtolower($child->nodeName), array('script', 'style', 'svg', 'noscript', 'template'), true)
+                || $child->hasAttribute('hidden')
+                || 'true' === strtolower($child->getAttribute('aria-hidden'))
+                || array_intersect($this->rendered_classes($child), array('screen-reader-text', 'sr-only', 'elementor-screen-only', 'visually-hidden'))) {
+                continue;
+            }
+            $text .= ' ' . $this->rendered_visible_text($child) . ' ';
+        }
+        // Invalid UTF-8 makes the /u pattern fail: collapse bytewise then.
+        $collapsed = preg_replace('/\s+/u', ' ', $text);
+        return trim(null === $collapsed ? preg_replace('/\s+/', ' ', $text) : $collapsed);
+    }
+
+    /**
+     * Most anchor identifiers sent per page.
+     */
+    const RENDERED_ANCHOR_IDS_MAX = 500;
+
+    /**
+     * rendered_anchor_ids: the identifiers a link's #fragment can point to,
+     * anywhere in the displayed page (a link can target the header or the
+     * footer as well as the content): every id attribute, and the name of
+     * every <a>, of the <body> and what it holds. Elements that are never
+     * displayed, so no link can scroll to them — <script>, <style>, <link>,
+     * <meta>, <template> and anything inside them, and all of <head> — are
+     * left out: on a real page they are dozens of style and script handles.
+     * In page order, without duplicates or empty values, at most
+     * RENDERED_ANCHOR_IDS_MAX.
+     *
+     * @param DOMDocument $doc Parsed page.
+     * @return string[]
+     */
+    private function rendered_anchor_ids(DOMDocument $doc)
+    {
+        $ids = array();
+        foreach ((new DOMXPath($doc))->query('//body[@id] | //body//*[@id] | //body//a[@name]') as $el) {
+            if (in_array(strtolower($el->nodeName), array('script', 'style', 'link', 'meta', 'template'), true)
+                || $this->rendered_inside($el, array('template'))) {
+                continue;
+            }
+            foreach (array('id', 'name') as $attr) {
+                if ('name' === $attr && 'a' !== strtolower($el->nodeName)) {
+                    continue;
+                }
+                $value = trim($el->getAttribute($attr));
+                if ('' !== $value && !isset($ids[$value])) {
+                    $ids[$value] = true;
+                    if (count($ids) >= self::RENDERED_ANCHOR_IDS_MAX) {
+                        return array_map('strval', array_keys($ids));
+                    }
+                }
+            }
+        }
+        return array_map('strval', array_keys($ids));
+    }
+
+    /**
+     * Reads queued published pages for SEO_SCRAPE_READ_BUDGET seconds each cron cycle.
      *
      * Reads wp_post_ids from the 'wp2ai_seo_scrape_queue' WP option, scrapes
      * each post's live HTML to extract real SEO meta values, then sends them
@@ -9656,8 +10697,10 @@ class WP2AI_REST_API
      * between attempts (api_retry_delay()). After
      * SEO_SCRAPE_MAX_ATTEMPTS failures in a row the batch is dropped, logged:
      * its posts stay seo_scraped = false on the server, so the next sync queues
-     * them again. Posts whose page could not be fetched leave with their batch,
-     * as before: that is not the server's refusal.
+     * them again. A page that could not be read is not part of that batch: it
+     * is logged with its cause, reported to wp2ai and stays in the queue to be
+     * read again after its own backoff (note_page_read_failure()), while the
+     * other pages go on.
      *
      * Called automatically by poll_and_execute_events() on every cron tick.
      *
@@ -9703,22 +10746,94 @@ class WP2AI_REST_API
             return;
         }
 
-        // Take up to 10 posts from the front of the queue.
-        // 10 × ~1.5s wp_remote_get = ~15s — safe on O2Switch (30s PHP timeout).
-        $batch = array_map( 'intval', array_slice( $queue, 0, 10 ) );
-
-        $seo_data = array();
-        foreach ( $batch as $wp_post_id ) {
-            $result = $this->scrape_post_seo_guarded( (int) $wp_post_id );
-            if ( $result !== null ) {
-                $seo_data[] = $result;
+        // The pages to read in this pass, from the front of the queue, leaving
+        // in place those whose last read failed and whose backoff is not over
+        // yet (note_page_read_failure()). How many are actually read is set
+        // by time, below; SEO_SCRAPE_MAX_PAGES_PER_PASS only bounds the
+        // request that sends them.
+        //
+        // Only a published post has a public page. Any other status (future,
+        // draft, pending, private, trash, or a post deleted since it was
+        // queued) is not read and leaves the queue for good: its permalink
+        // answers a 404 logged out, and reading it again could only fail
+        // again. Publishing it later queues it anew through its sync.
+        $failures    = (array) get_option( self::PAGE_READ_FAILURES_OPTION, array() );
+        $batch       = array();
+        $unpublished = array();
+        foreach ( array_map( 'intval', $queue ) as $wp_post_id ) {
+            if ( isset( $failures[ $wp_post_id ]['next_at'] ) && time() < (int) $failures[ $wp_post_id ]['next_at'] ) {
+                continue;
+            }
+            if ( 'publish' !== get_post_status( $wp_post_id ) ) {
+                $unpublished[] = $wp_post_id;
+                continue;
+            }
+            $batch[] = $wp_post_id;
+            if ( count( $batch ) >= self::SEO_SCRAPE_MAX_PAGES_PER_PASS ) {
+                break;
             }
         }
+        if ( ! empty( $unpublished ) ) {
+            $this->remove_from_seo_scrape_queue( $unpublished );
+        }
+        if ( empty( $batch ) ) {
+            return;
+        }
+
+        // Every page of the batch is read, whatever happens to the others. A
+        // page that could not be read is logged with its cause, reported to
+        // wp2ai and stays in the queue to be read again after its backoff —
+        // until PAGE_READ_MAX_ATTEMPTS failures, when it leaves the queue
+        // (wp2ai's own page-read sweep still reads it later).
+        //
+        // As many pages as fit in SEO_SCRAPE_READ_BUDGET seconds, one after the
+        // other: a read is only started with at least SEO_SCRAPE_MIN_READ_TIME
+        // left, and never given more than the time left (at most 10 s), so a
+        // slow site cannot stretch the pass. The pages not reached stay at the
+        // front of the queue for the next pass.
+        $seo_data = array();
+        $read_ids = array();
+        $given_up = array();
+        $deadline = microtime( true ) + self::SEO_SCRAPE_READ_BUDGET;
+        foreach ( $batch as $wp_post_id ) {
+            $remaining = $deadline - microtime( true );
+            if ( $remaining < self::SEO_SCRAPE_MIN_READ_TIME ) {
+                break;
+            }
+            $timeout = min( 10, (int) floor( $remaining ) );
+            $result  = $this->scrape_rendered_page_guarded( (int) $wp_post_id, $timeout );
+            if ( $result !== null ) {
+                $seo_data[] = $result;
+                $read_ids[] = (int) $wp_post_id;
+                continue;
+            }
+            $failure = null !== $this->page_read_failure
+                ? $this->page_read_failure
+                : array( 'cause' => 'unknown', 'http_status' => null, 'detail' => 'no cause recorded', 'url' => '' );
+            // A read the budget cut short (less than the full 10 s) is not the
+            // page's failure: the pass is over, and the page is read first,
+            // with its full time, on the next one. No backoff, no report.
+            if ( 'timeout' === $failure['cause'] && $timeout < 10 ) {
+                break;
+            }
+            if ( ! $this->note_page_read_failure( (int) $wp_post_id, $failure, 'cron' ) ) {
+                $given_up[] = (int) $wp_post_id;
+            }
+            $this->report_page_read_failure( (int) $wp_post_id, $failure );
+        }
+        if ( ! empty( $given_up ) ) {
+            $this->remove_from_seo_scrape_queue( $given_up );
+        }
+        if ( ! empty( $read_ids ) ) {
+            $this->clear_page_read_failures( $read_ids );
+        }
+        // From here on, the batch is the pages that were read: only they leave
+        // the queue with the server's confirmation below.
+        $batch = $read_ids;
 
         if ( empty( $seo_data ) ) {
             // Nothing could be read from these pages: nothing to send, nothing
             // the server could refuse.
-            $this->remove_from_seo_scrape_queue( $batch );
             delete_option( self::SEO_SCRAPE_RETRY_OPTION );
             return;
         }
@@ -9877,7 +10992,8 @@ class WP2AI_REST_API
      * Adds a list of WordPress post IDs to the SEO scrape queue.
      *
      * Merges new IDs with any already queued, deduplicates, and persists.
-     * The queue is consumed by scrape_seo_batch() — 10 posts per cron cycle.
+     * The queue is consumed by scrape_seo_batch(), as many pages per cron cycle
+     * as fit in SEO_SCRAPE_READ_BUDGET seconds.
      *
      * @param int[] $wp_post_ids  Array of WordPress post IDs to enqueue.
      * @return void
@@ -10135,10 +11251,11 @@ class WP2AI_REST_API
     }
 
     /**
-     * The report of a full sync that left posts out: the event is closed as
-     * an error, since mark_event_done knows only done and error, with a
-     * message that says it is partial and names each post and its cause.
-     * Fits the 4000 characters mark_event_done keeps.
+     * The report of a full sync that left posts out, naming each post and its
+     * cause: the message of an event closed 'partial' (or 'error' on a server
+     * that does not know 'partial', see post_event_report()), or appended to
+     * the error of a walk that stopped. Fits the 4000 characters
+     * mark_event_done keeps.
      *
      * @param int                $total  Posts the walk read.
      * @param array<int, string> $unsent wp_post_id => cause (at most
@@ -10283,6 +11400,38 @@ class WP2AI_REST_API
      * Failed attempts in a row after which a scrape batch is dropped.
      */
     const SEO_SCRAPE_MAX_ATTEMPTS = 5;
+
+    /**
+     * Option holding the published pages whose read failed, post ID =>
+     * attempts, next_at (Unix time), cause. A page stays in the scrape queue
+     * until next_at, then is read again; see note_page_read_failure().
+     */
+    const PAGE_READ_FAILURES_OPTION = 'wp2ai_page_read_failures';
+
+    /**
+     * Failed reads in a row after which a page leaves the local scrape queue.
+     * It stays unread on the server (seo_scraped false), whose page-read sweep
+     * reads it again later.
+     */
+    const PAGE_READ_MAX_ATTEMPTS = 5;
+
+    /**
+     * Seconds a cron pass spends reading published pages, one after the
+     * other; the pages not reached wait for the next pass. Leaves room in a
+     * 30 s PHP limit (O2Switch) for the seo_only push that follows.
+     */
+    const SEO_SCRAPE_READ_BUDGET = 20;
+
+    /**
+     * Seconds that must be left in the budget to start one more page read.
+     */
+    const SEO_SCRAPE_MIN_READ_TIME = 2;
+
+    /**
+     * Most pages one cron pass reads, whatever the budget, so the seo_only
+     * request that sends them to wp2ai stays bounded.
+     */
+    const SEO_SCRAPE_MAX_PAGES_PER_PASS = 100;
 
     /**
      * Option holding the posts whose save_post push was refused, for
@@ -10642,7 +11791,7 @@ class WP2AI_REST_API
                 ));
             }
 
-            // Same decoding as scrape_post_seo(), so both passes compare equal.
+            // Same decoding as scrape_rendered_page(), so both passes compare equal.
             $value = trim(html_entity_decode($read['value'], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
             if ($value === '') {
                 return array('value' => null, 'source' => 'none');
@@ -11418,6 +12567,16 @@ class WP2AI_REST_API
                     $excerpt = trim((string) $post->post_excerpt);
                     $excerpt = empty($excerpt) ? null : $excerpt;
 
+                    // featured_image_alt: alt text of the featured image (_wp_attachment_image_alt meta).
+                    // Null when no featured image or when alt text has not been set.
+                    // Used by evaluate_content to trigger the featured_image_alt_missing rule.
+                    $featured_image_id  = (int) get_post_thumbnail_id($post->ID);
+                    $featured_image_alt = null;
+                    if ($featured_image_id) {
+                        $alt = get_post_meta($featured_image_id, '_wp_attachment_image_alt', true);
+                        $featured_image_alt = ($alt !== '' && $alt !== false) ? (string) $alt : null;
+                    }
+
                     $item = array(
                         'wp_post_id'        => $post->ID,
                         'title'             => (string) $post->post_title,
@@ -11454,30 +12613,34 @@ class WP2AI_REST_API
                         // Exclude WP zero-dates ('0000-00-00 00:00:00') — truthy in PHP but produce
                         // invalid timestamps (negative Unix epoch → e.g. '-001-11-30T00:00:00+00:00')
                         // that Supabase rejects. Drafts with no publish date should store null.
-                        'published_at'      => ($post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_date_gmt)) : null,
-                        // post_date = creation date in UTC. For published posts, post_date_gmt is
-                        // reliable. For drafts, post_date_gmt is '0000-00-00 00:00:00' (WP never
-                        // sets it until publication), so we fall back to post_date (local time)
-                        // converted to UTC via get_post_time('U', true) — WordPress handles the
-                        // blog timezone offset correctly. Used by the app for "Créé il y a X".
+                        // A scheduled post is not published yet: its date is a plan, not a
+                        // publication (it reaches published_at once WordPress publishes it).
+                        'published_at'      => ('future' !== $post->post_status && $post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_date_gmt)) : null,
+                        // post_date = creation date in UTC. post_date_gmt when WordPress set
+                        // it; a draft or pending post never dated has it '0000-00-00 00:00:00'
+                        // (floating date), so post_date — the site's local time — is converted
+                        // to UTC by WordPress (get_gmt_from_date(), the site's timezone).
+                        // Used by the app for "Créé il y a X".
                         'post_date'         => ($post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00')
                             ? gmdate('c', (int) strtotime($post->post_date_gmt))
                             : (($post->post_date && $post->post_date !== '0000-00-00 00:00:00')
-                                ? gmdate('c', (int) strtotime($post->post_date))
+                                ? get_gmt_from_date($post->post_date, 'c')
                                 : null),
                         'wp_updated_at'     => ($post->post_modified_gmt && $post->post_modified_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_modified_gmt)) : null,
-                        // Hash based on actual content used (Elementor-extracted or post_content)
-                        'content_hash'      => hash('sha256', $content_text),
-                        'featured_image_id'  => get_post_thumbnail_id($post->ID) ?: null,
-                        // featured_image_alt: alt text of the featured image (_wp_attachment_image_alt meta).
-                        // Null when no featured image or when alt text has not been set.
-                        // Used by evaluate_content to trigger the featured_image_alt_missing rule.
-                        'featured_image_alt' => (function() use ($post) {
-                            $tid = (int) get_post_thumbnail_id($post->ID);
-                            if (!$tid) return null;
-                            $alt = get_post_meta($tid, '_wp_attachment_image_alt', true);
-                            return ($alt !== '' && $alt !== false) ? (string) $alt : null;
-                        })(),
+                        // "v2:<sha256>" over every field the analysis reads — see
+                        // content_hash_v2().
+                        'content_hash'      => $this->content_hash_v2(
+                            $content_text,
+                            (string) $post->post_title,
+                            $excerpt,
+                            $seo['seo_title'],
+                            $seo['seo_description'],
+                            $this->post_category_keys($post->ID),
+                            $featured_image_id,
+                            $featured_image_alt
+                        ),
+                        'featured_image_id'  => $featured_image_id ?: null,
+                        'featured_image_alt' => $featured_image_alt,
                         // has_media: true when at least one image or video element is found
                         // in the body content using builder-aware detection. Sent to Supabase
                         // so evaluate_content can skip the unreliable <img>/<figure> scan.
@@ -11514,11 +12677,12 @@ class WP2AI_REST_API
                         'has_default_category_only' => $this->detect_has_default_category_only($post->ID),
                         // categories_count: number of non-default categories assigned to this post.
                         'categories_count'  => $this->get_editorial_categories_count($post->ID),
-                        // links_cache_partial: internal link statuses resolved server-side via
-                        // url_to_postid() + get_post_status() — no HTTP request needed.
-                        // status 200 = published, status 1 = draft/pending/private (not broken).
-                        // External links are excluded — evaluate_content handles those via HTTP.
-                        'links_cache_partial' => $this->extract_internal_link_statuses( (string) $post->post_content ),
+                        // links_cache_partial: statuses of the internal links of content_raw,
+                        // resolved from the database (get_page_by_path()) — no HTTP request.
+                        // status 200 = published, status 1 = draft/pending/private/future (not
+                        // broken). Internal links and cache keys as wp2ai-supabase defines them;
+                        // the others are checked by evaluate_content over HTTP.
+                        'links_cache_partial' => $this->extract_internal_link_statuses( $content_text ),
                         // woocommerce_page_role: 'shop' | 'cart' | 'checkout' | 'myaccount'
                         // when this page is one of WooCommerce's own pages, null otherwise.
                         // See detect_woocommerce_page_role().
@@ -12228,6 +13392,7 @@ class WP2AI_REST_API
     private function extract_content_text($post_id, $post_content, $builder, $source_json = null)
     {
         $this->last_extraction_path = null;
+        $this->render_report        = null;
 
         switch ($builder) {
             case 'elementor':
@@ -12270,6 +13435,13 @@ class WP2AI_REST_API
                     : $this->extract_bricks_text((string) wp_json_encode($elements));
 
             case 'gutenberg':
+                // Third-party blocks keep their text in attributes and render it
+                // (Spectra's spectra/content): the text is taken from their
+                // render, core blocks from their saved HTML, then shortcodes are
+                // rendered as the_content does. See render_blocks_for_text().
+                $this->last_extraction_path = 'rendered';
+                return $this->render_shortcodes_for_text($post_id, $this->render_blocks_for_text($post_id, $post_content));
+
             case 'beaver_builder':
                 // post_content contains valid HTML — standard extraction works correctly.
                 return $post_content;
@@ -12283,8 +13455,232 @@ class WP2AI_REST_API
 
             case 'classic':
             default:
-                return $post_content;
+                // A page made of a shortcode (listings, newsletter, auctions)
+                // has its text in the shortcode's output, not in post_content.
+                $this->last_extraction_path = 'rendered';
+                $this->reset_render_report($post_content);
+                return $this->render_shortcodes_for_text($post_id, $post_content);
         }
+    }
+
+    /**
+     * What the renders of extract_content_text() met for the last post:
+     * units (third-party blocks and shortcodes rendered), failed (renders
+     * that threw or came out empty), failed_bytes (their share of the stored
+     * markup, for extraction_confidence()), total_bytes (post_content), ms
+     * (time spent rendering). Reset by render_blocks_for_text() /
+     * render_shortcodes_for_text() callers through reset_render_report().
+     *
+     * @var array{units: int, failed: int, failed_bytes: int, total_bytes: int, ms: float}|null
+     */
+    private $render_report = null;
+
+    /**
+     * Starts a fresh render report for a post.
+     *
+     * @param string $post_content Stored content of the post.
+     * @return void
+     */
+    private function reset_render_report($post_content)
+    {
+        $this->render_report = array('units' => 0, 'failed' => 0, 'failed_bytes' => 0, 'total_bytes' => strlen((string) $post_content), 'ms' => 0.0);
+    }
+
+    /**
+     * The HTML a Gutenberg post shows, for the text analysis: core blocks as
+     * saved (their text is in their HTML; a dynamic core block — latest
+     * posts, query loop, navigation — would only bring other content), each
+     * third-party block from its own render, where blocks such as Spectra's
+     * keep their text in attributes. Nested blocks are walked, so a
+     * third-party block inside a core group is rendered too.
+     *
+     * A render that throws or comes out empty falls back to the block's saved
+     * HTML, is logged and counted (render_report), and lowers the extraction
+     * confidence.
+     *
+     * @param int    $post_id      Post being extracted.
+     * @param string $post_content Stored block markup.
+     * @return string
+     */
+    private function render_blocks_for_text($post_id, $post_content)
+    {
+        $this->reset_render_report($post_content);
+        if (!function_exists('parse_blocks') || !function_exists('render_block') || false === strpos($post_content, '<!-- wp:')) {
+            return $post_content;
+        }
+        return $this->render_block_list_for_text($post_id, parse_blocks($post_content));
+    }
+
+    /**
+     * render_blocks_for_text() over a list of parsed blocks.
+     *
+     * @param int   $post_id Post being extracted.
+     * @param array $blocks  Parsed blocks.
+     * @return string
+     */
+    private function render_block_list_for_text($post_id, array $blocks)
+    {
+        $html = '';
+        foreach ($blocks as $block) {
+            $html .= $this->render_one_block_for_text($post_id, $block);
+        }
+        return $html;
+    }
+
+    /**
+     * One block for render_blocks_for_text().
+     *
+     * @param int   $post_id Post being extracted.
+     * @param array $block   Parsed block.
+     * @return string
+     */
+    private function render_one_block_for_text($post_id, array $block)
+    {
+        $name = isset($block['blockName']) ? (string) $block['blockName'] : '';
+        if ('' === $name || 0 === strpos($name, 'core/')) {
+            return $this->saved_block_html_for_text($post_id, $block);
+        }
+
+        $this->render_report['units']++;
+        $rendered = $this->isolated_render($post_id, function () use ($block) {
+            return render_block($block);
+        }, 'block ' . $name);
+        if (null !== $rendered && '' !== trim($rendered)) {
+            return $rendered;
+        }
+        $this->render_report['failed']++;
+        $this->render_report['failed_bytes'] += function_exists('serialize_block') ? strlen(serialize_block($block)) : strlen((string) ($block['innerHTML'] ?? ''));
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf('wp2ai: block %s of post %d %s; its saved HTML is used for the analysis and the extraction confidence is lowered.', $name, (int) $post_id, null === $rendered ? 'could not be rendered' : 'rendered nothing'));
+        return $this->saved_block_html_for_text($post_id, $block);
+    }
+
+    /**
+     * A block's saved HTML with its inner blocks in place, each inner block
+     * through render_one_block_for_text().
+     *
+     * @param int   $post_id Post being extracted.
+     * @param array $block   Parsed block.
+     * @return string
+     */
+    private function saved_block_html_for_text($post_id, array $block)
+    {
+        $inner = isset($block['innerBlocks']) && is_array($block['innerBlocks']) ? array_values($block['innerBlocks']) : array();
+        if (empty($block['innerContent']) || !is_array($block['innerContent'])) {
+            return (string) ($block['innerHTML'] ?? '') . $this->render_block_list_for_text($post_id, $inner);
+        }
+        $html  = '';
+        $index = 0;
+        foreach ($block['innerContent'] as $piece) {
+            if (is_string($piece)) {
+                $html .= $piece;
+            } elseif (isset($inner[$index])) {
+                $html .= $this->render_one_block_for_text($post_id, $inner[$index++]);
+            }
+        }
+        return $html;
+    }
+
+    /**
+     * Content with each registered shortcode replaced by its render, as
+     * the_content shows it — one render per shortcode, isolated
+     * (isolated_render()). A shortcode whose render throws or comes out
+     * empty stays as written, is logged and counted (render_report).
+     * Escaped shortcodes ([[tag]]) are unescaped, as WordPress does.
+     *
+     * @param int    $post_id Post being extracted.
+     * @param string $content HTML possibly holding shortcodes.
+     * @return string
+     */
+    private function render_shortcodes_for_text($post_id, $content)
+    {
+        if (null === $this->render_report) {
+            $this->reset_render_report($content);
+        }
+        if (false === strpos($content, '[') || empty($GLOBALS['shortcode_tags']) || !function_exists('get_shortcode_regex') || !function_exists('do_shortcode')) {
+            return $content;
+        }
+        $result = preg_replace_callback('/' . get_shortcode_regex() . '/s', function ($m) use ($post_id) {
+            if ('[' === $m[1] && ']' === $m[6]) {
+                return substr($m[0], 1, -1);
+            }
+            $this->render_report['units']++;
+            $rendered = $this->isolated_render($post_id, function () use ($m) {
+                return do_shortcode($m[0]);
+            }, 'shortcode [' . $m[2] . ']');
+            if (null !== $rendered && '' !== trim($rendered)) {
+                return $rendered;
+            }
+            $this->render_report['failed']++;
+            $this->render_report['failed_bytes'] += strlen($m[0]);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: shortcode [%s] of post %d %s; it is kept as written for the analysis and the extraction confidence is lowered.', $m[2], (int) $post_id, null === $rendered ? 'could not be rendered' : 'rendered nothing'));
+            return $m[0];
+        }, $content);
+        return is_string($result) ? $result : $content;
+    }
+
+    /**
+     * Runs one render (a block, a shortcode) for the text analysis, in
+     * isolation, so third-party code cannot disturb the sync:
+     * - the post is the global post while it renders, then the previous one
+     *   is put back;
+     * - nothing it prints reaches the response (output buffered; printed
+     *   output is kept as part of its render, as on the page);
+     * - it writes nothing: database writes (INSERT, UPDATE, DELETE, REPLACE,
+     *   ALTER, CREATE, DROP, TRUNCATE) and outgoing HTTP requests are refused
+     *   while it runs;
+     * - it sends no e-mail: wp_mail() is short-circuited (pre_wp_mail, WP
+     *   5.7+) while it runs, and only then;
+     * - any Throwable (an Exception, or an Error such as a call to a missing
+     *   function) is caught and logged: null.
+     *
+     * @param int      $post_id Post being extracted.
+     * @param callable $render  Returns the HTML.
+     * @param string   $what    What is rendered, for the log.
+     * @return string|null Null when the render threw.
+     */
+    private function isolated_render($post_id, callable $render, $what)
+    {
+        $refuse_write = function ($query) {
+            return preg_match('/^\s*(?:INSERT|UPDATE|DELETE|REPLACE|ALTER|CREATE|DROP|TRUNCATE)\b/i', (string) $query) ? '' : $query;
+        };
+        $refuse_http = function () {
+            return new WP_Error('wp2ai_render_isolated', 'Outgoing requests are refused while wp2ai renders content for its analysis.');
+        };
+        // false short-circuits wp_mail(): nothing is sent, the caller sees a failed send.
+        $refuse_mail   = '__return_false';
+        $previous_post = isset($GLOBALS['post']) ? $GLOBALS['post'] : null;
+        $level         = ob_get_level();
+        $started       = microtime(true);
+        $html          = null;
+
+        add_filter('query', $refuse_write, PHP_INT_MAX);
+        add_filter('pre_http_request', $refuse_http, PHP_INT_MAX);
+        add_filter('pre_wp_mail', $refuse_mail, PHP_INT_MAX);
+        ob_start();
+        try {
+            $GLOBALS['post'] = get_post((int) $post_id);
+            $returned = $render();
+            $printed  = (string) ob_get_contents();
+            $html     = (is_string($returned) ? $returned : '') . $printed;
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: %s of post %d threw while rendered for the analysis — %s: %s in %s:%d.', $what, (int) $post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            $html = null;
+        } finally {
+            while (ob_get_level() > $level) {
+                ob_end_clean();
+            }
+            remove_filter('query', $refuse_write, PHP_INT_MAX);
+            remove_filter('pre_http_request', $refuse_http, PHP_INT_MAX);
+            remove_filter('pre_wp_mail', $refuse_mail, PHP_INT_MAX);
+            $GLOBALS['post'] = $previous_post;
+            if (null !== $this->render_report) {
+                $this->render_report['ms'] += (microtime(true) - $started) * 1000;
+            }
+        }
+        return $html;
     }
 
     // ─── Per-builder text extraction ──────────────────────────────────────────────
@@ -13011,6 +14407,207 @@ class WP2AI_REST_API
     }
 
     /**
+     * Elements whose content is not displayed as text on the page — code,
+     * styles, fallbacks for disabled features, inert templates, embedded
+     * documents — and which the content written by wp2ai never needs.
+     * wp_kses_post() removes their tags but keeps what they hold, so a <style>
+     * written into a page showed its CSS as text to every visitor: they go
+     * with their content, before kses runs.
+     */
+    const UNDISPLAYED_ELEMENTS = array(
+        'script', 'style', 'noscript', 'template', 'title',
+        'iframe', 'frameset', 'noframes', 'object', 'noembed', 'applet',
+    );
+
+    /**
+     * Void elements of the same kind, a single tag with no content: removed
+     * as a tag, counted the same way.
+     */
+    const UNDISPLAYED_VOID_ELEMENTS = array('embed', 'frame', 'base', 'meta', 'link');
+
+    /**
+     * Elements removed by remove_undisplayed_elements() during this request,
+     * element name => count. Read and reset by take_removed_elements(), sent
+     * by with_removed_elements().
+     *
+     * @var array<string, int>
+     */
+    private $removed_elements = array();
+
+    /**
+     * Removes UNDISPLAYED_ELEMENTS with their content, UNDISPLAYED_VOID_ELEMENTS
+     * and any leftover closing tag of these, from markup wp2ai is about to
+     * write. Each element removed is counted in $removed_elements.
+     *
+     * An element left open (<style> with no </style>) would hide, in a
+     * browser, everything after it, and cutting the content there would lose
+     * text the AI meant to write: it is not cleaned but refused, by a
+     * WP2AI_Unclosed_Element_Exception, before anything is written.
+     *
+     * @param string $value Markup.
+     * @return string
+     * @throws WP2AI_Unclosed_Element_Exception When an element of
+     *         UNDISPLAYED_ELEMENTS is opened and never closed.
+     */
+    private function remove_undisplayed_elements($value)
+    {
+        $paired = implode('|', self::UNDISPLAYED_ELEMENTS);
+        $single = implode('|', self::UNDISPLAYED_VOID_ELEMENTS);
+        $any    = $paired . '|' . $single;
+        $count  = function ($m) {
+            $tag = strtolower($m[1]);
+            $this->removed_elements[$tag] = (isset($this->removed_elements[$tag]) ? $this->removed_elements[$tag] : 0) + 1;
+            return '';
+        };
+
+        // Repeat until stable, so a tag rebuilt by a removal (<scr<script></script>ipt>)
+        // is caught on the next pass.
+        do {
+            $before = $value;
+            $value  = (string) preg_replace_callback('#<(' . $paired . ')\b[^>]*>.*?</\1\s*>#is', $count, $value);
+            $value  = (string) preg_replace_callback('#<(' . $single . ')\b[^>]*>#i', $count, $value);
+        } while ($value !== $before);
+
+        // Opened and never closed: refused, not cut.
+        if (preg_match('#<(' . $paired . ')\b[^>]*>#i', $value, $open)) {
+            throw new WP2AI_Unclosed_Element_Exception(esc_html(strtolower($open[1])));
+        }
+        // A closing tag with nothing to close is only a stray tag.
+        return (string) preg_replace('#</(' . $any . ')\s*>#i', '', $value);
+    }
+
+    /**
+     * wp_kses_post() for content written by wp2ai: the elements of
+     * remove_undisplayed_elements() and the rest of sanitize_written_markup()
+     * go first, with their content, then kses as before.
+     *
+     * @param string $content Markup.
+     * @return string
+     */
+    private function kses_written_content($content)
+    {
+        return wp_kses_post((string) $this->sanitize_written_markup((string) $content));
+    }
+
+    /**
+     * The elements removed from the content written during this request, and
+     * resets the count: a list of {"tag": lowercase element name, "count":
+     * occurrences removed}, one entry per element type, empty when nothing
+     * was removed.
+     *
+     * @return array<int, array{tag: string, count: int}>
+     */
+    private function take_removed_elements()
+    {
+        $list = array();
+        foreach ($this->removed_elements as $tag => $n) {
+            $list[] = array('tag' => strtolower((string) $tag), 'count' => (int) $n);
+        }
+        $this->removed_elements = array();
+        return $list;
+    }
+
+    /**
+     * Adds removed_elements (take_removed_elements()) at the top level of a
+     * write endpoint's response, only when something was removed — the
+     * contract with wp2ai-mcp, which tells the AI what did not reach the page:
+     * the field is absent otherwise.
+     *
+     * @param array $response Response data.
+     * @return array
+     */
+    private function with_removed_elements(array $response)
+    {
+        $removed = $this->take_removed_elements();
+        if (!empty($removed)) {
+            $response['removed_elements'] = $removed;
+        }
+        return $response;
+    }
+
+    /**
+     * The message of a write refused for an element never closed, written for
+     * the AI to act on, and logged: on the cron path it is the only trace.
+     *
+     * @param WP2AI_Unclosed_Element_Exception $e     Refusal.
+     * @param string                          $where Route or path, for the log.
+     * @return string
+     */
+    private function unclosed_element_message(WP2AI_Unclosed_Element_Exception $e, $where)
+    {
+        $tag     = $e->get_tag();
+        $message = "The content holds a <{$tag}> element that is never closed (no </{$tag}>). Nothing was written and the page is unchanged. "
+            . "Close the element with </{$tag}> or remove it — a <{$tag}> is never displayed and is removed from written content anyway — then send the write again.";
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf('wp2ai: write refused (%s) — unclosed <%s> element in the content written by the AI. Nothing was written.', $where, $tag));
+        return $message;
+    }
+
+    /**
+     * The element named by an unclosed_element WP_Error, for the error of a
+     * response: array('element' => name), or an empty array for any other
+     * error.
+     *
+     * @param WP_Error $error Error returned by execute_update_post().
+     * @return array
+     */
+    private function error_element(WP_Error $error)
+    {
+        $data = $error->get_error_data();
+        return ('unclosed_element' === $error->get_error_code() && is_array($data) && isset($data['element']))
+            ? array('element' => (string) $data['element'])
+            : array();
+    }
+
+    /**
+     * Turns a WP2AI_Unclosed_Element_Exception thrown while a wp2ai route ran
+     * into its refusal: HTTP 422, error code unclosed_element and the element
+     * name, logged. Hooked to rest_dispatch_request, where it runs the route's
+     * own callback (permissions were checked already): the exception is thrown
+     * while the write is prepared, before any write, so nothing has been
+     * written and the site is unchanged.
+     *
+     * @param mixed           $result  Null, or a result another filter set.
+     * @param WP_REST_Request $request Request.
+     * @param string          $route   Matched route.
+     * @param array           $handler Route handler.
+     * @return mixed
+     */
+    public function dispatch_refusing_unclosed_elements($result, $request, $route, $handler)
+    {
+        if (null !== $result || 0 !== strpos((string) $route, '/' . self::NAMESPACE . '/') || empty($handler['callback']) || !is_callable($handler['callback'])) {
+            return $result;
+        }
+        try {
+            return call_user_func($handler['callback'], $request);
+        } catch (WP2AI_Unclosed_Element_Exception $e) {
+            $this->removed_elements = array();
+            return $this->error_response('unclosed_element', $this->unclosed_element_message($e, (string) $route), 422, array('element' => $e->get_tag()));
+        }
+    }
+
+    /**
+     * Runs the cleaning a write will apply, before the write, only to find an
+     * element never closed: a WP2AI_Unclosed_Element_Exception goes up to the
+     * caller. For handlers that write something (a rollback revision, the
+     * post fields) before they clean the rest. The removal count is left as
+     * it was, so the real cleaning counts each removal once.
+     *
+     * @param callable $clean Calls the same cleaning on the same input.
+     * @return void
+     * @throws WP2AI_Unclosed_Element_Exception
+     */
+    private function preflight_written_markup(callable $clean)
+    {
+        $counted = $this->removed_elements;
+        try {
+            $clean();
+        } finally {
+            $this->removed_elements = $counted;
+        }
+    }
+
+    /**
      * Removes dangerous markup from content wp2ai is about to write — a string,
      * or every string of a builder tree.
      *
@@ -13025,9 +14622,12 @@ class WP2AI_REST_API
      * Deliberately targeted rather than wp_kses_post(): kses rewrites HTML
      * comments and everything it does not know, which corrupts Gutenberg block
      * delimiters and the HTML carried in their JSON attributes. Only what can run
-     * code or load foreign content is removed:
-     *   - script, style, iframe, frame, frameset, object, embed, applet, with
-     *     their content, and any leftover tag of these or of base / meta / link;
+     * code, load foreign content or was never meant to be shown is removed:
+     *   - the elements of remove_undisplayed_elements() — script, style,
+     *     noscript, template, title, iframe, frameset, noframes, object,
+     *     noembed, applet with their content; the void embed, frame, base,
+     *     meta and link tags; each removal is counted for the response
+     *     (take_removed_elements());
      *   - on* event-handler and srcdoc attributes;
      *   - javascript:, vbscript: and non-image data: URLs in href / src /
      *     action / formaction / xlink:href.
@@ -13051,16 +14651,7 @@ class WP2AI_REST_API
             return $value;
         }
 
-        $paired = 'script|style|iframe|frame|frameset|object|embed|applet';
-        $single = $paired . '|base|meta|link';
-
-        // Repeat until stable, so a tag rebuilt by a removal (<scr<script></script>ipt>)
-        // is caught on the next pass.
-        do {
-            $before = $value;
-            $value  = (string) preg_replace('#<(' . $paired . ')\b[^>]*>.*?</\1\s*>#is', '', $value);
-            $value  = (string) preg_replace('#</?(' . $single . ')\b[^>]*>#i', '', $value);
-        } while ($value !== $before);
+        $value = $this->remove_undisplayed_elements($value);
 
         return (string) preg_replace_callback(
             '#<[a-z][^>]*>#i',
@@ -13918,8 +15509,23 @@ class WP2AI_REST_API
             return 'low';
         }
         if ($editor_type !== 'elementor' && $editor_type !== 'bricks') {
-            // Gutenberg, Beaver Builder, classic: post_content already is the
-            // rendered HTML the rules read.
+            // Gutenberg and classic: the text comes from the renders of
+            // third-party blocks and shortcodes (extract_content_text()). Where
+            // renders failed or came out empty, their stored markup stands in,
+            // and it can hold no text at all: the share of the content it
+            // weighs sets the confidence — from a tenth partial, from half low.
+            $report = $this->render_report;
+            if ($this->last_extraction_path === 'rendered' && is_array($report) && $report['failed'] > 0) {
+                $share = $report['total_bytes'] > 0 ? $report['failed_bytes'] / $report['total_bytes'] : 1.0;
+                if ($share >= 0.5) {
+                    return 'low';
+                }
+                if ($share >= 0.1) {
+                    return 'partial';
+                }
+            }
+            // Beaver Builder, and what rendered: post_content or its render is
+            // the HTML the rules read.
             return 'high';
         }
 
@@ -15432,31 +17038,10 @@ class WP2AI_REST_API
      */
     private function detect_has_media($post_id, $post_content, $builder, $source_post_id = null)
     {
-        // ── Global pre-check: Elementor Theme Builder templates ───────────────
-        // Regardless of the post's own builder, the site may use an Elementor
-        // Single Post/Article theme template that dynamically injects the
-        // featured image into the rendered page. If such a template exists and
-        // this post has a featured image, the image will appear in the body.
-        // We detect this by looking for Elementor's dynamic featured-image tag
-        // in any active theme builder template.
-        $featured_image_id = (int) get_post_thumbnail_id($post_id);
-        // Scan all active Elementor Theme Builder templates for any image/video URL.
-        // If a template applied to this post type contains images (article thumbnails,
-        // decorative images, related posts, etc.), the rendered post will have media.
-        $theme_conditions = get_option('elementor_pro_theme_builder_conditions', array());
-        if (is_array($theme_conditions)) {
-            foreach ($theme_conditions as $conditions) {
-                if (!is_array($conditions)) continue;
-                foreach (array_keys($conditions) as $tmpl_id) {
-                    if (!is_numeric($tmpl_id)) continue;
-                    $tmpl_json = (string) get_post_meta((int) $tmpl_id, '_elementor_data', true);
-                    if ($this->json_has_media_url($tmpl_json)) {
-                        return true;
-                    }
-                }
-            }
-        }
-
+        // The post's own content only. Theme Builder and header/footer
+        // templates are not read: what they add to the published page is
+        // read on the page itself (rendered_has_media, scrape_rendered_page()),
+        // where a header logo no longer counts as media of every post.
         switch ($builder) {
 
             case 'elementor':
@@ -15476,49 +17061,11 @@ class WP2AI_REST_API
                 if (is_array($decoded) && $this->elementor_has_atomic_media($decoded)) {
                     return true;
                 }
-                // Also scan the Elementor template applied to this post, if any.
-                // Templates (e.g. a global article template that injects the
-                // featured image) are separate posts whose _elementor_data is
-                // not stored on the post itself — only referenced by ID.
-                // Meta keys used by Elementor to store the active template ID:
-                //   _elementor_template_id  — Elementor Theme Builder
-                //   _wp_page_template       — WP page template (may hold an Elementor template slug)
-                $template_id = (int) get_post_meta($post_id, '_elementor_template_id', true);
-                if ($template_id > 0) {
-                    $tmpl_json = (string) get_post_meta($template_id, '_elementor_data', true);
-                    if ($this->json_has_media_url($tmpl_json)) {
-                        return true;
-                    }
-                }
-                // Fallback: check Elementor's active kit / global single template
-                // via the Theme Builder conditions stored in elementor_pro options.
-                // If a "Single Post" or "Single" template exists, scan it too.
-                $theme_builder_conditions = get_option('elementor_pro_theme_builder_conditions', array());
-                if (is_array($theme_builder_conditions)) {
-                    foreach ($theme_builder_conditions as $tmpl_type => $conditions) {
-                        // Look for templates that apply to single posts/pages.
-                        if (!is_array($conditions)) continue;
-                        foreach ($conditions as $tmpl_post_id => $cond_list) {
-                            if (!is_numeric($tmpl_post_id)) continue;
-                            $tmpl_json = (string) get_post_meta((int) $tmpl_post_id, '_elementor_data', true);
-                            if ($this->json_has_media_url($tmpl_json)) {
-                                return true;
-                            }
-                        }
-                    }
-                }
                 return false;
 
             case 'bricks':
-                // The page's own elements, then the header and footer templates
-                // — the same scope the Elementor branch gives its Theme Builder
-                // templates.
+                // The page's own elements.
                 $lists = array($this->get_bricks_elements($post_id, 'content'));
-                foreach (array('header', 'footer') as $area) {
-                    foreach ($this->bricks_area_template_ids($area) as $tmpl_id) {
-                        $lists[] = $this->get_bricks_elements($tmpl_id, $area);
-                    }
-                }
                 foreach ($lists as $elements) {
                     // What the page renders — components with their overrides and
                     // slots, inlined templates, no orphan — from the same
@@ -15810,37 +17357,15 @@ class WP2AI_REST_API
                 // read from the template so CTA detection matches the real content.
                 $el_post_id = ($source_post_id !== null) ? $source_post_id : $post_id;
                 $json    = $this->get_elementor_json($el_post_id);
-                if ($this->elementor_has_cta($json, $always_cta_widgets, $conditional_cta_widgets, $cta_keywords, $visited)) {
-                    return true;
-                }
-                // Also check active Elementor Theme Builder templates (all types —
-                // a CTA in the header/footer is a legitimate conversion element).
-                $theme_conditions = get_option('elementor_pro_theme_builder_conditions', array());
-                if (is_array($theme_conditions)) {
-                    foreach ($theme_conditions as $conditions) {
-                        if (!is_array($conditions)) continue;
-                        foreach (array_keys($conditions) as $tmpl_id) {
-                            if (!is_numeric($tmpl_id) || isset($visited[$tmpl_id])) continue;
-                            $visited[$tmpl_id] = true;
-                            $tmpl_json = $this->get_elementor_json((int) $tmpl_id);
-                            if ($this->elementor_has_cta($tmpl_json, $always_cta_widgets, $conditional_cta_widgets, $cta_keywords, $visited)) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                return false;
+                // The post's own content only: a CTA in the header or footer
+                // is on every page and says nothing about this content's own
+                // call to action. What the published page shows around the
+                // content is read on the page itself (rendered_action_elements).
+                return $this->elementor_has_cta($json, $always_cta_widgets, $conditional_cta_widgets, $cta_keywords, $visited);
 
             case 'bricks':
-                // Same rules as Elementor: the page's own elements first, then
-                // the header and footer templates (a CTA there is a legitimate
-                // conversion element on the rendered page).
+                // Same rule as Elementor: the page's own elements only.
                 $lists = array($this->get_bricks_elements($post_id, 'content'));
-                foreach (array('header', 'footer') as $area) {
-                    foreach ($this->bricks_area_template_ids($area) as $tmpl_id) {
-                        $lists[] = $this->get_bricks_elements($tmpl_id, $area);
-                    }
-                }
                 foreach ($lists as $elements) {
                     if ($this->bricks_has_cta($elements, $cta_keywords)) {
                         return true;
@@ -15993,43 +17518,6 @@ class WP2AI_REST_API
         }
 
         return false;
-    }
-
-    /**
-     * Lists the published Bricks templates of one area type.
-     *
-     * Header and footer element lists live only on bricks_template posts whose
-     * _bricks_template_type is 'header' or 'footer', under the matching area
-     * key (ajax.php:3104-3148). Which template applies to a given page is
-     * decided by template conditions at render time, from the main query
-     * (Database::set_active_templates), which a REST or cron request does not
-     * have — so every published template of the type is considered, the same
-     * over-approximation the Elementor branch applies to Theme Builder
-     * templates.
-     *
-     * @param string $area 'header' or 'footer'.
-     * @return int[]
-     */
-    private function bricks_area_template_ids($area)
-    {
-        static $cache = array();
-
-        if (isset($cache[$area])) {
-            return $cache[$area];
-        }
-
-        $ids = get_posts(array(
-            'post_type'   => 'bricks_template',
-            'post_status' => 'publish',
-            'numberposts' => 20,
-            'fields'      => 'ids',
-            'meta_query'  => array(
-                array('key' => '_bricks_template_type', 'value' => $area),
-            ),
-        ));
-
-        $cache[$area] = is_array($ids) ? array_map('intval', $ids) : array();
-        return $cache[$area];
     }
 
     /**
@@ -16651,6 +18139,7 @@ class WP2AI_REST_API
                 }
             }
 
+            $response = $this->with_removed_elements($response);
             return new WP_REST_Response($response, 200);
         }
 
@@ -16672,6 +18161,7 @@ class WP2AI_REST_API
             }
         }
 
+        $response = $this->with_removed_elements($response);
         return new WP_REST_Response($response, 200);
     }
 
@@ -17842,8 +19332,8 @@ class WP2AI_REST_API
         $body        = $request->get_json_params() ?? array();
         $alt_text    = isset($body['alt_text'])    ? sanitize_text_field((string) $body['alt_text'])    : null;
         $title       = isset($body['title'])       ? sanitize_text_field((string) $body['title'])       : null;
-        $caption     = isset($body['caption'])     ? wp_kses_post((string) $body['caption'])            : null;
-        $description = isset($body['description']) ? wp_kses_post((string) $body['description'])        : null;
+        $caption     = isset($body['caption'])     ? $this->kses_written_content((string) $body['caption'])            : null;
+        $description = isset($body['description']) ? $this->kses_written_content((string) $body['description'])        : null;
 
         if ($alt_text === null && $title === null && $caption === null && $description === null) {
             return $this->error_response('nothing_to_update', 'Provide at least one of: alt_text, title, caption, description.', 400);
@@ -17880,7 +19370,7 @@ class WP2AI_REST_API
 
         // Return the current state of the attachment after update
         $updated_post = get_post($media_id);
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'         => true,
             'media_id'        => $media_id,
             'applied'         => $applied,
@@ -17894,7 +19384,7 @@ class WP2AI_REST_API
                 'description' => $updated_post->post_content,
                 'url'         => wp_get_attachment_url($media_id),
             ),
-        ), 200);
+        )), 200);
     }
 
     // ─── Endpoint: get/set taxonomies (per post) ─────────────────────────────
@@ -18112,7 +19602,7 @@ class WP2AI_REST_API
     {
         $source_post_id = (int) ($request->get_param('post_id') ?? 0);
         $body           = $request->get_json_params() ?? array();
-        $title          = isset($body['title'])     ? sanitize_text_field((string) $body['title']) : '';
+        $title          = isset($body['title'])     ? sanitize_text_field($this->remove_undisplayed_elements((string) $body['title'])) : '';
         $post_type      = isset($body['post_type']) ? sanitize_key((string) $body['post_type'])    : 'post';
 
         // Allowed post types for safety
@@ -18168,14 +19658,14 @@ class WP2AI_REST_API
             return $this->error_response('draft_create_failed', $new_post_id->get_error_message(), 500);
         }
 
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'        => true,
             'wp_post_id'     => (int) $new_post_id,
             'post_title'     => $new_post['post_title'],
             'post_type'      => $new_post['post_type'],
             'source_post_id' => $source_post_id ?: null,
             'preview_url'    => get_preview_post_link($new_post_id),
-        ), 201);
+        )), 201);
     }
 
     // ─── Endpoint: write-section ─────────────────────────────────────────────
@@ -18209,7 +19699,7 @@ class WP2AI_REST_API
         }
 
         $body     = $request->get_json_params() ?? array();
-        $html     = isset($body['html']) ? wp_kses_post((string) $body['html']) : '';
+        $html     = isset($body['html']) ? $this->kses_written_content((string) $body['html']) : '';
         $position = isset($body['position']) ? $body['position'] : 'append';
 
         if (empty($html)) {
@@ -18241,14 +19731,14 @@ class WP2AI_REST_API
         // Count sections (H2 headings) for progress feedback
         $section_count = substr_count($new_content, '<h2');
 
-        return new WP_REST_Response(array(
+        return new WP_REST_Response($this->with_removed_elements(array(
             'success'       => true,
             'wp_post_id'    => $post_id,
             'sections'      => $section_count,
             'word_count'    => str_word_count(wp_strip_all_tags($new_content)),
             'position'      => $position,
             'preview_url'   => get_preview_post_link($post_id),
-        ), 200);
+        )), 200);
     }
 
     // ─── Location map builders ────────────────────────────────────────────────
@@ -19245,6 +20735,76 @@ class WP2AI_REST_API
         return $result . "\n\n" . $html;
     }
 
+    // ─── Content hash ────────────────────────────────────────────────────────
+
+    /**
+     * content_hash in format 2: "v2:" followed by the SHA-256 of every field
+     * the analysis reads — text, title, excerpt, SEO title and description,
+     * categories, featured image (ID and alt text) — so a change to any of
+     * them alone is seen as a change. Format 1 (plugins up to 0.6.138) hashed
+     * the text only. The format is a contract with wp2ai-supabase
+     * (upsert_wp_posts/content_hash.ts) and wp2ai-mcp (sync_site), which treat
+     * a switch of format alone as no change.
+     *
+     * Stable by construction: the fields go in a fixed order, each cast to
+     * one type (string or null; categories as a sorted list), and are
+     * serialized, not JSON-encoded, so no encoding option or invalid UTF-8
+     * can change or empty the input. Two syncs of an unchanged post give the
+     * same value.
+     *
+     * @param string      $content_text    Text the analysis reads (content_raw).
+     * @param string      $title           Post title.
+     * @param string|null $excerpt         Trimmed excerpt, null when empty.
+     * @param string|null $seo_title       SEO title as sent (resolve_post_seo()).
+     * @param string|null $seo_description SEO description as sent.
+     * @param string[]    $categories      post_category_keys().
+     * @param int         $featured_id     Featured image attachment ID, 0 for none.
+     * @param string|null $featured_alt    Its alt text, null when none.
+     * @return string "v2:<64 hex chars>".
+     */
+    private function content_hash_v2($content_text, $title, $excerpt, $seo_title, $seo_description, array $categories, $featured_id, $featured_alt)
+    {
+        $nullable = function ($v) {
+            return null === $v ? null : (string) $v;
+        };
+        sort($categories, SORT_STRING);
+        $fields = array(
+            (string) $content_text,
+            (string) $title,
+            $nullable($excerpt),
+            $nullable($seo_title),
+            $nullable($seo_description),
+            array_values(array_map('strval', $categories)),
+            (string) (int) $featured_id,
+            $nullable($featured_alt),
+        );
+        return 'v2:' . hash('sha256', serialize($fields));
+    }
+
+    /**
+     * The post's categories for content_hash_v2(): "id:slug:name" of each,
+     * since the analysis reads which categories are set (categories_count)
+     * and their slug and name (has_default_category_only). Empty for a post
+     * type without categories.
+     *
+     * @param int $post_id WordPress post ID.
+     * @return string[]
+     */
+    private function post_category_keys($post_id)
+    {
+        $categories = wp_get_post_categories($post_id, array('fields' => 'all'));
+        if (!is_array($categories)) {
+            return array();
+        }
+        $keys = array();
+        foreach ($categories as $cat) {
+            if (is_object($cat)) {
+                $keys[] = (int) $cat->term_id . ':' . (string) $cat->slug . ':' . (string) $cat->name;
+            }
+        }
+        return $keys;
+    }
+
     // ─── Taxonomy helpers ────────────────────────────────────────────────────
 
     /**
@@ -19281,109 +20841,309 @@ class WP2AI_REST_API
     }
 
     /**
-     * Returns the count of non-default categories assigned to a post.
+     * Resolves the publication status of the internal links of a post's
+     * content from the WordPress database — no HTTP request — for wp2ai's
+     * links_cache (links_cache_partial).
      *
-     * @param int $post_id WordPress post ID.
-     * @return int
-     */
-    /**
-     * Extracts internal links from post content and resolves their publication
-     * status via url_to_postid() + get_post_status() — zero HTTP requests.
+     * Follows wp2ai-supabase exactly, so both sides agree on which links are
+     * internal and on the cache key of each:
+     *   - links are the href values of the content the analysis reads
+     *     (content_raw), found as evaluate_content finds them
+     *     (link_health.ts, extractAllLinks()): the ampersand entities
+     *     (&amp; &#038; &#x26;) decoded, empty values, fragments (#...),
+     *     mailto: and tel: skipped;
+     *   - the cache key is the href as written when it starts with "http",
+     *     otherwise the href resolved against home_url() — the site_url wp2ai
+     *     stores — as new URL(href, site_url) serializes it
+     *     (resolve_url_like_whatwg()); query string and fragment are kept;
+     *   - a link is internal when its host is home_url()'s, compared without
+     *     case and without a leading "www.", port included
+     *     (_shared/link_scope.ts): //other-domain is external, a subdomain is
+     *     external, javascript:, data: and any non-http(s) scheme are not
+     *     links to the site.
      *
-     * Returns a partial links_cache array covering internal URLs only:
-     *   status 200 → published and live
-     *   status 1   → draft / pending / private / future — not broken, not public yet
+     * Entries: status 200 for a published post or page, 1 for a draft,
+     * pending, private or scheduled one (not broken, not public yet). A link
+     * matching no post or page (archive, taxonomy, trashed post, missing
+     * page) gets no entry: wp2ai checks it over HTTP — a HEAD, confirmed by a
+     * GET when it answers 404 or 410.
      *
-     * External links are NOT included — evaluate_content handles those via HTTP HEAD.
-     * Trashed posts are excluded so HTTP check can flag them as broken (they 404 publicly).
-     * Archives, taxonomies, and URLs not mapping to a post (url_to_postid() = 0) are
-     * also excluded — evaluate_content handles them via HTTP.
-     *
-     * @param  string $content_raw Raw post HTML (post_content field).
+     * @param  string $content_raw Content the analysis reads (content_raw).
      * @return array[] Array of { url, status, checked_at } entries.
      */
     private function extract_internal_link_statuses( $content_raw ) {
-        $site_host = wp_parse_url( get_site_url(), PHP_URL_HOST );
-        if ( empty( $site_host ) || empty( $content_raw ) ) {
+        $base     = (string) home_url();
+        $site_key = $this->link_host_key( $this->resolve_url_like_whatwg( $base, $base ) );
+        if ( null === $site_key || '' === (string) $content_raw ) {
             return array();
         }
 
-        // Extract all href values from raw HTML.
-        preg_match_all( '/href=[\'"][^\'">]*[\'"]/', $content_raw, $raw_matches );
-        if ( empty( $raw_matches[0] ) ) {
+        if ( ! preg_match_all( '/href=["\']([^"\']+)["\']/i', (string) $content_raw, $matches ) ) {
             return array();
         }
 
-        $now    = gmdate( 'c' );
-        $result = array();
-        $seen   = array();
+        $home_path = (string) wp_parse_url( $base, PHP_URL_PATH );
+        $now       = gmdate( 'c' );
+        $result    = array();
+        $seen      = array();
 
-        foreach ( $raw_matches[0] as $attr ) {
-            // Strip href=" prefix and trailing quote.
-            $href = preg_replace( '/^href=["\']/', '', $attr );
-            $href = rtrim( $href, '"\'' );
-            $href = trim( $href );
-
-            if ( empty( $href )
-                || strpos( $href, '#' ) === 0
-                || strpos( $href, 'mailto:' ) === 0
-                || strpos( $href, 'tel:' ) === 0
-            ) {
+        foreach ( $matches[1] as $raw_href ) {
+            $href = trim( (string) preg_replace( '/&(?:amp|#0*38|#x0*26);/i', '&', $raw_href ) );
+            if ( '' === $href || 0 === strpos( $href, '#' ) || 0 === strpos( $href, 'mailto:' ) || 0 === strpos( $href, 'tel:' ) ) {
                 continue;
             }
 
-            // Resolve relative URLs to absolute.
-            if ( strpos( $href, 'http' ) !== 0 ) {
-                $href = rtrim( get_site_url(), '/' ) . '/' . ltrim( $href, '/' );
-            }
-
-            // Skip external links — evaluate_content handles those via HTTP.
-            $link_host = wp_parse_url( $href, PHP_URL_HOST );
-            if ( $link_host !== $site_host ) {
+            $resolved = $this->resolve_url_like_whatwg( $href, $base );
+            if ( null === $resolved || $this->link_host_key( $resolved ) !== $site_key ) {
                 continue;
             }
-
-            // Deduplicate within the same post.
-            if ( isset( $seen[ $href ] ) ) {
+            // The cache key, as evaluate_content builds it.
+            $key = ( 0 === strpos( $href, 'http' ) ) ? $href : $resolved['url'];
+            if ( isset( $seen[ $key ] ) ) {
                 continue;
             }
-            $seen[ $href ] = true;
+            $seen[ $key ] = true;
 
-            // Resolve the internal URL to a WordPress post/page using get_page_by_path().
-            // Unlike url_to_postid() which only returns published posts, get_page_by_path()
-            // queries post_name without filtering by post_status — covers all statuses
-            // including draft, pending, private, future, in one call.
-            // The path (without domain) is passed directly — handles hierarchical slugs
-            // like /parent/child/ correctly, unlike a slug-only approach.
-            $path = trim( wp_parse_url( $href, PHP_URL_PATH ), '/' );
-            if ( empty( $path ) ) {
-                continue; // Home page or malformed URL — skip.
+            // The post or page at this path, below the site's own path.
+            $path = rawurldecode( $resolved['path'] );
+            if ( '' !== trim( $home_path, '/' ) && 0 === strpos( $path, rtrim( $home_path, '/' ) . '/' ) ) {
+                $path = substr( $path, strlen( rtrim( $home_path, '/' ) ) );
+            }
+            $path = trim( $path, '/' );
+            if ( '' === $path ) {
+                continue; // The home page: checked over HTTP.
             }
 
+            // get_page_by_path() covers every status (draft, pending,
+            // private, future) and hierarchical slugs (/parent/child/).
             $matched = get_page_by_path( $path, OBJECT, array( 'post', 'page' ) );
-
             if ( ! $matched ) {
-                // No WordPress post/page at this path.
-                // Could be a taxonomy, archive, or genuinely missing page → HTTP check.
                 continue;
             }
-
-            $post_status = $matched->post_status;
-
-            if ( $post_status === 'publish' ) {
-                // Published: known-good, no HTTP check needed.
-                $result[] = array( 'url' => $href, 'status' => 200, 'checked_at' => $now );
-            } elseif ( in_array( $post_status, array( 'draft', 'pending', 'private', 'future' ), true ) ) {
-                // Non-public: sentinel 1 = not broken, just not yet published.
-                // evaluate_content will skip HTTP check for status 1 entries.
-                $result[] = array( 'url' => $href, 'status' => 1, 'checked_at' => $now );
+            if ( 'publish' === $matched->post_status ) {
+                $result[] = array( 'url' => $key, 'status' => 200, 'checked_at' => $now );
+            } elseif ( in_array( $matched->post_status, array( 'draft', 'pending', 'private', 'future' ), true ) ) {
+                $result[] = array( 'url' => $key, 'status' => 1, 'checked_at' => $now );
             }
-            // 'trash' and other edge statuses → excluded so HTTP check can flag them.
+            // Trash and other statuses: no entry, so the HTTP check reports them.
         }
 
         return $result;
     }
 
+    /**
+     * The host of a resolved URL as link_scope.ts compares it: lowercase,
+     * without a leading "www.", with its port when it is not the scheme's
+     * default. Null for no URL or a scheme other than http and https.
+     *
+     * @param array|null $url resolve_url_like_whatwg() result.
+     * @return string|null
+     */
+    private function link_host_key( $url ) {
+        if ( ! is_array( $url ) || ! in_array( $url['scheme'], array( 'http', 'https' ), true ) || '' === $url['host'] ) {
+            return null;
+        }
+        return (string) preg_replace( '/^www\./', '', $url['host'] ) . ( null !== $url['port'] ? ':' . $url['port'] : '' );
+    }
+
+    /**
+     * Resolves an href against a base URL and serializes the result as the
+     * WHATWG URL parser does — new URL(href, base).toString() in
+     * wp2ai-supabase — for http and https: tabs and newlines dropped, "\"
+     * read as "/", scheme and host lowercased (a non-ASCII host converted to
+     * punycode when WordPress' IDNA encoder or ext-intl is there), default
+     * port dropped, dot segments resolved, the characters the standard
+     * percent-encodes in path, query and fragment encoded, an empty path
+     * written "/".
+     *
+     * @param string $href Link as written (ampersands already decoded).
+     * @param string $base Base URL (home_url()).
+     * @return array{url: string, scheme: string, host: string, port: string|null, path: string}|null
+     *         Null when the href cannot be resolved; for a scheme other than
+     *         http(s) only 'scheme' is meaningful (url and host empty).
+     */
+    private function resolve_url_like_whatwg( $href, $base ) {
+        $href = trim( (string) preg_replace( "/[\t\n\r]/", '', (string) $href ), " \x00..\x1F" );
+        $base = $this->split_url_like_whatwg( trim( (string) $base ) );
+        if ( null !== $base && '' === $base['path'] ) {
+            $base['path'] = '/';
+        }
+        if ( null === $base || ! in_array( $base['scheme'], array( 'http', 'https' ), true ) ) {
+            return null;
+        }
+
+        $scheme = $base['scheme'];
+        if ( preg_match( '/^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s', $href, $m ) ) {
+            $scheme = strtolower( $m[1] );
+            if ( ! in_array( $scheme, array( 'http', 'https' ), true ) ) {
+                return array( 'url' => '', 'scheme' => $scheme, 'host' => '', 'port' => null, 'path' => '' );
+            }
+            $rest = str_replace( '\\', '/', $m[2] );
+            // "http:path" with the base's own scheme is relative; any other
+            // http(s) href names its authority, slashes or not.
+            if ( $scheme === $base['scheme'] && 0 !== strpos( $rest, '/' ) ) {
+                $href = $rest;
+            } else {
+                $href = '//' . ltrim( $rest, '/' );
+            }
+        }
+
+        $href = str_replace( '\\', '/', $href );
+        if ( 0 === strpos( $href, '//' ) ) {
+            $target = $this->split_url_like_whatwg( $scheme . ':' . $href );
+            if ( null === $target ) {
+                return null;
+            }
+        } else {
+            $target           = $base;
+            $target['scheme'] = $scheme;
+            $parts            = array();
+            preg_match( '/^([^?#]*)(\?[^#]*)?(#.*)?$/s', $href, $parts );
+            $path     = isset( $parts[1] ) ? $parts[1] : '';
+            $query    = isset( $parts[2] ) && '' !== $parts[2] ? substr( $parts[2], 1 ) : null;
+            $fragment = isset( $parts[3] ) && '' !== $parts[3] ? substr( $parts[3], 1 ) : null;
+            if ( '' === $path ) {
+                // Same document: base path, the href's query when it has one.
+                $target['query'] = ( null !== $query ) ? $query : $base['query'];
+            } else {
+                $target['path']  = ( 0 === strpos( $path, '/' ) ) ? $path : substr( $base['path'], 0, (int) strrpos( $base['path'], '/' ) + 1 ) . $path;
+                $target['query'] = $query;
+            }
+            $target['fragment'] = $fragment;
+        }
+
+        $host = strtolower( $target['host'] );
+        if ( preg_match( '/[^\x00-\x7F]/', $host ) ) {
+            $host = $this->punycode_host( $host );
+        }
+        $port = $target['port'];
+        if ( null !== $port && ( ( 'http' === $target['scheme'] && '80' === $port ) || ( 'https' === $target['scheme'] && '443' === $port ) ) ) {
+            $port = null;
+        }
+        $path = $this->remove_dot_segments( '' === $target['path'] ? '/' : $target['path'] );
+
+        $url = $target['scheme'] . '://' . ( '' !== $target['userinfo'] ? $target['userinfo'] . '@' : '' ) . $host . ( null !== $port ? ':' . $port : '' )
+            . $this->percent_encode_like_whatwg( $path, '" #<>?`{}' )
+            . ( null !== $target['query'] ? '?' . $this->percent_encode_like_whatwg( $target['query'], "\" #<>'" ) : '' )
+            . ( null !== $target['fragment'] ? '#' . $this->percent_encode_like_whatwg( $target['fragment'], ' "<>`' ) : '' );
+
+        return array( 'url' => $url, 'scheme' => $target['scheme'], 'host' => $host, 'port' => $port, 'path' => $path );
+    }
+
+    /**
+     * Splits an absolute URL into its parts, for resolve_url_like_whatwg().
+     *
+     * @param string $url Absolute URL.
+     * @return array{scheme: string, userinfo: string, host: string, port: string|null, path: string, query: string|null, fragment: string|null}|null
+     */
+    private function split_url_like_whatwg( $url ) {
+        if ( ! preg_match( '#^([a-zA-Z][a-zA-Z0-9+.-]*):/*([^/?\#]*)([^?\#]*)(\?[^\#]*)?(\#.*)?$#s', str_replace( '\\', '/', $url ), $m ) ) {
+            return null;
+        }
+        $authority = $m[2];
+        $userinfo  = '';
+        if ( false !== ( $at = strrpos( $authority, '@' ) ) ) {
+            $userinfo  = substr( $authority, 0, $at );
+            $authority = substr( $authority, $at + 1 );
+        }
+        $port = null;
+        if ( preg_match( '/^(.*):(\d*)$/', $authority, $hp ) && false === strpos( $hp[1], ']' ) ) {
+            $authority = $hp[1];
+            $port      = '' === $hp[2] ? null : (string) (int) $hp[2];
+        }
+        if ( '' === $authority ) {
+            return null;
+        }
+        return array(
+            'scheme'   => strtolower( $m[1] ),
+            'userinfo' => $userinfo,
+            'host'     => $authority,
+            'port'     => $port,
+            'path'     => $m[3],
+            'query'    => isset( $m[4] ) && '' !== $m[4] ? substr( $m[4], 1 ) : null,
+            'fragment' => isset( $m[5] ) && '' !== $m[5] ? substr( $m[5], 1 ) : null,
+        );
+    }
+
+    /**
+     * RFC 3986 / WHATWG dot-segment removal on a path starting with "/".
+     *
+     * @param string $path Path.
+     * @return string
+     */
+    private function remove_dot_segments( $path ) {
+        $out = array();
+        $segments = explode( '/', substr( $path, 1 ) );
+        $last     = count( $segments ) - 1;
+        foreach ( $segments as $i => $segment ) {
+            $dot = strtolower( $segment );
+            if ( '..' === $dot || '.%2e' === $dot || '%2e.' === $dot || '%2e%2e' === $dot ) {
+                array_pop( $out );
+                if ( $i === $last ) {
+                    $out[] = '';
+                }
+            } elseif ( '.' === $dot || '%2e' === $dot ) {
+                if ( $i === $last ) {
+                    $out[] = '';
+                }
+            } else {
+                $out[] = $segment;
+            }
+        }
+        return '/' . implode( '/', $out );
+    }
+
+    /**
+     * Percent-encodes, as the WHATWG URL parser does, the C0 controls, the
+     * bytes above 0x7E and the characters of $set; an existing %XX is kept.
+     *
+     * @param string $value Path, query or fragment.
+     * @param string $set   Characters the component's encode set adds.
+     * @return string
+     */
+    private function percent_encode_like_whatwg( $value, $set ) {
+        $out = '';
+        $len = strlen( $value );
+        for ( $i = 0; $i < $len; $i++ ) {
+            $c   = $value[ $i ];
+            $ord = ord( $c );
+            $out .= ( $ord < 0x20 || $ord > 0x7E || false !== strpos( $set, $c ) ) ? '%' . strtoupper( bin2hex( $c ) ) : $c;
+        }
+        return $out;
+    }
+
+    /**
+     * A non-ASCII host in punycode (xn--), as the URL parser writes it:
+     * WordPress' bundled IDNA encoder, or ext-intl, or the host unchanged.
+     *
+     * @param string $host Lowercased host.
+     * @return string
+     */
+    private function punycode_host( $host ) {
+        try {
+            if ( class_exists( '\WpOrg\Requests\IdnaEncoder' ) ) {
+                return \WpOrg\Requests\IdnaEncoder::encode( $host );
+            }
+            if ( class_exists( 'Requests_IDNAEncoder' ) ) {
+                return Requests_IDNAEncoder::encode( $host );
+            }
+            if ( function_exists( 'idn_to_ascii' ) ) {
+                $ascii = idn_to_ascii( $host, 0, defined( 'INTL_IDNA_VARIANT_UTS46' ) ? INTL_IDNA_VARIANT_UTS46 : 0 );
+                return is_string( $ascii ) ? $ascii : $host;
+            }
+        } catch ( \Throwable $e ) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log( sprintf( 'wp2ai: host %s could not be converted to punycode for the link check — %s: %s.', $host, get_class( $e ), $e->getMessage() ) );
+        }
+        return $host;
+    }
+
+    /**
+     * Returns the count of non-default categories assigned to a post.
+     *
+     * @param int $post_id WordPress post ID.
+     * @return int
+     */
     private function get_editorial_categories_count($post_id)
     {
         $categories = wp_get_post_categories($post_id, array('fields' => 'all'));
@@ -19413,7 +21173,7 @@ class WP2AI_REST_API
      *
      * Flow:
      *   1. sync_single_post()  — upserts fresh content + meta into wp_posts_index
-     *   2. scrape_post_seo()   — wp_remote_get on front-end URL, parses HTML head
+     *   2. scrape_rendered_page() — wp_remote_get on front-end URL, parses HTML head
      *   3. upsert_wp_posts()   — seo_only update: stores scraped values, seo_scraped=true
      *
      * Step 1 pushes with the SEO scrape queue turned off, because steps 2 and 3
@@ -19463,26 +21223,30 @@ class WP2AI_REST_API
         }
 
         // ── Step 2: scrape live rendered SEO tags ─────────────────────────────
-        // For draft posts, scraping the rendered URL is not possible (requires
-        // authentication). Instead, the values are those step 1 just resolved
-        // and sent — resolve_post_seo(), the same reader, the same sources —
+        // Only a published post has a public page to read. For any other
+        // status — draft, pending, private, trash, and future (scheduled),
+        // whose permalink answers a 404 until it goes live — the page is not
+        // read and the post is never queued for the cron read: the values are
+        // those step 1 just resolved and sent — resolve_post_seo(), the same
+        // reader, the same sources —
         // taken from $this->resolved_seo rather than read a second time.
         // Sources are not part of a seo_only push: upsert_wp_posts ignores
         // them there, and step 1 has already stored them for this post.
         $post        = get_post($post_id);
-        $is_draft    = $post && in_array($post->post_status, array('draft', 'trash', 'pending', 'private'), true);
+        $is_draft    = !$post || 'publish' !== $post->post_status;
 
         if ($is_draft) {
             $seo = isset($this->resolved_seo[$post_id]) ? $this->resolved_seo[$post_id] : null;
 
             if (null !== $seo && (null !== $seo['seo_title'] || null !== $seo['seo_description'])) {
-                $seo_data = array(
+                // No page was read: its rendered signals are unknown, null.
+                // canonical and robots exist only on a read page: left out, so
+                // upsert_wp_posts keeps what it stored (a null would erase it).
+                $seo_data = array_merge(array(
                     'wp_post_id'      => $post_id,
                     'seo_title'       => $seo['seo_title'],
                     'seo_description' => $seo['seo_description'],
-                    'canonical'       => null,
-                    'robots'          => null,
-                );
+                ), $this->rendered_page_signals_unknown());
             } else {
                 // No SEO value to restate (nothing rendered, or the SEO plugin
                 // could not be read) — skip seo_only push, sync already done.
@@ -19497,24 +21261,42 @@ class WP2AI_REST_API
                 ), 200);
             }
         } else {
-            $seo_data = $this->scrape_post_seo_guarded($post_id);
+            $seo_data = $this->scrape_rendered_page_guarded($post_id);
         }
 
         if (empty($seo_data)) {
             // Sync succeeded but scraping failed — not a hard error.
-            // The batch cron will retry on next cycle.
+            // The batch cron will retry, after the page's backoff.
             //
             // Queued here rather than at step 1, which is the only reason this
             // request may leave the post in the queue at all: nothing scraped it,
             // so the retry this comment promises still has to happen. Every path
-            // that does scrape the post leaves the queue untouched.
-            $this->enqueue_seo_scrape(array($post_id));
+            // that does scrape the post leaves the queue untouched. Logged with
+            // its cause and counted (note_page_read_failure()); once the page
+            // has failed PAGE_READ_MAX_ATTEMPTS times in a row it is not queued.
+            //
+            // The caller (wp2ai's processing, or the MCP) is told why in
+            // page_read: reason stays 'scrape_failed', which both already read.
+            $failure = null !== $this->page_read_failure
+                ? $this->page_read_failure
+                : array('cause' => 'unknown', 'http_status' => null, 'detail' => 'no cause recorded', 'url' => '');
+            if ($this->note_page_read_failure($post_id, $failure, 'sync-and-scrape')) {
+                $this->enqueue_seo_scrape(array($post_id));
+            }
 
             return new WP_REST_Response(array(
-                'synced'  => true,
-                'scraped' => false,
-                'reason'  => 'scrape_failed',
+                'synced'    => true,
+                'scraped'   => false,
+                'reason'    => 'scrape_failed',
+                'page_read' => array(
+                    'cause'       => $failure['cause'],
+                    'http_status' => $failure['http_status'],
+                    'detail'      => $failure['detail'],
+                ),
             ), 200);
+        }
+        if (!$is_draft) {
+            $this->clear_page_read_failures(array($post_id));
         }
 
         // ── Step 3: push scraped SEO data to Supabase (seo_only mode) ────────
@@ -19564,8 +21346,8 @@ class WP2AI_REST_API
             'wp_post_id'      => $post_id,
             'seo_title'       => $seo_data['seo_title'],
             'seo_description' => $seo_data['seo_description'],
-            'canonical'       => $seo_data['canonical'],
-            'robots'          => $seo_data['robots'],
+            'canonical'       => isset($seo_data['canonical']) ? $seo_data['canonical'] : null,
+            'robots'          => isset($seo_data['robots']) ? $seo_data['robots'] : null,
         ), 200);
     }
 
@@ -19833,7 +21615,7 @@ class WP2AI_REST_API
             $content_ids     = array();
             if ( $attachment_url ) {
                 $like    = '%' . $wpdb->esc_like( $attachment_url ) . '%';
-                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- safety gate read before a permanent media deletion, run at most once per delete call; caching it would let a stale result report a referenced attachment as unused and delete it, which is a correctness risk traded for no real performance gain.
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- safety gate read before a permanent media deletion, run at most once per delete call; caching it would let a stale result report a referenced attachment as unused and delete it, which is a correctness risk traded for no real performance gain.
                 $raw_ids = $wpdb->get_col(
                     $wpdb->prepare(
                         "SELECT ID FROM {$wpdb->posts}
@@ -19899,7 +21681,7 @@ class WP2AI_REST_API
             );
 
             // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $like_sql is a placeholder list built by array_fill() from a count, never from caller data; every value is passed through prepare() as the second argument.
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching -- same pre-deletion safety gate as the post_content scan above, run at most once per delete call; caching it would let a stale result delete an image a builder page still references, rather than buy any real performance.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- same pre-deletion safety gate as the post_content scan above, run at most once per delete call; caching it would let a stale result delete an image a builder page still references, rather than buy any real performance.
             $raw_builder_ids = $wpdb->get_col(
                 $wpdb->prepare(
                     "SELECT DISTINCT pm.post_id
@@ -19992,3 +21774,34 @@ class WP2AI_REST_API
 
 }
 
+
+/**
+ * Thrown by WP2AI_REST_API::remove_undisplayed_elements() when content written
+ * by the AI holds an element not meant to be displayed (style, script,
+ * noscript, template...) that is never closed: in a browser it would hide
+ * everything after it, and cutting the content there would lose text the AI
+ * meant to write. The write is refused before anything is written —
+ * WP2AI_REST_API::refuse_unclosed_element().
+ */
+class WP2AI_Unclosed_Element_Exception extends \RuntimeException
+{
+    /** @var string Lowercase element name. */
+    private $tag;
+
+    /**
+     * @param string $tag Lowercase element name.
+     */
+    public function __construct($tag)
+    {
+        $this->tag = strtolower((string) $tag);
+        parent::__construct(sprintf('The written content holds a <%1$s> element that is never closed (no </%1$s>).', $this->tag));
+    }
+
+    /**
+     * @return string Lowercase element name.
+     */
+    public function get_tag()
+    {
+        return $this->tag;
+    }
+}

@@ -65,9 +65,11 @@ delete_option('wp2ai_loopback_fatal');
 delete_option('wp2ai_last_sync_walk');
 delete_option('wp2ai_client_walk_unsent');
 // Retry state of work the wp2ai API did not confirm yet: a batch of the SEO
-// scrape, refused save_post pushes, event outcomes, post change notifications,
+// scrape, the backoff of published pages whose read failed, refused save_post
+// pushes, event outcomes, post change notifications,
 // and a revocation still to confirm or given up.
 delete_option('wp2ai_seo_scrape_retry');
+delete_option('wp2ai_page_read_failures');
 delete_option('wp2ai_post_push_retry');
 delete_option('wp2ai_pending_event_reports');
 delete_option('wp2ai_post_change_queue');

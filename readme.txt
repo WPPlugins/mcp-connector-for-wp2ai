@@ -4,7 +4,7 @@ Tags: ai, mcp, content, automation, seo
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 0.6.138
+Stable tag: 0.6.139
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,9 +58,9 @@ The plugin calls the wp2ai API, at https://api.wp2ai.app/functions/v1. It is con
 
 * When you connect the site. Sends the pairing code and pairing state returned by app.wp2ai.io, your site name, your WordPress version and the plugin version, in order to finalize pairing and obtain connector credentials.
 * When a post is created, updated or deleted. Sends the connector identifier, a SHA-256 hash of the connector secret, the post ID and the event type, so the service knows the post needs to be re-read.
-* When content is synced. Sends, with the connector identifier and secret hash, the content of each post in scope (text, title, slug, excerpt), its metadata (ID, status, type, dates, language, featured image, SEO title and description), and structural information used for analysis and targeted edits. Also sends the site's settings needed by the service: SEO plugin settings and related WordPress settings, site name, language and icon, and the plugin and WordPress versions. If an SEO plugin cannot be read, a technical error report is added (SEO plugin name and version, affected posts and field, error details), cleaned of the affected post's title and slug, email addresses and absolute server paths.
-* When published pages are read. Sends, with the connector identifier and secret hash, the SEO title, meta description, canonical URL and robots directives found on each published page.
-* When the plugin polls for pending work. Sends the connector identifier and secret hash to retrieve the actions the service wants applied, and reports back whether each action succeeded or failed, with any error message, and the plugin and WordPress versions.
+* When content is synced. Sends, with the connector identifier and secret hash, the content of each post in scope (text, title, slug, excerpt), its metadata (ID, status, type, dates, language, featured image, SEO title and description), and structural information used for analysis and targeted edits. Also sends the site's settings needed by the service: SEO plugin settings and related WordPress settings, site name, language and icon, the site's time zone (the WordPress setting, used to schedule publications at the right time), and the plugin and WordPress versions. If an SEO plugin cannot be read, a technical error report is added (SEO plugin name and version, affected posts and field, error details), cleaned of the affected post's title and slug, email addresses and absolute server paths.
+* When published pages are read. Sends, with the connector identifier and secret hash, the SEO title, meta description, canonical URL and robots directives found on each published page. Also sends what the page shows between its header and footer, so that image and call-to-action checks reflect the page as visitors see it: whether an image or a video is displayed, the text of its buttons and the presence of its forms (search forms excluded); and the identifiers (id) of the page's elements, used to check that anchor links point to an existing part of the page. If a page cannot be read, the plugin reports it with the cause: an error code (such as a timeout, an HTTP status or a maintenance page) and a technical message, without any content of the page.
+* When the plugin polls for pending work. Sends the connector identifier and secret hash to retrieve the actions the service wants applied, and reports back whether each action succeeded or failed, with any error message, and the plugin and WordPress versions and the site's time zone. When a full synchronization leaves posts out because their content could not be read, the report gives their number, their IDs and a technical cause for each, cleaned of the affected post's title and slug, email addresses and absolute server paths.
 * When you disconnect the site. Sends the connector identifier and secret hash so the service can revoke the connection.
 
 When a post, page or draft is saved, or when its categories, tags, featured image or SEO title, description, canonical URL or robots settings change, the plugin notifies wp2ai with the content ID so that the content can be analyzed again. This notification is sent from your server to the wp2ai API (api.wp2ai.app) and contains no content: only that identifier, your site's connector credentials, and technical fields stating the kind of change and whether the content needs to be read again.
@@ -121,6 +121,14 @@ Uninstalling removes the connector credentials and the plugin options stored on 
 2. Once connected, with the plugin page confirming the link.
 
 == Changelog ==
+
+= 0.6.139 =
+* New: image, call to action and anchor link alerts now reflect what visitors actually see on the page
+* Improved: scheduled publications follow your site's time zone
+* Improved: content from shortcodes and third-party blocks is now analyzed
+* Improved: undoing a change made by your AI assistant also restores its SEO title and description
+* Improved: a change that would break the page layout is refused with a clear message
+* Improved: the plugin page shows how many items could not be synced
 
 = 0.6.138 =
 * New: your edits in WordPress, drafts included, are now checked automatically
