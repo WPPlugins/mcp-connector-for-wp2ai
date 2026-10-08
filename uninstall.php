@@ -66,20 +66,28 @@ delete_option('wp2ai_last_sync_walk');
 delete_option('wp2ai_client_walk_unsent');
 // Retry state of work the wp2ai API did not confirm yet: a batch of the SEO
 // scrape, the backoff of published pages whose read failed, refused save_post
-// pushes, event outcomes, post change notifications,
-// and a revocation still to confirm or given up.
+// pushes, event outcomes, post change notifications, post-processing requests
+// and their given-up reports, template changes, and a revocation still to
+// confirm or given up.
 delete_option('wp2ai_seo_scrape_retry');
 delete_option('wp2ai_page_read_failures');
 delete_option('wp2ai_post_push_retry');
 delete_option('wp2ai_pending_event_reports');
 delete_option('wp2ai_post_change_queue');
+delete_option('wp2ai_post_processing_queue');
+delete_option('wp2ai_post_processing_abandons');
+delete_option('wp2ai_template_changes');
 delete_option('wp2ai_pending_revocation');
 delete_option('wp2ai_revocation_unconfirmed');
 delete_transient('wp2ai_admin_notice');
 
-// Both one-shot hooks can be scheduled when the plugin is removed — a walk in
-// progress owns a step, and a finished walk queues a scrape. Neither must be left
+// The one-shot hooks can be scheduled when the plugin is removed — a walk in
+// progress owns a step, a finished walk queues a scrape, a post saved under
+// mod_php queues a post-processing flush, and a template change its report.
+// None must be left
 // behind: the callback disappears with the plugin, and the entry would sit in the
 // cron option until it happened to run.
 wp_clear_scheduled_hook('wp2ai_sync_walk_step');
 wp_clear_scheduled_hook('wp2ai_scrape_seo_immediate');
+wp_clear_scheduled_hook('wp2ai_flush_post_processing');
+wp_clear_scheduled_hook('wp2ai_flush_template_changes');

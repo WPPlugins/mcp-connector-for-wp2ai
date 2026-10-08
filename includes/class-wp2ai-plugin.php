@@ -59,6 +59,32 @@ class WP2AI_Plugin
     private function __construct()
     {
         add_action('plugins_loaded', array($this, 'init'));
+
+        // On 'init', not 'plugins_loaded': since WordPress 6.7 a translation
+        // loaded before 'init' triggers a _doing_it_wrong notice ("Translation
+        // loading … was triggered too early").
+        add_action('init', array($this, 'load_textdomain'));
+    }
+
+    /**
+     * Declares the French catalog bundled in /languages as the fallback for
+     * the plugin's translations.
+     *
+     * A language pack from translate.wordpress.org always wins: WordPress looks
+     * in wp-content/languages/plugins first, and only falls back to the path
+     * given here when it finds nothing there — through the textdomain
+     * registry from 6.7 (WP_Textdomain_Registry::get_path_from_lang_dir()),
+     * through load_plugin_textdomain() itself from 4.6 to 6.6. Just-in-time
+     * loading alone never reads a plugin's own folder, whatever its Domain
+     * Path header says, which is why the catalog bundled up to 0.6.125 went
+     * unread once this call was removed in 0.6.126. It stays until the French
+     * pack is approved on translate.wordpress.org.
+     *
+     * @return void
+     */
+    public function load_textdomain()
+    {
+        load_plugin_textdomain('mcp-connector-for-wp2ai', false, dirname(plugin_basename(WP2AI_CONNECTOR_PATH . 'mcp-connector-for-wp2ai.php')) . '/languages');
     }
 
     /**

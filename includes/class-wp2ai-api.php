@@ -5,6 +5,75 @@
 class WP2AI_API
 {
     /**
+     * The site's timezone as WordPress names it: an IANA zone ("Europe/Paris")
+     * or a fixed offset ("+02:00"), from wp_timezone_string(). Read for every
+     * sync (site_timezone) and for the pairing exchange, so both send the
+     * same value. Its options run filters any plugin can hook: guarded, null
+     * and logged when it throws or is empty.
+     *
+     * @return string|null
+     */
+    public static function read_site_timezone()
+    {
+        try {
+            $tz = (string) wp_timezone_string();
+            return '' === $tz ? null : $tz;
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the site timezone could not be read — %s: %s in %s:%d. Sent as unknown.', get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            return null;
+        }
+    }
+
+    /**
+     * Returns the site title as the admin typed it, for the name wp2ai shows.
+     *
+     * WordPress stores blogname HTML-escaped (sanitize_option() runs esc_html(),
+     * and may store emoji as numeric entities), so get_bloginfo('name') returns
+     * "Auto-école de l&#039;Obélisque" for "Auto-école de l'Obélisque". wp2ai
+     * stores and displays this name as text, so it is decoded here: what leaves
+     * the site is the real title, never an entity. Every place that sends the
+     * site's display name reads it through here.
+     *
+     * Not for seo_settings.site_name: that one is the stored form on purpose,
+     * the input the SEO projection feeds to each plugin's renderer (see
+     * docs/seo-settings-contract.md).
+     *
+     * get_bloginfo() runs the option_blogname and bloginfo filters, which any
+     * plugin can hook, so the read is guarded: a throwing filter must not turn
+     * the caller into a critical error.
+     *
+     * @param string $context What the name is read for, for the log line.
+     *
+     * @return string|null Decoded site title, '' when none is set, null when it
+     *                     could not be read.
+     */
+    public static function read_site_title($context)
+    {
+        try {
+            $name = get_bloginfo('name');
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: site title unreadable for the %s, sent without it; get_bloginfo(\'name\') threw %s: %s (%s:%d).',
+                $context,
+                get_class($e),
+                wp_strip_all_tags($e->getMessage()),
+                $e->getFile(),
+                $e->getLine()
+            ));
+
+            return null;
+        }
+
+        if (! is_string($name)) {
+            return null;
+        }
+
+        return html_entity_decode($name, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    }
+
+    /**
      * Returns true when the API base URL is available.
      *
      * @return bool
@@ -29,10 +98,19 @@ class WP2AI_API
         $payload = array(
             'pairing_code'   => $pairing_code,
             'state'          => $state,
-            'site_name'      => get_bloginfo('name'),
+            'site_name'      => self::read_site_title('pairing exchange'),
             'wp_version'     => $wp_version,
             'plugin_version' => WP2AI_CONNECTOR_VERSION,
         );
+
+        // The site's timezone, as every sync sends it, so that wp2ai can
+        // schedule a publication right after pairing, before the first sync.
+        // Left out when it cannot be read: exchange_wp_pairing_code takes it
+        // as optional.
+        $site_timezone = self::read_site_timezone();
+        if (null !== $site_timezone) {
+            $payload['site_timezone'] = $site_timezone;
+        }
 
         return $this->post('exchange_wp_pairing_code', $payload);
     }

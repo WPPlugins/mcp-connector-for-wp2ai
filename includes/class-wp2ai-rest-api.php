@@ -112,18 +112,175 @@ class WP2AI_REST_API
     /**
      * Total time, in seconds, those blocking calls may spend on one request.
      * A bulk edit of many posts sends one call per post: past this budget the
-     * rest are logged as not queued rather than hold the PHP worker.
+     * rest stay in the local queue (POST_PROCESSING_QUEUE_OPTION) rather than
+     * hold the PHP worker, and a later run sends them.
      */
     const POST_PROCESSING_BUDGET = 3; // 3 seconds
 
     /**
-     * Timeout, in seconds, of an enqueue_post_processing call where the
-     * response cannot be handed back first (neither fastcgi_finish_request()
-     * nor litespeed_finish_request(), e.g. mod_php): the call is non-blocking and the visitor waits at most this
-     * long per post, however slow wp2ai answers. Applied to the curl handle
-     * by shorten_post_processing_curl(): WordPress' own floor is 1 s.
+     * Timeout, and total time, in seconds, of the enqueue_post_processing calls
+     * a cron run makes from the local queue (send_queued_post_processing()).
+     * The poll goes on with its own work afterwards, within the PHP time limit.
      */
-    const POST_PROCESSING_NONBLOCKING_TIMEOUT = 0.5; // 500 ms
+    const POST_PROCESSING_CRON_TIMEOUT = 5;
+    const POST_PROCESSING_CRON_BUDGET  = 10;
+
+    /**
+     * Reasons that take over the one already queued for a post: they say what
+     * the post now is (edited, trashed, restored), any other reason only what
+     * changed in it.
+     */
+    const POST_PROCESSING_LEADING_REASONS = array('plugin_edit', 'plugin_trash', 'plugin_untrash');
+
+    /**
+     * Option holding the requests to enqueue_post_processing not yet confirmed
+     * by wp2ai: items (post ID => reason, needs_resync, attempts, queued_at,
+     * request_id, last_error) and next_at (Unix time before which none is
+     * sent). See flush_pending_post_processing().
+     */
+    const POST_PROCESSING_QUEUE_OPTION = 'wp2ai_post_processing_queue';
+
+    /**
+     * Most posts the local queue holds. A post past it is given up at once and
+     * reported (local_queue_full), so the option can never grow without bound.
+     */
+    const POST_PROCESSING_QUEUE_MAX = 500;
+
+    /**
+     * Failed sends in a row after which a request is given up and reported to
+     * wp2ai: 5 attempts, 5, 10, 20 then 40 min apart (api_retry_delay()),
+     * like notify_post_change.
+     */
+    const POST_PROCESSING_MAX_ATTEMPTS = 5;
+
+    /**
+     * One-shot cron event that sends the local queue from a request of its
+     * own, scheduled when the request that changed the posts could not hand
+     * its response back first (mod_php, CGI) and so sent nothing itself.
+     */
+    const POST_PROCESSING_FLUSH_HOOK = 'wp2ai_flush_post_processing';
+
+    /**
+     * Option holding the given-up requests not yet reported to wp2ai:
+     * reports (list), dropped (count of reports dropped past
+     * POST_PROCESSING_ABANDONS_MAX) and next_at. See
+     * flush_post_processing_abandons().
+     */
+    const POST_PROCESSING_ABANDONS_OPTION = 'wp2ai_post_processing_abandons';
+
+    /**
+     * Most given-up requests kept until wp2ai takes them; past it the oldest
+     * is dropped, counted in 'dropped' and sent along with the others.
+     */
+    const POST_PROCESSING_ABANDONS_MAX = 100;
+
+    /**
+     * Post types whose content is rendered on other pages than their own: a
+     * change to one of them can change what those pages display, which the
+     * post-processing queue never hears about (it follows posts and pages).
+     * Surveyed in the sources (Elementor 4.3.1, Elementor Pro 4.3.0,
+     * Bricks 2.4.1, WordPress 6.8+), value = source:
+     *   elementor_library   every Elementor template: Theme Builder header,
+     *                       footer, single, single-post, single-page, archive,
+     *                       search-results, error-404, product,
+     *                       product-archive, loop-item, popup, and the
+     *                       section, container, page and global widget
+     *                       templates embedded in other contents, the kit;
+     *   elementor_component Atomic Editor components, reused across pages;
+     *   e-floating-buttons  floating buttons, shown site-wide;
+     *   elementor_snippet   Elementor Pro custom code, HTML printed in pages;
+     *   bricks_template     every Bricks template: header, footer, content
+     *                       (single), section, popup, archive, search, error,
+     *                       password_protection, WooCommerce ones;
+     *   wp_template, wp_template_part  block theme templates and parts;
+     *   wp_block            synced patterns, reused across contents;
+     *   wp_navigation       navigation menus of block themes.
+     * Left out, as they only hold styles or assets, never markup: Elementor's
+     * e_global_class, e_default_style, elementor_font, elementor_icons;
+     * Bricks' bricks_fonts; WordPress' wp_global_styles, wp_font_family,
+     * wp_font_face.
+     */
+    const TEMPLATE_POST_TYPES = array(
+        'elementor_library'   => 'elementor',
+        'elementor_component' => 'elementor',
+        'e-floating-buttons'  => 'elementor',
+        'elementor_snippet'   => 'elementor',
+        'bricks_template'     => 'bricks',
+        'wp_template'         => 'wordpress',
+        'wp_template_part'    => 'wordpress',
+        'wp_block'            => 'wordpress',
+        'wp_navigation'       => 'wordpress',
+    );
+
+    /**
+     * Post meta through which a template changes without save_post firing
+     * (the Bricks builder writes its templates as meta only), value = what the
+     * change is: 'conditions_changed' for the display conditions (Elementor
+     * Pro's _elementor_conditions, Bricks' _bricks_template_settings, which
+     * holds its templateConditions), 'updated' for the content and the type.
+     * Only meta of TEMPLATE_POST_TYPES posts count.
+     */
+    const TEMPLATE_META_KEYS = array(
+        '_elementor_conditions'     => 'conditions_changed',
+        '_elementor_data'           => 'updated',
+        '_elementor_template_type'  => 'updated',
+        '_bricks_template_settings' => 'conditions_changed',
+        '_bricks_template_type'     => 'updated',
+        '_bricks_page_header_2'     => 'updated',
+        '_bricks_page_content_2'    => 'updated',
+        '_bricks_page_footer_2'     => 'updated',
+    );
+
+    /**
+     * Options holding markup rendered on many pages, value = source: Bricks'
+     * global elements, components, global settings and sidebars, and the
+     * classic widget areas (sidebars_widgets; each widget_* option, matched
+     * by prefix in on_template_option_change()).
+     */
+    const TEMPLATE_OPTIONS = array(
+        'bricks_global_elements' => 'bricks',
+        'bricks_components'      => 'bricks',
+        'bricks_global_settings' => 'bricks',
+        'bricks_sidebars'        => 'bricks',
+        'sidebars_widgets'       => 'wordpress',
+    );
+
+    /**
+     * Option holding the template changes not yet confirmed by wp2ai
+     * (report_template_changes): items (key => change), overflow, attempts
+     * and next_at. See record_template_change().
+     */
+    const TEMPLATE_CHANGES_OPTION = 'wp2ai_template_changes';
+
+    /**
+     * Seconds a template must stay unchanged before its change is sent: a
+     * burst of saves (an editor saving several times, a template and its
+     * parts saved one after the other) is reported once.
+     */
+    const TEMPLATE_CHANGE_QUIET = 60;
+
+    /**
+     * Most distinct templates the queue holds. A change past it is only
+     * counted (overflow), so the option stays bounded and nothing is lost:
+     * wp2ai learns that more templates changed than were listed.
+     */
+    const TEMPLATE_CHANGES_MAX = 200;
+
+    /**
+     * Changes sent per request to report_template_changes.
+     */
+    const TEMPLATE_CHANGES_BATCH = 50;
+
+    /**
+     * Largest JSON, in bytes, of the display conditions sent with a change;
+     * past it they are sent null (unknown).
+     */
+    const TEMPLATE_CONDITIONS_MAX_BYTES = 4096;
+
+    /**
+     * One-shot cron event that sends the template changes once they are quiet.
+     */
+    const TEMPLATE_FLUSH_HOOK = 'wp2ai_flush_template_changes';
 
     /**
      * Post meta whose change, on its own, makes wp2ai process the post again:
@@ -362,12 +519,19 @@ class WP2AI_REST_API
     private static $post_processing_suppressed = false;
 
     /**
-     * True during a non-blocking enqueue_post_processing call: its curl handle
-     * gets POST_PROCESSING_NONBLOCKING_TIMEOUT (shorten_post_processing_curl()).
+     * Posts being restored from the trash in this request (mark_untrashing()).
      *
-     * @var bool
+     * @var array<int, true>
      */
-    private static $post_processing_nonblocking_call = false;
+    private static $untrashing = array();
+
+    /**
+     * Templates being deleted in this request: their meta deletions are part
+     * of the deletion already reported (on_template_delete()).
+     *
+     * @var array<int, true>
+     */
+    private static $template_deleting = array();
 
     /**
      * Whether finish_response_to_visitor() already handed the response back
@@ -542,6 +706,7 @@ class WP2AI_REST_API
         add_filter('rest_authentication_errors', array($this, 'allow_public_favicon_route'), 5);
         add_action('save_post', array($this, 'on_save_post'), 10, 2);
         add_action('after_delete_post', array($this, 'on_after_delete_post'), 10, 2);
+        add_action('untrash_post', array($this, 'mark_untrashing'), 10, 1);
         // Changes made in WordPress outside save_post: categories and tags, the
         // featured image, SEO meta. See queue_post_processing().
         add_action('set_object_terms', array($this, 'on_set_object_terms'), 10, 6);
@@ -556,6 +721,19 @@ class WP2AI_REST_API
         add_action(self::CRON_HOOK, array($this, 'poll_and_execute_events'));
         add_action(self::SYNC_WALK_STEP_HOOK, array($this, 'run_sync_walk_step'));
         add_action('wp2ai_scrape_seo_immediate', array($this, 'scrape_seo_batch'));
+        add_action(self::POST_PROCESSING_FLUSH_HOOK, array($this, 'run_post_processing_flush'));
+        // Templates rendered on other pages: reported to wp2ai, which decides
+        // which pages to read again. See record_template_change().
+        add_action('save_post', array($this, 'on_template_save'), 10, 3);
+        add_action('before_delete_post', array($this, 'on_template_delete'), 10, 2);
+        add_action('updated_option', array($this, 'on_template_option_change'), 10, 1);
+        add_action('added_option', array($this, 'on_template_option_change'), 10, 1);
+        add_action('switch_theme', array($this, 'on_theme_switch'), 10, 3);
+        add_action('upgrader_process_complete', array($this, 'on_theme_upgrade'), 10, 2);
+        add_action('customize_save_after', array($this, 'on_customizer_save'), 10, 0);
+        add_action('wp_update_nav_menu', array($this, 'on_nav_menu_change'), 10, 1);
+        add_action('wp_delete_nav_menu', array($this, 'on_nav_menu_change'), 10, 1);
+        add_action(self::TEMPLATE_FLUSH_HOOK, array($this, 'run_template_changes_flush'));
 
         // Preview token: authenticate a short-lived tokenised preview URL without a login session.
         // Priority 1 — must run before WordPress checks post visibility (which would redirect guests).
@@ -1956,11 +2134,18 @@ class WP2AI_REST_API
     const ROLLBACK_STATE_META = '_wp2ai_rollback_state';
 
     /**
-     * The SEO title and description wp2ai writes (Yoast and Rank Math keys)
-     * and the Bricks data (content, header, footer, editor mode), as stored
-     * on the post: meta key => value, null when absent. Restored by the
-     * revision undo (restore_rollback_state()). SEOPress and All in One SEO
-     * are not written by wp2ai, so not kept.
+     * The SEO title and description wp2ai writes and the Bricks data (content,
+     * header, footer, editor mode), as stored on the post: meta key => value,
+     * null when absent. Restored by the revision undo
+     * (restore_rollback_state()).
+     *
+     * The Yoast and Rank Math keys are always kept, as before 0.6.140. The SEO
+     * plugins wp2ai writes now that keep their values elsewhere than in their
+     * own post meta (All in One SEO, Squirrly) are kept under
+     * ROLLBACK_SEO_STATE_KEY: plugin => {seo_title, seo_description}, each
+     * the post's own value ('' when none), read by read_seo_own_value(). An
+     * active plugin whose value cannot be read is left out, logged: its undo
+     * then leaves it as it is rather than writing a guess.
      *
      * @param int $post_id Post ID.
      * @return array<string, mixed>
@@ -1968,6 +2153,12 @@ class WP2AI_REST_API
     private function rollback_state($post_id)
     {
         $keys = array('_yoast_wpseo_title', '_yoast_wpseo_metadesc', 'rank_math_title', 'rank_math_description');
+        foreach ($this->active_seo_write_targets() as $plugin) {
+            if (isset(self::SEO_META_KEYS[$plugin])) {
+                $keys[] = self::SEO_META_KEYS[$plugin]['seo_title'];
+                $keys[] = self::SEO_META_KEYS[$plugin]['seo_description'];
+            }
+        }
         foreach (self::BRICKS_AREA_META_KEYS as $key) {
             $keys[] = $key;
         }
@@ -1976,6 +2167,25 @@ class WP2AI_REST_API
         $state = array();
         foreach (array_unique($keys) as $key) {
             $state[$key] = metadata_exists('post', (int) $post_id, $key) ? get_post_meta((int) $post_id, $key, true) : null;
+        }
+
+        $stores = array();
+        foreach ($this->active_seo_write_targets() as $plugin) {
+            if (isset(self::SEO_META_KEYS[$plugin])) {
+                continue;
+            }
+            $values = array();
+            foreach (array('seo_title', 'seo_description') as $field) {
+                $value = $this->read_seo_own_value($plugin, (int) $post_id, $field);
+                if (is_wp_error($value)) {
+                    continue 2;
+                }
+                $values[$field] = $value;
+            }
+            $stores[$plugin] = $values;
+        }
+        if (!empty($stores)) {
+            $state[self::ROLLBACK_SEO_STATE_KEY] = $stores;
         }
         return $state;
     }
@@ -2000,18 +2210,57 @@ class WP2AI_REST_API
      * editor mode. A revision without it (created before 0.6.139) restores
      * nothing more, as before.
      *
-     * @param int $post_id     Post.
-     * @param int $revision_id Rollback revision.
+     * The SEO title or description the undo had to give back (rollback_seo_
+     * to_restore()) and could not is reported in $seo_not_restored, in the
+     * snapshot undo's shape: field => {plugin => why}, '*' when no SEO plugin
+     * can be written now (seo_write_targets_or_error()'s message) or when the
+     * value was kept only for SEO plugins no longer active. Empty when every
+     * SEO value was given back.
+     *
+     * @param int   $post_id          Post.
+     * @param int   $revision_id      Rollback revision.
+     * @param array $seo_not_restored Set to the SEO fields not given back.
+     * @param array $seo_restored     Set to the SEO fields given back.
      * @return string[] The meta keys put back.
      */
-    private function restore_rollback_state($post_id, $revision_id)
+    private function restore_rollback_state($post_id, $revision_id, &$seo_not_restored = array(), &$seo_restored = array())
     {
+        $seo_not_restored = array();
+        $seo_restored     = array();
         $state = get_metadata('post', (int) $revision_id, self::ROLLBACK_STATE_META, true);
         if (!is_array($state)) {
             return array();
         }
         $areas    = array_flip(self::BRICKS_AREA_META_KEYS);
         $restored = array();
+        $active   = $this->active_seo_write_targets();
+        $stores   = isset($state[self::ROLLBACK_SEO_STATE_KEY]) && is_array($state[self::ROLLBACK_SEO_STATE_KEY]) ? $state[self::ROLLBACK_SEO_STATE_KEY] : array();
+        unset($state[self::ROLLBACK_SEO_STATE_KEY]);
+        // Read before anything is put back: what differs is what the undo owes.
+        $pending = $this->rollback_seo_to_restore((int) $post_id, $state, $stores, $active);
+        $failed  = array();
+        foreach ($stores as $plugin => $values) {
+            // Only into a plugin still active: never into the fields of an
+            // inactive one.
+            if (!in_array($plugin, $active, true) || !is_array($values)) {
+                continue;
+            }
+            foreach (array('seo_title', 'seo_description') as $field) {
+                if (!array_key_exists($field, $values)) {
+                    continue;
+                }
+                $current = $this->read_seo_own_value($plugin, (int) $post_id, $field);
+                if ($current === (string) $values[$field]) {
+                    continue;
+                }
+                $written = $this->write_seo_own_value($plugin, (int) $post_id, $field, (string) $values[$field]);
+                if (true === $written) {
+                    $restored[] = $plugin . ':' . $field;
+                } elseif (is_wp_error($written)) {
+                    $failed[$field][$plugin] = $written->get_error_message();
+                }
+            }
+        }
         foreach ($state as $key => $value) {
             $current = metadata_exists('post', (int) $post_id, $key) ? get_post_meta((int) $post_id, $key, true) : null;
             if ($current === $value) {
@@ -2030,7 +2279,68 @@ class WP2AI_REST_API
             }
             $restored[] = $key;
         }
+
+        $targets = $this->seo_write_targets_or_error();
+        foreach ($pending as $field => $plugins) {
+            if (is_wp_error($targets)) {
+                $seo_not_restored[$field] = array('*' => $targets->get_error_message());
+            } elseif (isset($failed[$field])) {
+                $seo_not_restored[$field] = $failed[$field];
+            } elseif (array() === array_intersect($plugins, $targets)) {
+                $seo_not_restored[$field] = array('*' => sprintf(
+                    'The SEO %s kept for %s cannot be put back: no longer an active SEO plugin wp2ai writes to.',
+                    'seo_title' === $field ? 'title' : 'description',
+                    implode(', ', $plugins)
+                ));
+            } else {
+                $seo_restored[] = $field;
+            }
+        }
         return $restored;
+    }
+
+    /**
+     * The SEO fields a revision undo has to give back: field => the SEO
+     * plugins whose kept value differs from the post's now. A meta value is
+     * compared as stored, active or not; a value kept outside post meta is
+     * read through its plugin, and one whose plugin is no longer active cannot
+     * be read, so it is counted as owed.
+     *
+     * @param int      $post_id Post.
+     * @param array    $state   rollback_state(), without ROLLBACK_SEO_STATE_KEY.
+     * @param array    $stores  Its ROLLBACK_SEO_STATE_KEY part.
+     * @param string[] $active  active_seo_write_targets().
+     * @return array<string, string[]>
+     */
+    private function rollback_seo_to_restore($post_id, array $state, array $stores, array $active)
+    {
+        $pending = array();
+        foreach (self::SEO_META_KEYS as $plugin => $keys) {
+            foreach (array('seo_title', 'seo_description') as $field) {
+                if (!array_key_exists($keys[$field], $state)) {
+                    continue;
+                }
+                $current = metadata_exists('post', (int) $post_id, $keys[$field]) ? get_post_meta((int) $post_id, $keys[$field], true) : null;
+                if ($current !== $state[$keys[$field]]) {
+                    $pending[$field][] = $plugin;
+                }
+            }
+        }
+        foreach ($stores as $plugin => $values) {
+            if (!is_array($values)) {
+                continue;
+            }
+            foreach (array('seo_title', 'seo_description') as $field) {
+                if (!array_key_exists($field, $values)) {
+                    continue;
+                }
+                if (in_array($plugin, $active, true) && $this->read_seo_own_value($plugin, (int) $post_id, $field) === (string) $values[$field]) {
+                    continue;
+                }
+                $pending[$field][] = (string) $plugin;
+            }
+        }
+        return $pending;
     }
 
     /**
@@ -2196,10 +2506,12 @@ class WP2AI_REST_API
 
                 // What a revision does not carry: the SEO metas and Bricks data
                 // kept when the revision was saved, then Elementor's render caches.
-                $restored_meta = $this->restore_rollback_state($post_id, $revision_id);
-                $purged        = $this->purge_elementor_caches($post_id);
+                $seo_not_restored = array();
+                $seo_restored     = array();
+                $restored_meta    = $this->restore_rollback_state($post_id, $revision_id, $seo_not_restored, $seo_restored);
+                $purged           = $this->purge_elementor_caches($post_id);
 
-                return new WP_REST_Response(array(
+                $response = array(
                     'success'          => true,
                     'strategy'         => 'revision',
                     'revision_id'      => $revision_id,
@@ -2207,7 +2519,18 @@ class WP2AI_REST_API
                     'post_url'         => get_permalink($post_id),
                     'restored_meta'    => $restored_meta,
                     'elementor_purged' => $purged,
-                ), 200);
+                );
+                // An SEO title or description the undo could not give back,
+                // as the snapshot undo reports it. Its readers take
+                // seo_not_restored with an empty restored_fields as "nothing
+                // was undone": the fields the revision did restore go with it.
+                if (!empty($seo_not_restored)) {
+                    $response['seo_not_restored'] = $seo_not_restored;
+                    // The fields WordPress revisions by default (as in
+                    // revision_matches_post()).
+                    $response['restored_fields']  = array_merge(array('post_title', 'post_content', 'post_excerpt'), $seo_restored);
+                }
+                return new WP_REST_Response($response, 200);
             }
 
             // ── Strategy 2: field-level restore from snapshot_before ─────────
@@ -2223,6 +2546,7 @@ class WP2AI_REST_API
                 if (empty($snapshot_before)) {
                     return $this->error_response('missing_snapshot', 'snapshot_before is required and must not be empty.', 400);
                 }
+                $seo_not_restored = array();
 
                 $post = get_post($wp_post_id);
                 if (! $post) {
@@ -2280,28 +2604,19 @@ class WP2AI_REST_API
                     }
                 }
 
-                // SEO meta (Yoast + RankMath) — empty string means delete custom value
-                if (array_key_exists('seo_title', $snapshot_before)) {
-                    $v = sanitize_text_field((string) $snapshot_before['seo_title']);
-                    if ('' === $v) {
-                        delete_post_meta($wp_post_id, '_yoast_wpseo_title');
-                        delete_post_meta($wp_post_id, 'rank_math_title');
-                    } else {
-                        update_post_meta($wp_post_id, '_yoast_wpseo_title', $v);
-                        update_post_meta($wp_post_id, 'rank_math_title',    $v);
+                // SEO title and description, into the active SEO plugin(s) —
+                // empty string means delete the custom value. One that cannot be
+                // written is reported in seo_not_restored, never claimed restored.
+                foreach (array('seo_title', 'seo_description') as $field) {
+                    if (!array_key_exists($field, $snapshot_before)) {
+                        continue;
                     }
-                    $restored_fields[] = 'seo_title';
-                }
-                if (array_key_exists('seo_description', $snapshot_before)) {
-                    $v = sanitize_text_field((string) $snapshot_before['seo_description']);
-                    if ('' === $v) {
-                        delete_post_meta($wp_post_id, '_yoast_wpseo_metadesc');
-                        delete_post_meta($wp_post_id, 'rank_math_description');
+                    $failures = $this->write_seo_field($wp_post_id, $field, sanitize_text_field((string) $snapshot_before[$field]));
+                    if (empty($failures)) {
+                        $restored_fields[] = $field;
                     } else {
-                        update_post_meta($wp_post_id, '_yoast_wpseo_metadesc', $v);
-                        update_post_meta($wp_post_id, 'rank_math_description', $v);
+                        $seo_not_restored[$field] = $failures;
                     }
-                    $restored_fields[] = 'seo_description';
                 }
 
                 // Taxonomies — flat format from handle_set_taxonomies snapshot_before
@@ -2338,6 +2653,8 @@ class WP2AI_REST_API
                     'strategy'        => 'snapshot',
                     'wp_post_id'      => $wp_post_id,
                     'restored_fields' => $restored_fields,
+                    // SEO fields the snapshot held but no active SEO plugin took.
+                    'seo_not_restored' => !empty($seo_not_restored) ? $seo_not_restored : null,
                     'post_url'        => get_permalink($wp_post_id),
                 ), 200);
             }
@@ -5672,6 +5989,9 @@ class WP2AI_REST_API
         ));
 
         if (is_wp_error($result)) {
+            if ('seo_plugin_not_writable' === $result->get_error_code()) {
+                return $this->seo_not_writable_response($result);
+            }
             return $this->error_response($result->get_error_code(), $result->get_error_message(), 422, $this->error_element($result));
         }
 
@@ -5968,13 +6288,18 @@ class WP2AI_REST_API
         }
         if (isset($fields['title']))           $snapshot_before['post_title']  = $existing->post_title;
         if (isset($fields['excerpt']))         $snapshot_before['post_excerpt'] = $existing->post_excerpt;
-        if (isset($fields['seo_title'])) {
-            $snapshot_before['seo_title'] = (string) get_post_meta($wp_post_id, '_yoast_wpseo_title', true)
-                                         ?: (string) get_post_meta($wp_post_id, 'rank_math_title', true);
+        // The SEO title and description go to the active SEO plugin(s): refused
+        // here, before anything is changed, when none can take them.
+        if (isset($fields['seo_title']) || isset($fields['seo_description'])) {
+            $seo_targets = $this->seo_write_targets_or_error();
+            if (is_wp_error($seo_targets)) {
+                return $seo_targets;
+            }
         }
-        if (isset($fields['seo_description'])) {
-            $snapshot_before['seo_description'] = (string) get_post_meta($wp_post_id, '_yoast_wpseo_metadesc', true)
-                                               ?: (string) get_post_meta($wp_post_id, 'rank_math_description', true);
+        foreach (array('seo_title', 'seo_description') as $field) {
+            if (isset($fields[$field])) {
+                $snapshot_before[$field] = $this->read_seo_own_field($wp_post_id, $field);
+            }
         }
 
         // Build wp_update_post args — only pass fields that are provided
@@ -6069,22 +6394,23 @@ class WP2AI_REST_API
             }
         }
 
-        // SEO meta — support Yoast SEO and RankMath
-        if (isset($fields['seo_title'])) {
-            $seo_title = sanitize_text_field((string) $fields['seo_title']);
-            update_post_meta($wp_post_id, '_yoast_wpseo_title', $seo_title);   // Yoast
-            update_post_meta($wp_post_id, 'rank_math_title', $seo_title);       // RankMath
-            $updated[] = 'seo_title';
+        // SEO title and description — into the active SEO plugin(s), '' clearing
+        // the post's own value. A write a plugin refused is listed in
+        // fields_failed, never in fields_updated.
+        $failed = array();
+        foreach (array('seo_title', 'seo_description') as $field) {
+            if (!isset($fields[$field])) {
+                continue;
+            }
+            $failures = $this->write_seo_field($wp_post_id, $field, sanitize_text_field((string) $fields[$field]));
+            if (empty($failures)) {
+                $updated[] = $field;
+            } else {
+                $failed[$field] = $failures;
+            }
         }
 
-        if (isset($fields['seo_description'])) {
-            $seo_desc = sanitize_text_field((string) $fields['seo_description']);
-            update_post_meta($wp_post_id, '_yoast_wpseo_metadesc', $seo_desc); // Yoast
-            update_post_meta($wp_post_id, 'rank_math_description', $seo_desc); // RankMath
-            $updated[] = 'seo_description';
-        }
-
-        return array(
+        $result = array(
             'wp_post_id'      => $wp_post_id,
             'fields_updated'  => $updated,
             'post_url'        => get_permalink($wp_post_id),
@@ -6092,6 +6418,13 @@ class WP2AI_REST_API
             // SEO meta). Stored by MCP in action_logs.snapshot_before for rollback.
             'snapshot_before' => ! empty($snapshot_before) ? $snapshot_before : null,
         );
+        if (isset($seo_targets)) {
+            $result['seo_plugins'] = $seo_targets;
+        }
+        if (!empty($failed)) {
+            $result['fields_failed'] = $failed;
+        }
+        return $result;
     }
 
     // ─── Endpoint: sync-content ──────────────────────────────────────────────
@@ -6229,8 +6562,18 @@ class WP2AI_REST_API
             return;
         }
 
-        // Every status but the trash and auto-drafts: wp2ai processes drafts too.
-        $this->queue_post_processing($post_id, 'plugin_edit');
+        // Every status but auto-drafts: wp2ai processes drafts too. A move to
+        // the trash and a restore from it are status changes of their own:
+        // wp2ai resyncs the post, which replicates its status, and never
+        // analyses a post in the trash (evaluate_content, skipped_trash).
+        if ('trash' === $post->post_status) {
+            $reason = 'plugin_trash';
+        } elseif (isset(self::$untrashing[(int) $post_id])) {
+            $reason = 'plugin_untrash';
+        } else {
+            $reason = 'plugin_edit';
+        }
+        $this->queue_post_processing($post_id, $reason);
 
         // The immediate push stays limited to published content.
         if ('publish' !== $post->post_status) {
@@ -6238,6 +6581,19 @@ class WP2AI_REST_API
         }
 
         $this->queue_post_push($post_id);
+    }
+
+    /**
+     * untrash_post: the post is being restored from the trash. Fires before
+     * wp_untrash_post() saves it, so on_save_post() can tell a restore from
+     * an edit.
+     *
+     * @param int $post_id Post ID.
+     * @return void
+     */
+    public function mark_untrashing($post_id)
+    {
+        self::$untrashing[(int) $post_id] = true;
     }
 
     /**
@@ -6282,6 +6638,9 @@ class WP2AI_REST_API
      */
     public function on_post_meta_change($meta_id, $object_id, $meta_key)
     {
+        if (isset(self::TEMPLATE_META_KEYS[$meta_key])) {
+            $this->on_template_meta_change($object_id, $meta_key);
+        }
         if (!in_array($meta_key, self::POST_PROCESSING_META_KEYS, true)) {
             return;
         }
@@ -6331,12 +6690,14 @@ class WP2AI_REST_API
      * Queues a post changed in WordPress for wp2ai's post-processing queue
      * (enqueue_post_processing), sent once for the request on 'shutdown'.
      *
-     * Only posts and pages, in any status but the trash, auto-drafts and
-     * revisions; never during an autosave, nor during wp2ai's own work.
-     * Called from save, term and meta hooks: it never throws into them.
+     * Only posts and pages, in any status but auto-drafts and revisions —
+     * the trash included, so that wp2ai replicates the status; never during
+     * an autosave, nor during wp2ai's own work. Called from save, term and
+     * meta hooks: it never throws into them.
      *
      * @param int    $post_id Post ID.
-     * @param string $reason  snake_case reason; 'plugin_edit' takes over any other.
+     * @param string $reason  snake_case reason; one of POST_PROCESSING_LEADING_REASONS
+     *                        takes over any other.
      * @return void
      */
     private function queue_post_processing($post_id, $reason)
@@ -6346,7 +6707,7 @@ class WP2AI_REST_API
                 return;
             }
             $post_id = (int) $post_id;
-            if ($post_id <= 0 || (isset(self::$pending_processing[$post_id]) && 'plugin_edit' !== $reason)) {
+            if ($post_id <= 0 || (isset(self::$pending_processing[$post_id]) && !in_array($reason, self::POST_PROCESSING_LEADING_REASONS, true))) {
                 return;
             }
             $post = get_post($post_id);
@@ -6365,8 +6726,18 @@ class WP2AI_REST_API
     }
 
     /**
-     * Whether wp2ai processes this post: a post or page, not a revision or an
-     * autosave, in any status but the trash and auto-drafts.
+     * Whether wp2ai is told about this post: a post or page, not a revision or
+     * an autosave, in any status but auto-drafts.
+     *
+     * The trash used to be left out here, as on_after_delete_post() still
+     * explains: up to 0.5.60 a trashed post was sent to notify_post_change as
+     * 'deleted', which deletes it from wp_posts_index with its analyses, for
+     * an action WordPress can undo. Sent to the post-processing queue instead,
+     * a trashed post is only resynced — its status replicated, nothing
+     * deleted — and never analysed (evaluate_content: skipped_trash, its last
+     * analysis kept for a restore), while active_content_issues already
+     * leaves trashed posts out. Left out, the trash kept the post active on
+     * wp2ai, with its alerts.
      *
      * @param WP_Post|null $post Post.
      * @return bool
@@ -6375,7 +6746,7 @@ class WP2AI_REST_API
     {
         return $post instanceof WP_Post
             && in_array($post->post_type, self::SEO_SYNCED_POST_TYPES, true)
-            && !in_array($post->post_status, array('trash', 'auto-draft', 'inherit'), true);
+            && !in_array($post->post_status, array('auto-draft', 'inherit'), true);
     }
 
     /**
@@ -6553,12 +6924,18 @@ class WP2AI_REST_API
      * time, and a resync once asked for stays asked for, so several saves in a
      * row end up in one processing, with a resync if any of them needed it.
      *
-     * Runs on 'shutdown'. Where the response can be handed back first
-     * (finish_response_to_visitor(): PHP-FPM, LiteSpeed) the calls are blocking,
-     * within POST_PROCESSING_BUDGET: a refusal or a transport failure is logged.
-     * Otherwise the visitor is still waiting, so each call is non-blocking and gives up
-     * after POST_PROCESSING_NONBLOCKING_TIMEOUT; its answer is not read. Either
-     * way nothing is retried: the post's next edit queues it again.
+     * Nothing is lost on the way. The posts are first written to the local
+     * queue (POST_PROCESSING_QUEUE_OPTION), one entry per post, and an entry
+     * leaves it only once enqueue_post_processing confirmed it with a 2xx,
+     * whichever run sends it: this request, the one-shot
+     * POST_PROCESSING_FLUSH_HOOK event, or the 5-min poll. Where the response
+     * can be handed back first (finish_response_to_visitor(): PHP-FPM,
+     * LiteSpeed), this request sends its posts at once, blocking, within
+     * POST_PROCESSING_BUDGET; what the budget does not reach stays queued.
+     * Otherwise (mod_php, CGI) the visitor is still waiting on this request:
+     * nothing is sent from here, and the one-shot event sends the queue from a
+     * request of its own, with its answers read. No call is ever made whose
+     * answer is not read.
      *
      * @param int[] $pushed IDs upsert_wp_posts just confirmed in this request.
      * @return void
@@ -6569,15 +6946,1024 @@ class WP2AI_REST_API
             return;
         }
 
-        $queue = self::$pending_processing;
+        $changed = self::$pending_processing;
         self::$pending_processing = array();
 
         try {
-            $this->send_post_processing($queue, $pushed);
+            $connector_id     = (string) WP2AI_Storage::get('connector_id');
+            $connector_secret = (string) WP2AI_Storage::get('connector_secret');
+            if ('' === $connector_id || '' === $connector_secret) {
+                return;
+            }
+
+            $this->queue_post_processing_requests($changed, $pushed);
+
+            if ($this->finish_response_to_visitor()) {
+                $this->send_queued_post_processing(
+                    $connector_id,
+                    $connector_secret,
+                    array_keys($changed),
+                    microtime(true) + self::POST_PROCESSING_BUDGET,
+                    self::POST_PROCESSING_TIMEOUT
+                );
+            } elseif (!wp_next_scheduled(self::POST_PROCESSING_FLUSH_HOOK)) {
+                wp_schedule_single_event(time(), self::POST_PROCESSING_FLUSH_HOOK);
+            }
         } catch (\Throwable $e) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-            error_log(sprintf('wp2ai: posts %s not queued for wp2ai processing — %s: %s in %s:%d. Not retried.', implode(', ', array_keys($queue)), get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            error_log(sprintf('wp2ai: posts %s: queueing for wp2ai processing stopped — %s: %s in %s:%d. Those already in the local queue are sent by the next poll; the others are not queued.', implode(', ', array_keys($changed)), get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
         }
+    }
+
+    /**
+     * Writes the posts changed during this request to the local queue, merged
+     * with what it already holds for them: one entry per post, so a post saved
+     * twice before its request went through is sent once. A merged entry
+     * keeps the latest of POST_PROCESSING_LEADING_REASONS over any other
+     * reason, and a resync once asked for,
+     * and starts afresh (attempts 0, new request_id): it now stands for the
+     * latest change, which wp2ai has to process whatever happened to the
+     * earlier one.
+     *
+     * A post the full queue cannot take (POST_PROCESSING_QUEUE_MAX) is given
+     * up at once and reported (local_queue_full).
+     *
+     * @param array<int, string> $changed Post ID => reason.
+     * @param int[]              $pushed  IDs upsert_wp_posts just confirmed.
+     * @return void
+     */
+    private function queue_post_processing_requests(array $changed, array $pushed)
+    {
+        $queue = $this->read_post_processing_queue();
+        $items = $queue['items'];
+        foreach ($changed as $post_id => $reason) {
+            $post_id = (int) $post_id;
+            $resync  = !in_array($post_id, array_map('intval', $pushed), true);
+            if (isset($items[$post_id])) {
+                $old = $items[$post_id];
+                $items[$post_id] = array(
+                    'reason'       => in_array($reason, self::POST_PROCESSING_LEADING_REASONS, true) ? $reason : $old['reason'],
+                    'needs_resync' => $old['needs_resync'] || $resync,
+                    'attempts'     => 0,
+                    'queued_at'    => $old['queued_at'],
+                    'request_id'   => wp_generate_uuid4(),
+                    'last_error'   => $old['last_error'],
+                );
+                continue;
+            }
+            $item = array(
+                'reason'       => (string) $reason,
+                'needs_resync' => $resync,
+                'attempts'     => 0,
+                'queued_at'    => time(),
+                'request_id'   => wp_generate_uuid4(),
+                'last_error'   => null,
+            );
+            if (count($items) >= self::POST_PROCESSING_QUEUE_MAX) {
+                $this->record_post_processing_abandon($post_id, $item, 'local_queue_full');
+                continue;
+            }
+            $items[$post_id] = $item;
+        }
+        $this->save_post_processing_queue($items, $queue['next_at']);
+    }
+
+    /**
+     * Reads the local queue, whatever the option holds: anything that is not
+     * a well-formed entry is left out and logged, never thrown, so a corrupted
+     * option costs at most the entries it no longer describes.
+     *
+     * @return array{items: array<int, array>, next_at: int}
+     */
+    private function read_post_processing_queue()
+    {
+        $raw = get_option(self::POST_PROCESSING_QUEUE_OPTION, array());
+        if (!is_array($raw) || (isset($raw['items']) && !is_array($raw['items']))) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the local post-processing queue was unreadable (%s) and is started afresh.', is_array($raw) ? 'items of type ' . gettype($raw['items']) : gettype($raw)));
+            return array('items' => array(), 'next_at' => 0);
+        }
+
+        $items   = array();
+        $invalid = 0;
+        foreach (isset($raw['items']) ? $raw['items'] : array() as $post_id => $item) {
+            if ((int) $post_id <= 0 || !is_array($item)) {
+                $invalid++;
+                continue;
+            }
+            $reason    = isset($item['reason']) && is_string($item['reason']) && preg_match('/^[a-z][a-z0-9_]{0,39}$/', $item['reason']) ? $item['reason'] : 'plugin_edit';
+            $requestid = isset($item['request_id']) && is_string($item['request_id']) && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/', $item['request_id']) ? $item['request_id'] : wp_generate_uuid4();
+            $items[(int) $post_id] = array(
+                'reason'       => $reason,
+                'needs_resync' => !isset($item['needs_resync']) || (bool) $item['needs_resync'],
+                'attempts'     => isset($item['attempts']) ? max(0, (int) $item['attempts']) : 0,
+                'queued_at'    => isset($item['queued_at']) ? (int) $item['queued_at'] : time(),
+                'request_id'   => $requestid,
+                'last_error'   => isset($item['last_error']) && is_array($item['last_error']) ? $item['last_error'] : null,
+            );
+        }
+        if ($invalid > 0) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: %d unreadable entries left out of the local post-processing queue.', $invalid));
+        }
+        if (count($items) > self::POST_PROCESSING_QUEUE_MAX) {
+            // Only an option written by something else can get here.
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the local post-processing queue held %d entries, cut to %d.', count($items), self::POST_PROCESSING_QUEUE_MAX));
+            $items = array_slice($items, 0, self::POST_PROCESSING_QUEUE_MAX, true);
+        }
+
+        return array(
+            'items'   => $items,
+            'next_at' => isset($raw['next_at']) && is_numeric($raw['next_at']) ? (int) $raw['next_at'] : 0,
+        );
+    }
+
+    /**
+     * Writes the local queue, or deletes the option once it is empty.
+     *
+     * @param array $items   Post ID => entry.
+     * @param int   $next_at Unix time before which nothing is sent.
+     * @return void
+     */
+    private function save_post_processing_queue(array $items, $next_at)
+    {
+        if (empty($items)) {
+            delete_option(self::POST_PROCESSING_QUEUE_OPTION);
+            return;
+        }
+        update_option(self::POST_PROCESSING_QUEUE_OPTION, array('items' => $items, 'next_at' => (int) $next_at), false);
+    }
+
+    /**
+     * Sends entries of the local queue to enqueue_post_processing, blocking,
+     * one by one, up to 25 per run, while $deadline leaves a full second for
+     * the next call (WordPress never waits less on a blocking call). What the
+     * deadline does not reach stays queued for a later run.
+     *
+     * An entry leaves the queue on a 2xx only, or when its post can no longer
+     * be processed (deleted for good: after_delete_post tells wp2ai). The first
+     * failure stops the run — the server is down or refusing, the rest would
+     * fail too —, counts one attempt for that entry, is logged, and holds the
+     * queue back for api_retry_delay(). After POST_PROCESSING_MAX_ATTEMPTS
+     * the entry is given up and reported (record_post_processing_abandon()).
+     * Nothing is sent while the queue is held back.
+     *
+     * request_id stays the same across the retries of one entry, so wp2ai can
+     * tell a retry from a new change (it ignores the field until it uses it).
+     *
+     * The outcome is merged into the queue as read again after the calls: a
+     * change queued meanwhile by another request is kept, and an entry it
+     * replaced (another request_id) is left alone.
+     *
+     * @param string     $connector_id     Connector UUID.
+     * @param string     $connector_secret Plain connector secret.
+     * @param int[]|null $only             Post IDs to send, or null for the whole queue.
+     * @param float      $deadline         microtime(true) after which no call ends.
+     * @param int        $timeout          Longest timeout of one call, in seconds.
+     * @return void
+     */
+    private function send_queued_post_processing($connector_id, $connector_secret, $only, $deadline, $timeout)
+    {
+        $queue = $this->read_post_processing_queue();
+        if (empty($queue['items']) || ($queue['next_at'] > 0 && time() < $queue['next_at'])) {
+            return;
+        }
+
+        $ids = array_keys($queue['items']);
+        if (null !== $only) {
+            $ids = array_values(array_intersect($ids, array_map('intval', $only)));
+        }
+
+        $secret_hash = hash('sha256', $connector_secret);
+        $done        = array(); // post ID => request_id: confirmed, or nothing left to process
+        $failed      = null;    // post ID, entry: the failure that stopped the run
+        foreach (array_slice($ids, 0, 25) as $post_id) {
+            $item = $queue['items'][$post_id];
+            if (!$this->is_post_processing_eligible(get_post($post_id))) {
+                $done[$post_id] = $item['request_id'];
+                continue;
+            }
+            $remaining = $deadline - microtime(true);
+            if ($remaining < 1) {
+                break;
+            }
+            try {
+                $response = wp_remote_post(
+                    trailingslashit(WP2AI_API_BASE_URL) . 'enqueue_post_processing',
+                    array(
+                        'timeout'  => min($timeout, $remaining),
+                        'blocking' => true,
+                        'headers'  => array('Content-Type' => 'application/json'),
+                        'body'     => wp_json_encode(array(
+                            'connector_id'          => $connector_id,
+                            'connector_secret_hash' => $secret_hash,
+                            'wp_post_id'            => (int) $post_id,
+                            'mode'                  => 'deferred',
+                            'needs_resync'          => $item['needs_resync'],
+                            'reason'                => $item['reason'],
+                            'request_id'            => $item['request_id'],
+                        )),
+                    )
+                );
+            } catch (\Throwable $e) {
+                $response = new WP_Error('http_request_failed', sprintf('The HTTP request to enqueue_post_processing threw %s: %s', get_class($e), $e->getMessage()));
+            }
+
+            $failure = $this->api_response_failure($response);
+            if (null === $failure) {
+                $done[$post_id] = $item['request_id'];
+                continue;
+            }
+            $item['attempts']  += 1;
+            $item['last_error'] = array(
+                'http_status' => $failure['status'] > 0 ? $failure['status'] : null,
+                'code'        => '' !== $failure['code'] ? $failure['code'] : null,
+                'message'     => '' !== $failure['message'] ? substr($failure['message'], 0, 300) : null,
+            );
+            $failed = array($post_id, $item, $this->describe_api_failure($failure));
+            break;
+        }
+
+        // Merged into the queue as it is now.
+        $queue   = $this->read_post_processing_queue();
+        $items   = $queue['items'];
+        $next_at = 0;
+        foreach ($done as $post_id => $request_id) {
+            if (isset($items[$post_id]) && $items[$post_id]['request_id'] === $request_id) {
+                unset($items[$post_id]);
+            }
+        }
+        if (null !== $failed) {
+            list($post_id, $item, $why) = $failed;
+            if (isset($items[$post_id]) && $items[$post_id]['request_id'] === $item['request_id']) {
+                if ($item['attempts'] >= self::POST_PROCESSING_MAX_ATTEMPTS) {
+                    unset($items[$post_id]);
+                    $this->record_post_processing_abandon($post_id, $item, 'enqueue_failed');
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf('wp2ai: post %d not queued for wp2ai processing — %s. Refused %d times: given up, reported to wp2ai.', (int) $post_id, $why, $item['attempts']));
+                } else {
+                    $items[$post_id] = $item;
+                    $delay   = $this->api_retry_delay($item['attempts']);
+                    $next_at = time() + $delay;
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf('wp2ai: post %d not queued for wp2ai processing — %s. Kept, attempt %d of %d, next try in %ds.', (int) $post_id, $why, $item['attempts'], self::POST_PROCESSING_MAX_ATTEMPTS, $delay));
+                }
+            }
+        }
+        $this->save_post_processing_queue($items, $next_at);
+    }
+
+    /**
+     * Keeps a given-up request for flush_post_processing_abandons(), which
+     * reports it to wp2ai. Bounded: past POST_PROCESSING_ABANDONS_MAX the
+     * oldest report is dropped and counted.
+     *
+     * @param int    $post_id Post ID.
+     * @param array  $item    Its queue entry.
+     * @param string $cause   'enqueue_failed' | 'local_queue_full'.
+     * @return void
+     */
+    private function record_post_processing_abandon($post_id, array $item, $cause)
+    {
+        $state   = $this->read_post_processing_abandons();
+        $reports = $state['reports'];
+        $reports[] = array(
+            'wp_post_id'   => (int) $post_id,
+            'request_id'   => (string) $item['request_id'],
+            'reason'       => (string) $item['reason'],
+            'needs_resync' => (bool) $item['needs_resync'],
+            'cause'        => (string) $cause,
+            'attempts'     => (int) $item['attempts'],
+            'queued_at'    => gmdate('Y-m-d\TH:i:s\Z', (int) $item['queued_at']),
+            'abandoned_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            'last_error'   => $item['last_error'],
+        );
+        $dropped = $state['dropped'];
+        while (count($reports) > self::POST_PROCESSING_ABANDONS_MAX) {
+            array_shift($reports);
+            $dropped++;
+        }
+        update_option(self::POST_PROCESSING_ABANDONS_OPTION, array('reports' => $reports, 'dropped' => $dropped, 'next_at' => $state['next_at']), false);
+        if ('local_queue_full' === $cause) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: post %d not queued for wp2ai processing — the local queue already holds %d posts. Given up, reported to wp2ai.', (int) $post_id, self::POST_PROCESSING_QUEUE_MAX));
+        }
+    }
+
+    /**
+     * Reads the given-up requests not yet reported, whatever the option holds.
+     *
+     * @return array{reports: array, dropped: int, next_at: int}
+     */
+    private function read_post_processing_abandons()
+    {
+        $raw = get_option(self::POST_PROCESSING_ABANDONS_OPTION, array());
+        if (!is_array($raw) || (isset($raw['reports']) && !is_array($raw['reports']))) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log('wp2ai: the given-up post-processing requests waiting to be reported were unreadable and are started afresh.');
+            return array('reports' => array(), 'dropped' => 0, 'next_at' => 0);
+        }
+        $reports = array_values(array_filter(isset($raw['reports']) ? $raw['reports'] : array(), function ($r) {
+            return is_array($r) && isset($r['wp_post_id']) && (int) $r['wp_post_id'] > 0;
+        }));
+        return array(
+            'reports' => array_slice($reports, -self::POST_PROCESSING_ABANDONS_MAX),
+            'dropped' => isset($raw['dropped']) ? max(0, (int) $raw['dropped']) : 0,
+            'next_at' => isset($raw['next_at']) && is_numeric($raw['next_at']) ? (int) $raw['next_at'] : 0,
+        );
+    }
+
+    /**
+     * Reports the given-up requests to wp2ai (report_post_processing_abandons),
+     * all at once, once per poll at most.
+     *
+     * Delivered (2xx): forgotten. A 400 means wp2ai will never take them as
+     * they are: dropped, logged. Anything else — 404 while the endpoint is not
+     * deployed yet, 401, 5xx, transport — keeps them, bounded by
+     * POST_PROCESSING_ABANDONS_MAX, and waits API_RETRY_MAX_DELAY (1 h).
+     *
+     * @param string $connector_id     Connector UUID.
+     * @param string $connector_secret Plain connector secret.
+     * @return void
+     */
+    private function flush_post_processing_abandons($connector_id, $connector_secret)
+    {
+        $state = $this->read_post_processing_abandons();
+        if ((empty($state['reports']) && 0 === $state['dropped']) || ($state['next_at'] > 0 && time() < $state['next_at'])) {
+            return;
+        }
+
+        try {
+            $response = wp_remote_post(
+                trailingslashit(WP2AI_API_BASE_URL) . 'report_post_processing_abandons',
+                array(
+                    'timeout'  => self::POST_PROCESSING_CRON_TIMEOUT,
+                    'blocking' => true,
+                    'headers'  => array('Content-Type' => 'application/json'),
+                    'body'     => wp_json_encode(array(
+                        'connector_id'          => $connector_id,
+                        'connector_secret_hash' => hash('sha256', $connector_secret),
+                        'plugin_version'        => WP2AI_CONNECTOR_VERSION,
+                        'abandons'              => $state['reports'],
+                        'dropped_count'         => $state['dropped'],
+                    )),
+                )
+            );
+        } catch (\Throwable $e) {
+            $response = new WP_Error('http_request_failed', sprintf('The HTTP request to report_post_processing_abandons threw %s: %s', get_class($e), $e->getMessage()));
+        }
+
+        $failure = $this->api_response_failure($response);
+        if (null === $failure || 400 === $failure['status']) {
+            delete_option(self::POST_PROCESSING_ABANDONS_OPTION);
+            if (null !== $failure) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: %d given-up post-processing requests refused by wp2ai as invalid — %s. Dropped.', count($state['reports']), $this->describe_api_failure($failure)));
+            }
+            return;
+        }
+        update_option(self::POST_PROCESSING_ABANDONS_OPTION, array(
+            'reports' => $state['reports'],
+            'dropped' => $state['dropped'],
+            'next_at' => time() + self::API_RETRY_MAX_DELAY,
+        ), false);
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf(
+            'wp2ai: %d given-up post-processing requests not reported to wp2ai — %s%s. Kept, next try in %ds.',
+            count($state['reports']),
+            $this->describe_api_failure($failure),
+            404 === $failure['status'] ? ' (report_post_processing_abandons not available on wp2ai yet)' : '',
+            self::API_RETRY_MAX_DELAY
+        ));
+    }
+
+    /**
+     * POST_PROCESSING_FLUSH_HOOK and the 5-min poll: sends the local queue,
+     * then reports what was given up. Cron entry point: never throws.
+     *
+     * @return void
+     */
+    public function run_post_processing_flush()
+    {
+        try {
+            $connector_id     = (string) WP2AI_Storage::get('connector_id');
+            $connector_secret = (string) WP2AI_Storage::get('connector_secret');
+            if ('' === $connector_id || '' === $connector_secret) {
+                return;
+            }
+            $this->send_queued_post_processing(
+                $connector_id,
+                $connector_secret,
+                null,
+                microtime(true) + self::POST_PROCESSING_CRON_BUDGET,
+                self::POST_PROCESSING_CRON_TIMEOUT
+            );
+        } catch (\Throwable $e) {
+            $this->log_entry_point_failure('post-processing queue', $e);
+        }
+        try {
+            $connector_id     = (string) WP2AI_Storage::get('connector_id');
+            $connector_secret = (string) WP2AI_Storage::get('connector_secret');
+            if ('' !== $connector_id && '' !== $connector_secret) {
+                $this->flush_post_processing_abandons($connector_id, $connector_secret);
+            }
+        } catch (\Throwable $e) {
+            $this->log_entry_point_failure('post-processing abandon reports', $e);
+        }
+    }
+
+    // ─── Template changes ────────────────────────────────────────────────────
+    //
+    // A raw fact for wp2ai: a template rendered on other pages changed. Which
+    // pages to read again is wp2ai's decision; nothing here looks for them.
+
+    /**
+     * save_post of a template (TEMPLATE_POST_TYPES): created, updated, or
+     * trashed. Returns at once for any other post type, so an ordinary save
+     * costs one array lookup. Revisions and autosaves have their own post
+     * type and never match.
+     *
+     * @param int     $post_id Post ID.
+     * @param WP_Post $post    Post.
+     * @param bool    $update  Whether this is an update of an existing post.
+     * @return void
+     */
+    public function on_template_save($post_id, $post, $update = true)
+    {
+        if (!is_object($post) || !isset($post->post_type) || !isset(self::TEMPLATE_POST_TYPES[$post->post_type])) {
+            return;
+        }
+        $action = !$update ? 'created' : ('trash' === $post->post_status ? 'trashed' : 'updated');
+        $this->record_template_post_change($post, $action);
+    }
+
+    /**
+     * A template deleted for good, read while its meta still exists.
+     *
+     * @param int     $post_id Post ID.
+     * @param WP_Post $post    Post (WordPress 5.5+), or null.
+     * @return void
+     */
+    public function on_template_delete($post_id, $post = null)
+    {
+        if (!is_object($post)) {
+            $post = get_post($post_id);
+        }
+        if (!is_object($post) || !isset($post->post_type) || !isset(self::TEMPLATE_POST_TYPES[$post->post_type])) {
+            return;
+        }
+        $this->record_template_post_change($post, 'deleted');
+        // wp_delete_post() then deletes its meta, one deleted_post_meta each:
+        // part of the deletion, not changes of their own.
+        self::$template_deleting[(int) $post->ID] = true;
+    }
+
+    /**
+     * A meta of TEMPLATE_META_KEYS changed: counts only on a template.
+     *
+     * @param int    $post_id  Post ID.
+     * @param string $meta_key Meta key, one of TEMPLATE_META_KEYS.
+     * @return void
+     */
+    private function on_template_meta_change($post_id, $meta_key)
+    {
+        if (isset(self::$template_deleting[(int) $post_id])) {
+            return;
+        }
+        try {
+            $post = get_post((int) $post_id);
+            if (!is_object($post) || !isset(self::TEMPLATE_POST_TYPES[$post->post_type])) {
+                return;
+            }
+        } catch (\Throwable $e) {
+            $this->log_template_change_failure(sprintf('meta %s of post %d', $meta_key, (int) $post_id), $e);
+            return;
+        }
+        $this->record_template_post_change($post, self::TEMPLATE_META_KEYS[$meta_key]);
+    }
+
+    /**
+     * updated_option / added_option: an option of TEMPLATE_OPTIONS, or a
+     * classic widget's widget_* option. Any other option returns after a
+     * lookup and a prefix compare.
+     *
+     * @param string $option Option name.
+     * @return void
+     */
+    public function on_template_option_change($option)
+    {
+        $option = (string) $option;
+        if (isset(self::TEMPLATE_OPTIONS[$option])) {
+            $source = self::TEMPLATE_OPTIONS[$option];
+        } elseif (0 === strncmp($option, 'widget_', 7)) {
+            $source = 'wordpress';
+        } else {
+            return;
+        }
+        // A widget area and its widgets are one thing to wp2ai: one entry.
+        $is_widgets = 'sidebars_widgets' === $option || 0 === strncmp($option, 'widget_', 7);
+        $this->record_template_change(array(
+            'key'         => $is_widgets ? 'widgets' : 'option:' . $option,
+            'source'      => $source,
+            'object'      => $is_widgets ? 'widgets' : 'option',
+            'object_type' => $is_widgets ? 'widgets' : $option,
+            'action'      => 'updated',
+        ));
+    }
+
+    /**
+     * switch_theme: the active theme changed.
+     *
+     * @param string        $new_name  New theme name.
+     * @param WP_Theme|null $new_theme New theme.
+     * @param WP_Theme|null $old_theme Previous theme.
+     * @return void
+     */
+    public function on_theme_switch($new_name, $new_theme = null, $old_theme = null)
+    {
+        $stylesheet = function ($theme) {
+            return is_object($theme) && method_exists($theme, 'get_stylesheet') ? (string) $theme->get_stylesheet() : null;
+        };
+        $template = function ($theme) {
+            return is_object($theme) && method_exists($theme, 'get_template') ? (string) $theme->get_template() : null;
+        };
+        try {
+            $details = array(
+                'previous_stylesheet' => $stylesheet($old_theme),
+                'previous_template'   => $template($old_theme),
+                'stylesheet'          => $stylesheet($new_theme),
+                'template'            => $template($new_theme),
+            );
+        } catch (\Throwable $e) {
+            $this->log_template_change_failure('theme switch details', $e);
+            $details = null;
+        }
+        $this->record_template_change(array(
+            'key'         => 'theme:active',
+            'source'      => 'theme',
+            'object'      => 'theme',
+            'object_type' => 'theme',
+            'slug'        => is_array($details) ? $details['stylesheet'] : null,
+            'action'      => 'switched',
+            'details'     => $details,
+        ));
+    }
+
+    /**
+     * upgrader_process_complete: themes updated or installed, their template
+     * files replaced. Each theme is reported with whether it is the active
+     * theme or its parent; plugin and core upgrades are not template changes.
+     *
+     * @param object $upgrader   Upgrader.
+     * @param array  $hook_extra type, action, themes (bulk) or theme.
+     * @return void
+     */
+    public function on_theme_upgrade($upgrader, $hook_extra = array())
+    {
+        if (!is_array($hook_extra) || !isset($hook_extra['type']) || 'theme' !== $hook_extra['type']) {
+            return;
+        }
+        $slugs = array();
+        if (!empty($hook_extra['themes']) && is_array($hook_extra['themes'])) {
+            $slugs = $hook_extra['themes'];
+        } elseif (!empty($hook_extra['theme'])) {
+            $slugs = array($hook_extra['theme']);
+        }
+        try {
+            $active = array((string) get_stylesheet(), (string) get_template());
+        } catch (\Throwable $e) {
+            $this->log_template_change_failure('active theme read', $e);
+            $active = null;
+        }
+        foreach ($slugs as $slug) {
+            $slug = (string) $slug;
+            $this->record_template_change(array(
+                'key'         => 'theme:files:' . $slug,
+                'source'      => 'theme',
+                'object'      => 'theme',
+                'object_type' => 'theme',
+                'slug'        => $slug,
+                'action'      => isset($hook_extra['action']) && is_string($hook_extra['action']) ? $hook_extra['action'] : 'update',
+                'details'     => array('active' => null === $active ? null : in_array($slug, $active, true)),
+            ));
+        }
+    }
+
+    /**
+     * customize_save_after: Customizer settings published (header and
+     * footer layouts, menus, widgets of classic themes).
+     *
+     * @return void
+     */
+    public function on_customizer_save()
+    {
+        $this->record_template_change(array(
+            'key'         => 'customizer',
+            'source'      => 'theme',
+            'object'      => 'customizer',
+            'object_type' => 'customizer',
+            'action'      => 'updated',
+        ));
+    }
+
+    /**
+     * wp_update_nav_menu / wp_delete_nav_menu: a classic menu saved or deleted.
+     *
+     * @param int $menu_id Menu term ID.
+     * @return void
+     */
+    public function on_nav_menu_change($menu_id)
+    {
+        $this->record_template_change(array(
+            'key'         => 'menu:' . (int) $menu_id,
+            'source'      => 'wordpress',
+            'object'      => 'menu',
+            'object_type' => 'nav_menu',
+            'object_id'   => (int) $menu_id,
+            'action'      => doing_action('wp_delete_nav_menu') ? 'deleted' : 'updated',
+        ));
+    }
+
+    /**
+     * A template post changed: its identity and, read now while it exists,
+     * its template type and display conditions as stored. A value that cannot
+     * be read is sent null, never guessed.
+     *
+     * @param WP_Post $post   Template post.
+     * @param string  $action created | updated | trashed | deleted | conditions_changed.
+     * @return void
+     */
+    private function record_template_post_change($post, $action)
+    {
+        $type = (string) $post->post_type;
+        $template_type = null;
+        $conditions    = null;
+        try {
+            switch ($type) {
+                case 'elementor_library':
+                    $template_type = (string) get_post_meta($post->ID, '_elementor_template_type', true);
+                    $conditions    = get_post_meta($post->ID, '_elementor_conditions', true);
+                    break;
+                case 'bricks_template':
+                    $template_type = (string) get_post_meta($post->ID, '_bricks_template_type', true);
+                    $settings      = get_post_meta($post->ID, '_bricks_template_settings', true);
+                    $conditions    = is_array($settings) && isset($settings['templateConditions']) ? $settings['templateConditions'] : null;
+                    break;
+                case 'wp_template':
+                    // Its slug is its place in the template hierarchy (single, page, archive-product…).
+                    $template_type = (string) $post->post_name;
+                    break;
+                case 'wp_template_part':
+                    $areas = function_exists('get_the_terms') ? get_the_terms($post->ID, 'wp_template_part_area') : null;
+                    $template_type = is_array($areas) && isset($areas[0]->name) ? (string) $areas[0]->name : null;
+                    break;
+            }
+        } catch (\Throwable $e) {
+            $this->log_template_change_failure(sprintf('details of %s %d', $type, (int) $post->ID), $e);
+        }
+        if ('' === $template_type) {
+            $template_type = null;
+        }
+        if (null !== $conditions && (!is_array($conditions) || strlen((string) wp_json_encode($conditions)) > self::TEMPLATE_CONDITIONS_MAX_BYTES)) {
+            $conditions = null;
+        }
+        $this->record_template_change(array(
+            'key'           => 'post:' . (int) $post->ID,
+            'source'        => self::TEMPLATE_POST_TYPES[$type],
+            'object'        => 'post',
+            'object_type'   => $type,
+            'object_id'     => (int) $post->ID,
+            'slug'          => (string) $post->post_name,
+            'status'        => (string) $post->post_status,
+            'template_type' => $template_type,
+            'conditions'    => $conditions,
+            'action'        => (string) $action,
+        ));
+    }
+
+    /**
+     * Keeps a template change in the local queue (TEMPLATE_CHANGES_OPTION),
+     * merged with what it already holds for the same thing: a burst of saves
+     * is one entry, its actions listed once each, counted, with the time of
+     * its first and last change. The entry is sent once it has stayed
+     * unchanged for TEMPLATE_CHANGE_QUIET seconds, by the one-shot
+     * TEMPLATE_FLUSH_HOOK event scheduled for then, or by the 5-min poll.
+     *
+     * Only while the site is connected. Never throws: called from save,
+     * meta, option and theme hooks.
+     *
+     * @param array $change key, source, object, object_type, action, and
+     *                      optionally object_id, slug, status, template_type,
+     *                      conditions, details.
+     * @return void
+     */
+    private function record_template_change(array $change)
+    {
+        try {
+            if ('' === (string) WP2AI_Storage::get('connector_id') || '' === (string) WP2AI_Storage::get('connector_secret')) {
+                return;
+            }
+            $now   = time();
+            $state = $this->read_template_changes();
+            $items = $state['items'];
+            $key   = (string) $change['key'];
+            $fresh = array(
+                'source'        => (string) $change['source'],
+                'object'        => (string) $change['object'],
+                'object_type'   => (string) $change['object_type'],
+                'object_id'     => isset($change['object_id']) ? (int) $change['object_id'] : null,
+                'slug'          => isset($change['slug']) ? (string) $change['slug'] : null,
+                'status'        => isset($change['status']) ? (string) $change['status'] : null,
+                'template_type' => isset($change['template_type']) ? (string) $change['template_type'] : null,
+                'conditions'    => isset($change['conditions']) && is_array($change['conditions']) ? $change['conditions'] : null,
+                'details'       => isset($change['details']) && is_array($change['details']) ? $change['details'] : null,
+            );
+            if (isset($items[$key])) {
+                $item = array_merge($items[$key], $fresh);
+                if (!in_array($change['action'], $item['actions'], true)) {
+                    $item['actions'][] = (string) $change['action'];
+                }
+                $item['change_count']    += 1;
+                $item['last_changed_at']  = $now;
+                $item['rev']             += 1;
+                $items[$key] = $item;
+            } elseif (count($items) >= self::TEMPLATE_CHANGES_MAX) {
+                $state['overflow'] = array(
+                    'count'            => (int) $state['overflow']['count'] + 1,
+                    'first_changed_at' => $state['overflow']['count'] > 0 ? (int) $state['overflow']['first_changed_at'] : $now,
+                    'last_changed_at'  => $now,
+                );
+            } else {
+                $items[$key] = array_merge($fresh, array(
+                    'actions'          => array((string) $change['action']),
+                    'change_count'     => 1,
+                    'first_changed_at' => $now,
+                    'last_changed_at'  => $now,
+                    'change_id'        => wp_generate_uuid4(),
+                    'rev'              => 1,
+                ));
+            }
+            $state['items'] = $items;
+            $this->save_template_changes($state);
+
+            if (!wp_next_scheduled(self::TEMPLATE_FLUSH_HOOK)) {
+                wp_schedule_single_event($now + self::TEMPLATE_CHANGE_QUIET + 1, self::TEMPLATE_FLUSH_HOOK);
+            }
+        } catch (\Throwable $e) {
+            $this->log_template_change_failure('change ' . (isset($change['key']) ? (string) $change['key'] : '?'), $e);
+        }
+    }
+
+    /**
+     * Reads the template change queue, whatever the option holds: malformed
+     * entries are left out and logged, never thrown on.
+     *
+     * @return array{items: array, overflow: array, attempts: int, next_at: int}
+     */
+    private function read_template_changes()
+    {
+        $empty_overflow = array('count' => 0, 'first_changed_at' => 0, 'last_changed_at' => 0);
+        $raw = get_option(self::TEMPLATE_CHANGES_OPTION, array());
+        if (!is_array($raw) || (isset($raw['items']) && !is_array($raw['items']))) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log('wp2ai: the local queue of template changes was unreadable and is started afresh.');
+            return array('items' => array(), 'overflow' => $empty_overflow, 'attempts' => 0, 'next_at' => 0);
+        }
+        $items   = array();
+        $invalid = 0;
+        foreach (isset($raw['items']) ? $raw['items'] : array() as $key => $item) {
+            if (!is_string($key) || '' === $key || !is_array($item) || !isset($item['source'], $item['object'], $item['object_type'], $item['actions'], $item['change_id'])
+                || !is_array($item['actions']) || !is_string($item['change_id'])) {
+                $invalid++;
+                continue;
+            }
+            $items[$key] = array(
+                'source'           => (string) $item['source'],
+                'object'           => (string) $item['object'],
+                'object_type'      => (string) $item['object_type'],
+                'object_id'        => isset($item['object_id']) ? (int) $item['object_id'] : null,
+                'slug'             => isset($item['slug']) ? (string) $item['slug'] : null,
+                'status'           => isset($item['status']) ? (string) $item['status'] : null,
+                'template_type'    => isset($item['template_type']) ? (string) $item['template_type'] : null,
+                'conditions'       => isset($item['conditions']) && is_array($item['conditions']) ? $item['conditions'] : null,
+                'details'          => isset($item['details']) && is_array($item['details']) ? $item['details'] : null,
+                'actions'          => array_values(array_unique(array_map('strval', $item['actions']))),
+                'change_count'     => isset($item['change_count']) ? max(1, (int) $item['change_count']) : 1,
+                'first_changed_at' => isset($item['first_changed_at']) ? (int) $item['first_changed_at'] : time(),
+                'last_changed_at'  => isset($item['last_changed_at']) ? (int) $item['last_changed_at'] : time(),
+                'change_id'        => $item['change_id'],
+                'rev'              => isset($item['rev']) ? max(1, (int) $item['rev']) : 1,
+            );
+        }
+        if ($invalid > 0) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: %d unreadable entries left out of the local queue of template changes.', $invalid));
+        }
+        $overflow = isset($raw['overflow']) && is_array($raw['overflow']) ? array(
+            'count'            => isset($raw['overflow']['count']) ? max(0, (int) $raw['overflow']['count']) : 0,
+            'first_changed_at' => isset($raw['overflow']['first_changed_at']) ? (int) $raw['overflow']['first_changed_at'] : 0,
+            'last_changed_at'  => isset($raw['overflow']['last_changed_at']) ? (int) $raw['overflow']['last_changed_at'] : 0,
+        ) : $empty_overflow;
+        if (count($items) > self::TEMPLATE_CHANGES_MAX) {
+            $overflow['count'] += count($items) - self::TEMPLATE_CHANGES_MAX;
+            $items = array_slice($items, 0, self::TEMPLATE_CHANGES_MAX, true);
+        }
+        return array(
+            'items'    => $items,
+            'overflow' => $overflow,
+            'attempts' => isset($raw['attempts']) ? max(0, (int) $raw['attempts']) : 0,
+            'next_at'  => isset($raw['next_at']) && is_numeric($raw['next_at']) ? (int) $raw['next_at'] : 0,
+        );
+    }
+
+    /**
+     * Writes the template change queue, or deletes the option once empty.
+     *
+     * @param array $state Return of read_template_changes(), changed.
+     * @return void
+     */
+    private function save_template_changes(array $state)
+    {
+        if (empty($state['items']) && 0 === (int) $state['overflow']['count']) {
+            delete_option(self::TEMPLATE_CHANGES_OPTION);
+            return;
+        }
+        update_option(self::TEMPLATE_CHANGES_OPTION, $state, false);
+    }
+
+    /**
+     * TEMPLATE_FLUSH_HOOK and the 5-min poll: sends the quiet template
+     * changes. Cron entry point: never throws.
+     *
+     * @return void
+     */
+    public function run_template_changes_flush()
+    {
+        try {
+            $connector_id     = (string) WP2AI_Storage::get('connector_id');
+            $connector_secret = (string) WP2AI_Storage::get('connector_secret');
+            if ('' === $connector_id || '' === $connector_secret) {
+                return;
+            }
+            $this->send_template_changes($connector_id, $connector_secret);
+        } catch (\Throwable $e) {
+            $this->log_entry_point_failure('template changes', $e);
+        }
+    }
+
+    /**
+     * Sends to report_template_changes, blocking, the changes quiet for
+     * TEMPLATE_CHANGE_QUIET seconds, TEMPLATE_CHANGES_BATCH per request, the
+     * overflow count with the first request. Changes still in a burst wait,
+     * and the one-shot event is scheduled again for when they are quiet.
+     *
+     * Confirmed (2xx): each sent change leaves the queue, unless it changed
+     * again meanwhile (rev): it then stays, with a new change_id, as the
+     * change wp2ai has not heard of yet. A 400 means wp2ai will never take
+     * them as they are: dropped, logged with what they were. Anything else —
+     * 404 while wp2ai does not serve the endpoint yet, 401, 5xx, transport —
+     * keeps them: the queue waits 1 h after a 404, api_retry_delay() after
+     * anything else, and is bounded meanwhile (TEMPLATE_CHANGES_MAX, then
+     * counted). Nothing is given up.
+     *
+     * @param string $connector_id     Connector UUID.
+     * @param string $connector_secret Plain connector secret.
+     * @return void
+     */
+    private function send_template_changes($connector_id, $connector_secret)
+    {
+        $state = $this->read_template_changes();
+        if ((empty($state['items']) && 0 === $state['overflow']['count']) || ($state['next_at'] > 0 && time() < $state['next_at'])) {
+            return;
+        }
+
+        $now   = time();
+        $quiet = array();
+        $wait  = 0;
+        foreach ($state['items'] as $key => $item) {
+            if ($now - $item['last_changed_at'] >= self::TEMPLATE_CHANGE_QUIET) {
+                $quiet[$key] = $item;
+            } else {
+                $wait = max($wait, $item['last_changed_at'] + self::TEMPLATE_CHANGE_QUIET - $now);
+            }
+        }
+        if ($wait > 0 && !wp_next_scheduled(self::TEMPLATE_FLUSH_HOOK)) {
+            wp_schedule_single_event($now + $wait + 1, self::TEMPLATE_FLUSH_HOOK);
+        }
+        $overflow = $state['overflow'];
+        if (empty($quiet) && 0 === $overflow['count']) {
+            return;
+        }
+
+        $iso = function ($t) {
+            return gmdate('Y-m-d\TH:i:s\Z', (int) $t);
+        };
+        $batches = array_chunk($quiet, self::TEMPLATE_CHANGES_BATCH, true);
+        if (empty($batches)) {
+            $batches = array(array());
+        }
+        foreach (array_slice($batches, 0, 4) as $i => $batch) {
+            $changes = array();
+            foreach ($batch as $key => $item) {
+                $changes[] = array(
+                    'change_id'        => $item['change_id'],
+                    'key'              => $key,
+                    'source'           => $item['source'],
+                    'object'           => $item['object'],
+                    'object_type'      => $item['object_type'],
+                    'object_id'        => $item['object_id'],
+                    'slug'             => $item['slug'],
+                    'status'           => $item['status'],
+                    'template_type'    => $item['template_type'],
+                    'conditions'       => $item['conditions'],
+                    'details'          => $item['details'],
+                    'actions'          => $item['actions'],
+                    'change_count'     => $item['change_count'],
+                    'first_changed_at' => $iso($item['first_changed_at']),
+                    'last_changed_at'  => $iso($item['last_changed_at']),
+                );
+            }
+            $sent_overflow = 0 === $i && $overflow['count'] > 0;
+            try {
+                $response = wp_remote_post(
+                    trailingslashit(WP2AI_API_BASE_URL) . 'report_template_changes',
+                    array(
+                        'timeout'  => self::POST_PROCESSING_CRON_TIMEOUT,
+                        'blocking' => true,
+                        'headers'  => array('Content-Type' => 'application/json'),
+                        'body'     => wp_json_encode(array(
+                            'connector_id'          => $connector_id,
+                            'connector_secret_hash' => hash('sha256', $connector_secret),
+                            'plugin_version'        => WP2AI_CONNECTOR_VERSION,
+                            'changes'               => $changes,
+                            'overflow'              => $sent_overflow ? array(
+                                'count'            => $overflow['count'],
+                                'first_changed_at' => $iso($overflow['first_changed_at']),
+                                'last_changed_at'  => $iso($overflow['last_changed_at']),
+                            ) : null,
+                        )),
+                    )
+                );
+            } catch (\Throwable $e) {
+                $response = new WP_Error('http_request_failed', sprintf('The HTTP request to report_template_changes threw %s: %s', get_class($e), $e->getMessage()));
+            }
+            $failure = $this->api_response_failure($response);
+
+            // Merged into the queue as it is now: changes recorded meanwhile stay.
+            $now_state = $this->read_template_changes();
+            if (null === $failure || 400 === $failure['status']) {
+                foreach ($batch as $key => $item) {
+                    if (!isset($now_state['items'][$key])) {
+                        continue;
+                    }
+                    if ($now_state['items'][$key]['rev'] === $item['rev']) {
+                        unset($now_state['items'][$key]);
+                    } else {
+                        // Changed again while being sent: a change wp2ai has not heard of.
+                        $now_state['items'][$key]['change_id'] = wp_generate_uuid4();
+                    }
+                }
+                if ($sent_overflow) {
+                    $now_state['overflow']['count'] = max(0, $now_state['overflow']['count'] - $overflow['count']);
+                }
+                $now_state['attempts'] = 0;
+                $now_state['next_at']  = 0;
+                $this->save_template_changes($now_state);
+                if (null !== $failure) {
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf('wp2ai: template changes %s refused by wp2ai as invalid — %s. Dropped.', implode(', ', array_keys($batch)), $this->describe_api_failure($failure)));
+                }
+                continue;
+            }
+
+            $now_state['attempts'] = $state['attempts'] + 1;
+            $delay = 404 === $failure['status'] ? self::API_RETRY_MAX_DELAY : $this->api_retry_delay($now_state['attempts']);
+            $now_state['next_at'] = time() + $delay;
+            $this->save_template_changes($now_state);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf(
+                'wp2ai: %d template changes not reported to wp2ai — %s%s. Kept, next try in %ds.',
+                count($now_state['items']) + $now_state['overflow']['count'],
+                $this->describe_api_failure($failure),
+                404 === $failure['status'] ? ' (report_template_changes not available on wp2ai yet)' : '',
+                $delay
+            ));
+            return;
+        }
+    }
+
+    /**
+     * Logs a template change that could not be recorded or read in full.
+     *
+     * @param string     $what What was being done.
+     * @param \Throwable $e    What was thrown.
+     * @return void
+     */
+    private function log_template_change_failure($what, $e)
+    {
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf('wp2ai: template change, %s — %s: %s in %s:%d.', $what, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
     }
 
     /**
@@ -6606,110 +7992,6 @@ class WP2AI_REST_API
             self::$response_finished = false !== litespeed_finish_request();
         }
         return self::$response_finished;
-    }
-
-    /**
-     * The work of flush_pending_post_processing(), which guards it.
-     *
-     * @param array<int, string> $queue  Post ID => reason.
-     * @param int[]              $pushed IDs upsert_wp_posts just confirmed.
-     * @return void
-     */
-    private function send_post_processing(array $queue, array $pushed)
-    {
-        $connector_id     = (string) WP2AI_Storage::get('connector_id');
-        $connector_secret = (string) WP2AI_Storage::get('connector_secret');
-        if ('' === $connector_id || '' === $connector_secret) {
-            return;
-        }
-
-        // Response already handed back: blocking calls, answers read. Otherwise
-        // the visitor waits on this request: non-blocking calls, short timeout.
-        $blocking = $this->finish_response_to_visitor();
-
-        $secret_hash = hash('sha256', $connector_secret);
-        $deadline    = microtime(true) + self::POST_PROCESSING_BUDGET;
-        $skipped     = array();
-
-        foreach ($queue as $post_id => $reason) {
-            // Re-read: the request may have trashed the post after queueing it.
-            if (!$this->is_post_processing_eligible(get_post($post_id))) {
-                continue;
-            }
-            // WordPress never waits less than 1 s on a blocking call: one is only
-            // started with a full second left, so the budget holds.
-            $remaining = $deadline - microtime(true);
-            if ($remaining < ($blocking ? 1 : self::POST_PROCESSING_NONBLOCKING_TIMEOUT)) {
-                $skipped[] = $post_id;
-                continue;
-            }
-
-            self::$post_processing_nonblocking_call = !$blocking;
-            if (!$blocking) {
-                add_action('http_api_curl', array($this, 'shorten_post_processing_curl'), 10, 3);
-            }
-            try {
-                $response = wp_remote_post(
-                    trailingslashit(WP2AI_API_BASE_URL) . 'enqueue_post_processing',
-                    array(
-                        // 'blocking' => false only where the response cannot be
-                        // handed back first: the PHP-FPM 503s of 113bb09 came from
-                        // non-blocking calls under PHP-FPM, which stays blocking.
-                        'timeout'  => $blocking ? min(self::POST_PROCESSING_TIMEOUT, $remaining) : self::POST_PROCESSING_NONBLOCKING_TIMEOUT,
-                        'blocking' => $blocking,
-                        'headers'  => array('Content-Type' => 'application/json'),
-                        'body'     => wp_json_encode(array(
-                            'connector_id'          => $connector_id,
-                            'connector_secret_hash' => $secret_hash,
-                            'wp_post_id'            => (int) $post_id,
-                            'mode'                  => 'deferred',
-                            'needs_resync'          => !in_array((int) $post_id, $pushed, true),
-                            'reason'                => $reason,
-                        )),
-                    )
-                );
-            } catch (\Throwable $e) {
-                $response = new WP_Error('http_request_failed', sprintf('The HTTP request to enqueue_post_processing threw %s: %s', get_class($e), $e->getMessage()));
-            } finally {
-                self::$post_processing_nonblocking_call = false;
-                remove_action('http_api_curl', array($this, 'shorten_post_processing_curl'), 10);
-            }
-
-            // A non-blocking call has no answer to read: only a failure to send it shows.
-            $failure = $blocking || is_wp_error($response) ? $this->api_response_failure($response) : null;
-            if (null !== $failure) {
-                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-                error_log(sprintf('wp2ai: post %d not queued for wp2ai processing — %s. Not retried: its next edit queues it again.', (int) $post_id, $this->describe_api_failure($failure)));
-            }
-        }
-
-        if (!empty($skipped)) {
-            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-            error_log(sprintf('wp2ai: posts %s not queued for wp2ai processing — the request ran out of its %ds budget. Not retried: their next edit queues them again.', implode(', ', $skipped), self::POST_PROCESSING_BUDGET));
-        }
-    }
-
-    /**
-     * Gives the curl handle of a non-blocking enqueue_post_processing call its
-     * POST_PROCESSING_NONBLOCKING_TIMEOUT. WordPress runs a non-blocking call
-     * through curl_exec() all the same, with a 1 s floor on the timeout that
-     * only exists for the signal-based DNS timer; CURLOPT_NOSIGNAL lifts it.
-     * Hooked to http_api_curl only around that call.
-     *
-     * @param resource|\CurlHandle $handle Curl handle, by reference.
-     * @param array                $args   Request arguments.
-     * @param string               $url    Request URL.
-     * @return void
-     */
-    public function shorten_post_processing_curl($handle, $args, $url)
-    {
-        if (!self::$post_processing_nonblocking_call || !empty($args['blocking'])) {
-            return;
-        }
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- Adjusts the handle WordPress' own HTTP API passes to http_api_curl for this purpose.
-        curl_setopt($handle, CURLOPT_NOSIGNAL, true);
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- Same handle, same reason.
-        curl_setopt($handle, CURLOPT_TIMEOUT_MS, (int) round(self::POST_PROCESSING_NONBLOCKING_TIMEOUT * 1000));
     }
 
     /**
@@ -6840,8 +8122,10 @@ class WP2AI_REST_API
     /**
      * Fired when a post is permanently deleted (after emptying trash).
      * Notifies Supabase to DELETE the post from wp_posts_index.
-     * Trash (save_post with status=trash) is intentionally NOT notified —
-     * the post can still be restored; we let the next full sync clean up if needed.
+     * The trash is never notified as a deletion here — the post can still be
+     * restored: it goes to the post-processing queue as a status change
+     * (on_save_post(), reason plugin_trash), which keeps the post and its
+     * analyses on wp2ai.
      */
     public function on_after_delete_post($post_id, $post)
     {
@@ -7200,6 +8484,17 @@ class WP2AI_REST_API
             ? array_values(array_intersect($body['fields_to_delete'], $allowed_delete))
             : array();
 
+        // A proposal touching the SEO title or description is refused before any
+        // revision is created when no active SEO plugin can take it: applying it
+        // would change nothing on the page.
+        if (!empty($proposed_fields['seo_title']) || !empty($proposed_fields['seo_description'])
+            || array_intersect(array('seo_title', 'seo_description'), $fields_to_delete)) {
+            $seo_targets = $this->seo_write_targets_or_error();
+            if (is_wp_error($seo_targets)) {
+                return $this->seo_not_writable_response($seo_targets);
+            }
+        }
+
         // The revision is created before its builder data is cleaned: an
         // element never closed anywhere in what it would write is refused
         // first (dispatch_refusing_unclosed_elements()), so no revision is left.
@@ -7262,17 +8557,13 @@ class WP2AI_REST_API
             return $this->error_response('revision_create_failed', "Failed to create revision: {$msg}", 500);
         }
 
-        // Store SEO fields on the revision post itself via update_metadata().
-        // These are read by handle_apply_revision() and applied to the parent post at validation time.
-        if (!empty($proposed_fields['seo_title'])) {
-            $seo_title = sanitize_text_field((string) $proposed_fields['seo_title']);
-            update_metadata('post', $revision_id, '_yoast_wpseo_title', $seo_title); // Yoast
-            update_metadata('post', $revision_id, 'rank_math_title',    $seo_title); // RankMath
-        }
-        if (!empty($proposed_fields['seo_description'])) {
-            $seo_desc = sanitize_text_field((string) $proposed_fields['seo_description']);
-            update_metadata('post', $revision_id, '_yoast_wpseo_metadesc',   $seo_desc); // Yoast
-            update_metadata('post', $revision_id, 'rank_math_description',   $seo_desc); // RankMath
+        // Store SEO fields on the revision post itself, under wp2ai's own keys,
+        // whatever the SEO plugin: handle_apply_revision() writes them to the
+        // active one(s) at validation time.
+        foreach (self::REVISION_SEO_META_KEYS as $field => $meta_key) {
+            if (!empty($proposed_fields[$field])) {
+                update_metadata('post', $revision_id, $meta_key, wp_slash(sanitize_text_field((string) $proposed_fields[$field])));
+            }
         }
 
         // Decoded patched builder trees, kept for the projection block at the end of
@@ -7442,15 +8733,24 @@ class WP2AI_REST_API
                     $value = $this->stringify_for_fingerprint(get_post_meta($post_id, '_bricks_page_content_2', true));
                     break;
                 case 'seo_title':
-                    // Both plugin metas in one hash: whichever one the site actually
-                    // uses, a change on either is a change to the field the revision
-                    // based its proposal on.
-                    $value = $this->stringify_for_fingerprint(get_post_meta($post_id, '_yoast_wpseo_title', true))
-                           . "\0" . $this->stringify_for_fingerprint(get_post_meta($post_id, 'rank_math_title', true));
-                    break;
                 case 'seo_description':
-                    $value = $this->stringify_for_fingerprint(get_post_meta($post_id, '_yoast_wpseo_metadesc', true))
-                           . "\0" . $this->stringify_for_fingerprint(get_post_meta($post_id, 'rank_math_description', true));
+                    // The Yoast and Rank Math metas in one hash, as before 0.6.140
+                    // (a revision created then still compares equal), followed by
+                    // the post's own value in every other active SEO plugin wp2ai
+                    // writes: a change on any of them is a change to the field the
+                    // revision based its proposal on.
+                    $legacy = 'seo_title' === $field
+                        ? array('_yoast_wpseo_title', 'rank_math_title')
+                        : array('_yoast_wpseo_metadesc', 'rank_math_description');
+                    $value = $this->stringify_for_fingerprint(get_post_meta($post_id, $legacy[0], true))
+                           . "\0" . $this->stringify_for_fingerprint(get_post_meta($post_id, $legacy[1], true));
+                    foreach ($this->active_seo_write_targets() as $plugin) {
+                        if ('yoast' === $plugin || 'rankmath' === $plugin) {
+                            continue;
+                        }
+                        $own = $this->read_seo_own_value($plugin, (int) $post_id, $field);
+                        $value .= "\0" . $plugin . '=' . (is_wp_error($own) ? '#unreadable' : $own);
+                    }
                     break;
                 default:
                     // Not a field this guard knows how to read — skip it.
@@ -7619,16 +8919,35 @@ class WP2AI_REST_API
             }
         });
 
+        // A revision carrying an SEO title or description, or its deletion, is
+        // refused before anything is written when no active SEO plugin can take
+        // it now (a plugin deactivated since the proposal, say).
+        $seo_keys = array_merge(array_values(self::REVISION_SEO_META_KEYS), array('_yoast_wpseo_title', 'rank_math_title', '_yoast_wpseo_metadesc', 'rank_math_description'));
+        $seo_pending = (bool) array_intersect(array('seo_title', 'seo_description'), array_map('trim', explode(',', (string) get_metadata('post', $revision_id, '_wp2ai_fields_to_delete', true))));
+        foreach ($seo_keys as $seo_key) {
+            $seo_pending = $seo_pending || '' !== (string) get_metadata('post', $revision_id, $seo_key, true);
+        }
+        if ($seo_pending) {
+            $seo_targets = $this->seo_write_targets_or_error();
+            if (is_wp_error($seo_targets)) {
+                return $this->seo_not_writable_response($seo_targets);
+            }
+        }
+
         // Capture the current live state as a WP revision BEFORE applying the
         // proposed revision. The MCP stores this ID in action_logs so the
         // apply action can be rolled back via wp_restore_post_revision().
         $pre_apply_revision_id = $this->save_rollback_revision($parent_id);
 
-        // Read SEO meta from the revision BEFORE restoring.
-        // wp_restore_post_revision() only restores core fields; we handle SEO meta separately.
-        $seo_title = (string) get_metadata('post', $revision_id, '_yoast_wpseo_title', true)
+        // Read SEO values from the revision BEFORE restoring: wp2ai's own keys,
+        // or, on a revision created before 0.6.140, the Yoast and Rank Math keys
+        // it then wrote. wp_restore_post_revision() only restores core fields;
+        // the SEO values are written separately, to the active SEO plugin(s).
+        $seo_title = (string) get_metadata('post', $revision_id, self::REVISION_SEO_META_KEYS['seo_title'], true)
+                  ?: (string) get_metadata('post', $revision_id, '_yoast_wpseo_title', true)
                   ?: (string) get_metadata('post', $revision_id, 'rank_math_title', true);
-        $seo_desc  = (string) get_metadata('post', $revision_id, '_yoast_wpseo_metadesc', true)
+        $seo_desc  = (string) get_metadata('post', $revision_id, self::REVISION_SEO_META_KEYS['seo_description'], true)
+                  ?: (string) get_metadata('post', $revision_id, '_yoast_wpseo_metadesc', true)
                   ?: (string) get_metadata('post', $revision_id, 'rank_math_description', true);
 
         // Read which fields were explicitly changed in this revision.
@@ -7707,14 +9026,18 @@ class WP2AI_REST_API
             ));
         }
 
-        // Apply SEO meta to the live post — not handled by wp_restore_post_revision().
-        if (!empty($seo_title)) {
-            update_post_meta($parent_id, '_yoast_wpseo_title',  $seo_title); // Yoast
-            update_post_meta($parent_id, 'rank_math_title',     $seo_title); // RankMath
-        }
-        if (!empty($seo_desc)) {
-            update_post_meta($parent_id, '_yoast_wpseo_metadesc', $seo_desc); // Yoast
-            update_post_meta($parent_id, 'rank_math_description', $seo_desc); // RankMath
+        // Apply the SEO values to the active SEO plugin(s) — not handled by
+        // wp_restore_post_revision(). A write a plugin refused is reported in
+        // seo_failed, and seo_applied is then false.
+        $seo_failed = array();
+        foreach (array('seo_title' => $seo_title, 'seo_description' => $seo_desc) as $field => $value) {
+            if ('' === $value) {
+                continue;
+            }
+            $failures = $this->write_seo_field($parent_id, $field, $value);
+            if (!empty($failures)) {
+                $seo_failed[$field] = $failures;
+            }
         }
 
         // Apply field deletions — stored by handle_create_revision() when the AI
@@ -7730,12 +9053,13 @@ class WP2AI_REST_API
         foreach ($fields_to_delete as $field) {
             switch ($field) {
                 case 'seo_title':
-                    delete_post_meta($parent_id, '_yoast_wpseo_title');   // Yoast
-                    delete_post_meta($parent_id, 'rank_math_title');       // RankMath
-                    break;
                 case 'seo_description':
-                    delete_post_meta($parent_id, '_yoast_wpseo_metadesc');  // Yoast
-                    delete_post_meta($parent_id, 'rank_math_description');   // RankMath
+                    // '' clears the post's own value: the SEO plugin falls back
+                    // to its template.
+                    $failures = $this->write_seo_field($parent_id, $field, '');
+                    if (!empty($failures)) {
+                        $seo_failed[$field] = $failures;
+                    }
                     break;
                 case 'excerpt':
                     // excerpt is a post field, not a meta — clear via wp_update_post,
@@ -7889,7 +9213,8 @@ class WP2AI_REST_API
             'wp_revision_id'       => $revision_id,
             'wp_post_id'           => $parent_id,
             'post_url'             => get_permalink($parent_id),
-            'seo_applied'          => !empty($seo_title) || !empty($seo_desc),
+            'seo_applied'          => (!empty($seo_title) || !empty($seo_desc)) && empty($seo_failed),
+            'seo_failed'           => !empty($seo_failed) ? $seo_failed : null,
             // Revision ID of the pre-apply live state — stored by MCP in action_logs
             // so this apply action can be rolled back via wp_restore_post_revision().
             'pre_action_revision_id' => $pre_apply_revision_id,
@@ -9019,21 +10344,14 @@ class WP2AI_REST_API
     }
 
     /**
-     * wp_timezone_string(), guarded: its options run filters any plugin can
-     * hook. Null, logged, when it throws or is empty.
+     * The site's timezone, read by WP2AI_API::read_site_timezone(), the one
+     * reader the pairing exchange shares, so both send the same value.
      *
      * @return string|null
      */
     private function read_site_timezone()
     {
-        try {
-            $tz = (string) wp_timezone_string();
-            return '' === $tz ? null : $tz;
-        } catch (\Throwable $e) {
-            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-            error_log(sprintf('wp2ai: the site timezone could not be read — %s: %s in %s:%d. Sent as null.', get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
-            return null;
-        }
+        return WP2AI_API::read_site_timezone();
     }
 
     /**
@@ -9092,6 +10410,8 @@ class WP2AI_REST_API
         $this->flush_event_reports($connector_id, $connector_secret);
         $this->flush_post_change_notifications($connector_id, $connector_secret);
         $this->retry_failed_post_pushes($connector_id, $connector_secret);
+        $this->run_post_processing_flush();
+        $this->run_template_changes_flush();
 
         // Call the get_pending_events Edge Function
         $response = wp_remote_post(
@@ -9290,7 +10610,19 @@ class WP2AI_REST_API
      */
     private function seo_template_hash_source()
     {
-        if ( class_exists( 'RankMath' ) ) {
+        if ( 'renders' === $this->squirrly_state() ) {
+            // Its patterns and switches only: the rest of sq_options changes all
+            // the time (sitemap cache, menu visits, onboarding).
+            $tools  = 'SQ_Classes_Helpers_Tools';
+            $source = wp_json_encode( array(
+                'patterns'            => $tools::getOption( 'patterns' ),
+                'sq_auto_title'       => $tools::getOption( 'sq_auto_title' ),
+                'sq_auto_description' => $tools::getOption( 'sq_auto_description' ),
+                'sq_auto_pattern'     => $tools::getOption( 'sq_auto_pattern' ),
+                'sq_metas'            => $tools::getOption( 'sq_metas' ),
+                'sq_ml_patterns'      => get_option( 'sq_ml_patterns', null ),
+            ) );
+        } elseif ( class_exists( 'RankMath' ) ) {
             $source = wp_json_encode( (array) get_option( 'rank-math-options-titles', array() ) );
         } elseif ( defined( 'WPSEO_VERSION' ) ) {
             $source = wp_json_encode( (array) get_option( 'wpseo_titles', array() ) );
@@ -9320,7 +10652,7 @@ class WP2AI_REST_API
      * The complete contract — every key, its possible values and what each
      * means, per plugin — is docs/seo-settings-contract.md. In short:
      *
-     *   seo_plugin      'rankmath' | 'yoast' | 'seopress' | 'aioseo' | 'none',
+     *   seo_plugin      'rankmath' | 'yoast' | 'seopress' | 'aioseo' | 'squirrly' | 'none',
      *                   or the slug of an unsupported SEO plugin.
      *   title_separator the separator as displayed in the <title> tag, with the
      *                   single spaces the default templates put around it.
@@ -9504,6 +10836,11 @@ class WP2AI_REST_API
      *              default app/Common/Options/Options.php:289)
      *   site name  the #site_title tag: decodeHtmlEntities( get_bloginfo( 'name' ) )
      *              (app/Common/Utils/Tags.php:1263-1265)
+     * Squirrly SEO 14.2.7
+     *   separator  the post pattern's: each pattern has its own (page and home
+     *              in render_options), see squirrly_separator()
+     *   site name  the {{sitename}} token: get_bloginfo( 'name' ), raw
+     *              (models/domain/Patterns.php:99-101)
      *
      * Every plugin reads the site name from get_bloginfo( 'name' ): what is sent
      * is that raw value, as for render_options.site_tagline, never a plugin's
@@ -9531,6 +10868,10 @@ class WP2AI_REST_API
                 $aioseo = aioseo();
                 return 'title_separator' === $key
                     ? $aioseo->helpers->decodeHtmlEntities( $aioseo->options->searchAppearance->global->separator )
+                    : $this->read_raw_bloginfo( 'name' );
+            case 'squirrly':
+                return 'title_separator' === $key
+                    ? $this->squirrly_separator( 'post' )
                     : $this->read_raw_bloginfo( 'name' );
         }
         throw new \UnexpectedValueException( 'No SEO settings reader for this plugin.' );
@@ -9582,6 +10923,12 @@ class WP2AI_REST_API
      *   title none from SEOPress, so WordPress' own document title (:266-333,
      *   then pre_get_document_title returns ''); description the excerpt or
      *   content trimmed to excerpt_length words (:668-673).
+     * Squirrly SEO 14.2.7  patterns.{type}.title / description of its sq_options
+     *   (JSON), as stored — they may hold numeric entities (ent2ncr) — through
+     *   squirrly_pattern(). Applied only when patterns are on (render_options
+     *   patterns_enabled, {type}_do_pattern); otherwise the post title alone
+     *   and the excerpt alone (models/domain/Post.php:88-102). The static
+     *   front page uses the home pattern (render_options home_*).
      * All in One SEO 5.0.2  searchAppearance.postTypes.{type}.title / metaDescription
      *   in aioseo_options_dynamic, via Meta\Title::getPostTypeTitle() /
      *   Meta\Description::getPostTypeDescription() (app/Common/Meta/Title.php:206-219,
@@ -9615,6 +10962,11 @@ class WP2AI_REST_API
                         ? aioseo()->meta->title->getPostTypeTitle( $type )
                         : aioseo()->meta->description->getPostTypeDescription( $type );
                     break;
+                case 'squirrly':
+                    $pattern = $this->squirrly_pattern( $type );
+                    $field   = 'title' === $kind ? 'title' : 'description';
+                    $value   = isset( $pattern[ $field ] ) ? $pattern[ $field ] : null;
+                    break;
                 default:
                     throw new \UnexpectedValueException( 'No SEO template reader for this plugin.' );
             }
@@ -9627,6 +10979,43 @@ class WP2AI_REST_API
             }
             return $value;
         } );
+    }
+
+    /**
+     * Squirrly's Automation pattern of a context ('post', 'page', 'home'), as
+     * its front end reads it: sq_options['patterns'], defaults merged, through
+     * the sq_option_patterns filter its multilingual compatibility uses
+     * (classes/helpers/Tools.php:484-849, 1005-1016; models/Compatibility.php:188-217).
+     * Throws when unreadable.
+     *
+     * @param string $context Pattern context.
+     * @return array
+     */
+    private function squirrly_pattern($context)
+    {
+        $patterns = SQ_Classes_Helpers_Tools::getOption('patterns');
+        if (!is_array($patterns)) {
+            throw new \UnexpectedValueException('Squirrly patterns are not an array.');
+        }
+        return isset($patterns[$context]) && is_array($patterns[$context]) ? $patterns[$context] : array();
+    }
+
+    /**
+     * The separator a Squirrly pattern prints for {{sep}}: its stored code
+     * ('sc-pipe') mapped through SQ_ALL_SEP, or the literal it holds
+     * (models/domain/Patterns.php:392-410, config/config.php:73-87),
+     * entity-decoded, with the spaces around it.
+     *
+     * @param string $context Pattern context.
+     * @return string
+     */
+    private function squirrly_separator($context)
+    {
+        $pattern = $this->squirrly_pattern($context);
+        $raw     = isset($pattern['sep']) ? (string) $pattern['sep'] : '';
+        $map     = defined('SQ_ALL_SEP') ? json_decode((string) SQ_ALL_SEP, true) : array();
+        $sep     = is_array($map) && isset($map[$raw]) ? (string) $map[$raw] : ('' === $raw ? '-' : $raw);
+        return ' ' . trim(html_entity_decode($sep, ENT_QUOTES | ENT_HTML5, 'UTF-8')) . ' ';
     }
 
     /**
@@ -9675,6 +11064,20 @@ class WP2AI_REST_API
      *                      internalOptions->deprecatedOptions; otherwise their
      *                      default behaviour is sent: true, false, ''
      *                      (app/Common/Meta/Description.php:158-195)
+     * Squirrly SEO 14.2.7
+     *   metas_enabled / title_enabled / description_enabled  sq_auto_metas,
+     *                      sq_auto_title, sq_auto_description: the tags it prints
+     *                      (models/Frontend.php:262-293)
+     *   patterns_enabled   sq_auto_pattern: Automation patterns applied
+     *   {post,page,home}_do_metas / _do_pattern / _seo_enabled / _sep_raw  the
+     *                      pattern's switches (null seo_enabled: not set, the
+     *                      post's own doseo applies) and stored separator
+     *   page_title_separator / home_title_separator  each pattern's separator
+     *   home_page_id / home_title_tpl / home_desc_tpl  the page_on_front page,
+     *                      rendered on the home pattern whatever show_on_front says
+     *   title_maxlength / description_maxlength  where {{title}} and
+     *                      {{excerpt}} are cut (models/domain/Patterns.php:56-164)
+     *   ignore_default_tagline  {{sitedesc}} empty for WordPress' default tagline
      * none (no SEO plugin) — WordPress core, wp-includes as of 7.1
      *   title_tag_support  current_theme_supports('title-tag'): WordPress prints
      *                      the <title> (general-template.php:1515-1520)...
@@ -9746,6 +11149,74 @@ class WP2AI_REST_API
                     'use_content_for_autogenerated_descriptions' => $deprecated( 'useContentForAutogeneratedDescriptions', 'advanced', false, 'bool' ),
                     'description_format'                         => $deprecated( 'descriptionFormat', 'global', '', 'string' ),
                 );
+                break;
+            case 'squirrly':
+                $tools = 'SQ_Classes_Helpers_Tools';
+                $reads = array(
+                    'metas_enabled'          => function () use ( $tools ) {
+                        return (bool) $tools::getOption( 'sq_auto_metas' );
+                    },
+                    'title_enabled'          => function () use ( $tools ) {
+                        return (bool) $tools::getOption( 'sq_auto_title' );
+                    },
+                    'description_enabled'    => function () use ( $tools ) {
+                        return (bool) $tools::getOption( 'sq_auto_description' );
+                    },
+                    'patterns_enabled'       => function () use ( $tools ) {
+                        return (bool) $tools::getOption( 'sq_auto_pattern' );
+                    },
+                    'title_maxlength'        => function () use ( $tools ) {
+                        $metas = (array) $tools::getOption( 'sq_metas' );
+                        return isset( $metas['title_maxlength'] ) ? (int) $metas['title_maxlength'] : 75;
+                    },
+                    'description_maxlength'  => function () use ( $tools ) {
+                        $metas = (array) $tools::getOption( 'sq_metas' );
+                        return isset( $metas['description_maxlength'] ) ? (int) $metas['description_maxlength'] : 320;
+                    },
+                    // Squirrly's front page: the page_on_front page, whatever
+                    // show_on_front says (models/Frontend.php:432-437).
+                    'home_page_id'           => function () {
+                        return (int) get_option( 'page_on_front' );
+                    },
+                    'home_title_tpl'         => function () {
+                        $pattern = $this->squirrly_pattern( 'home' );
+                        return isset( $pattern['title'] ) ? (string) $pattern['title'] : '';
+                    },
+                    'home_desc_tpl'          => function () {
+                        $pattern = $this->squirrly_pattern( 'home' );
+                        return isset( $pattern['description'] ) ? (string) $pattern['description'] : '';
+                    },
+                    'page_title_separator'   => function () {
+                        return $this->squirrly_separator( 'page' );
+                    },
+                    'home_title_separator'   => function () {
+                        return $this->squirrly_separator( 'home' );
+                    },
+                    'ignore_default_tagline' => function () {
+                        return (bool) apply_filters( 'sq_ignore_default_tagline', true );
+                    },
+                );
+                foreach ( array( 'post', 'page', 'home' ) as $context ) {
+                    // A missing do_metas switches the tags off; a missing
+                    // do_pattern keeps the pattern; a doseo set on the pattern
+                    // replaces the post's own (models/domain/Post.php:85-138).
+                    $reads[ $context . '_do_metas' ] = function () use ( $context ) {
+                        $pattern = $this->squirrly_pattern( $context );
+                        return ! empty( $pattern['do_metas'] );
+                    };
+                    $reads[ $context . '_do_pattern' ] = function () use ( $context ) {
+                        $pattern = $this->squirrly_pattern( $context );
+                        return ! isset( $pattern['do_pattern'] ) || (bool) $pattern['do_pattern'];
+                    };
+                    $reads[ $context . '_seo_enabled' ] = function () use ( $context ) {
+                        $pattern = $this->squirrly_pattern( $context );
+                        return isset( $pattern['doseo'] ) ? (bool) $pattern['doseo'] : null;
+                    };
+                    $reads[ $context . '_sep_raw' ] = function () use ( $context ) {
+                        $pattern = $this->squirrly_pattern( $context );
+                        return isset( $pattern['sep'] ) ? (string) $pattern['sep'] : '';
+                    };
+                }
                 break;
             case 'none':
                 $reads = array(
@@ -10197,7 +11668,9 @@ class WP2AI_REST_API
 
     /**
      * The rendered-page signals sent in the seo_only payload, each null when
-     * the page could not be read or its content zone delimited:
+     * it could not be read: the first two when the page could not be read or
+     * its content zone delimited, rendered_anchor_ids, which covers the whole
+     * page, only when the page could not be read:
      *   rendered_has_media       bool|null   rendered_zone_has_media()
      *   rendered_action_elements array|null  rendered_zone_action_elements()
      *   rendered_anchor_ids      array|null  rendered_anchor_ids()
@@ -10217,11 +11690,14 @@ class WP2AI_REST_API
      * Reads the rendered-page signals from the page's HTML.
      *
      * Never throws and never fails the page read: a page too heavy to parse
-     * (RENDERED_PAGE_MAX_BYTES), HTML that does not parse, a content zone
-     * that cannot be delimited with certainty or any Throwable gives the
-     * three signals null — wp2ai suspends the rules that need them — and is
-     * logged with the URL; an undelimited zone also names the active theme,
-     * so its landmarks can be added later.
+     * (RENDERED_PAGE_MAX_BYTES) or HTML that does not parse gives the three
+     * signals null. rendered_anchor_ids covers the whole page, so it never
+     * depends on the content zone: a zone that cannot be delimited with
+     * certainty gives null to rendered_has_media and rendered_action_elements
+     * only. Each part is read on its own, so a Throwable in one leaves the
+     * other standing. wp2ai suspends the rules whose signal is null. Every
+     * null is logged with the URL; an undelimited zone also names the active
+     * theme, so its markup can be looked at.
      *
      * @param string $html       Page HTML.
      * @param string $url        Permalink read, without the cache-busting parameter.
@@ -10243,12 +11719,27 @@ class WP2AI_REST_API
                 error_log(sprintf('wp2ai: rendered page of post %d not analysed — %s, at %s. Its rendered signals are sent null.', (int) $wp_post_id, class_exists('DOMDocument') ? 'its HTML could not be parsed' : 'the PHP DOM extension is missing', $url));
                 return $unknown;
             }
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: rendered page of post %d not analysed — %s: %s in %s:%d, at %s. Its rendered signals are sent null; the page read itself stands.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
+            return $unknown;
+        }
+
+        $signals = $unknown;
+        try {
+            $signals['rendered_anchor_ids'] = $this->rendered_anchor_ids($doc);
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: rendered page of post %d: anchor ids not read — %s: %s in %s:%d, at %s. rendered_anchor_ids is sent null; the page read itself stands.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
+        }
+
+        try {
             $zone = $this->rendered_content_zone($doc);
             if (null === $zone['zone']) {
                 $theme = wp_get_theme();
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
                 error_log(sprintf(
-                    'wp2ai: rendered page of post %d: content zone not delimited — %s — at %s, active theme %s (%s, parent %s). Its rendered signals are sent null.',
+                    'wp2ai: rendered page of post %d: content zone not delimited — %s — at %s, active theme %s (%s, parent %s). rendered_has_media and rendered_action_elements are sent null; rendered_anchor_ids is read on the whole page.',
                     (int) $wp_post_id,
                     $zone['reason'],
                     $url,
@@ -10256,18 +11747,17 @@ class WP2AI_REST_API
                     (string) get_stylesheet(),
                     (string) get_template()
                 ));
-                return $unknown;
+                return $signals;
             }
-            return array(
-                'rendered_has_media'       => $this->rendered_zone_has_media($zone['zone']),
-                'rendered_action_elements' => $this->rendered_zone_action_elements($zone['zone']),
-                'rendered_anchor_ids'      => $this->rendered_anchor_ids($doc),
-            );
+            $signals['rendered_has_media']       = $this->rendered_zone_has_media($zone['zone']);
+            $signals['rendered_action_elements'] = $this->rendered_zone_action_elements($zone['zone']);
         } catch (\Throwable $e) {
+            $signals['rendered_has_media']       = null;
+            $signals['rendered_action_elements'] = null;
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-            error_log(sprintf('wp2ai: rendered page of post %d not analysed — %s: %s in %s:%d, at %s. Its rendered signals are sent null; the page read itself stands.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
-            return $unknown;
+            error_log(sprintf('wp2ai: rendered page of post %d: content zone not analysed — %s: %s in %s:%d, at %s. rendered_has_media and rendered_action_elements are sent null; the page read itself stands.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
         }
+        return $signals;
     }
 
     /**
@@ -10311,10 +11801,20 @@ class WP2AI_REST_API
      *     main, nav or section (an article's own header or footer), nor inside
      *     another landmark.
      *
-     * The zone is only returned when it is certain: exactly one header
-     * landmark followed by exactly one footer landmark. No header, no footer,
-     * a footer before the header, or more than one of either — the zone
-     * cannot be told apart from the rest — gives null and the reason.
+     * The site header is the first header landmark, the site footer the last
+     * footer landmark. Content can itself be rendered in a <header> or
+     * <footer> tag outside any article or main: a page builder's container
+     * set to that tag (an Atomic Editor Div block, a container, a section)
+     * inside a Theme Builder single template, which wraps the content in a
+     * plain <div>. Such a landmark is told apart by structure alone: it sits
+     * inside an element that lies entirely between the site header and the
+     * site footer, i.e. inside the content. Any other extra landmark (a
+     * second header or footer next to the site's, in the same wrapper) is
+     * page chrome the zone cannot be told apart from.
+     *
+     * The zone is only returned when it is certain. No header, no footer, a
+     * footer before the header, or an extra landmark outside the content
+     * gives null and the reason.
      *
      * @param DOMDocument $doc Parsed page.
      * @return array{zone: DOMElement[]|null, reason: string} Zone elements, or
@@ -10352,16 +11852,41 @@ class WP2AI_REST_API
             }
         }
 
-        if (1 !== count($landmarks['header']) || 1 !== count($landmarks['footer'])) {
-            return array('zone' => null, 'reason' => sprintf('%d header and %d footer landmarks found, one of each needed', count($landmarks['header']), count($landmarks['footer'])));
+        if (0 === count($landmarks['header']) || 0 === count($landmarks['footer'])) {
+            return array('zone' => null, 'reason' => sprintf('%d header and %d footer landmarks found, at least one of each needed', count($landmarks['header']), count($landmarks['footer'])));
         }
+        // Landmarks are collected in document order.
         $header = $landmarks['header'][0];
-        $footer = $landmarks['footer'][0];
+        $footer = $landmarks['footer'][count($landmarks['footer']) - 1];
         // Elements of a subtree are contiguous in document order.
         $header_end   = $order[$header] + (int) $xpath->evaluate('count(descendant::*)', $header);
         $footer_start = $order[$footer];
         if ($footer_start <= $header_end) {
             return array('zone' => null, 'reason' => 'the footer landmark does not follow the header landmark');
+        }
+
+        // Every other landmark must be content: its parent lies entirely
+        // between the site header and the site footer. A parent shared with
+        // them (body, a site wrapper) makes it a second header or footer of
+        // the page chrome.
+        foreach (array_merge($landmarks['header'], $landmarks['footer']) as $el) {
+            if ($el === $header || $el === $footer) {
+                continue;
+            }
+            $parent = $el->parentNode;
+            $inside = $parent instanceof DOMElement
+                && $order->contains($parent)
+                && $order[$parent] > $header_end
+                && $order[$parent] + (int) $xpath->evaluate('count(descendant::*)', $parent) < $footer_start;
+            if (!$inside) {
+                return array('zone' => null, 'reason' => sprintf(
+                    '%d header and %d footer landmarks found, and the <%s> at element %d is outside the content between the first header and the last footer',
+                    count($landmarks['header']),
+                    count($landmarks['footer']),
+                    strtolower($el->nodeName),
+                    $order[$el]
+                ));
+            }
         }
 
         // The footer's ancestors (page wrappers) start before it but are not
@@ -11163,6 +12688,30 @@ class WP2AI_REST_API
      *
      * @return WP_REST_Response
      */
+    /**
+     * A WP_Error seo_plugin_not_writable (seo_write_targets_or_error()) as a
+     * REST error, its data (seo_plugins, refused, unmanaged) included.
+     *
+     * @param WP_Error $error The refusal.
+     * @return WP_REST_Response
+     */
+    private function seo_not_writable_response(WP_Error $error)
+    {
+        $data = (array) $error->get_error_data();
+        $status = isset($data['status']) ? (int) $data['status'] : 409;
+        unset($data['status']);
+        return $this->error_response($error->get_error_code(), $error->get_error_message(), $status, $data);
+    }
+
+    /**
+     * A REST error response.
+     *
+     * @param string $code    Error code.
+     * @param string $message Message.
+     * @param int    $status  HTTP status.
+     * @param array  $extra   More keys of the error object.
+     * @return WP_REST_Response
+     */
     private function error_response($code, $message, $status = 400, array $extra = array())
     {
         return new WP_REST_Response(array(
@@ -11508,9 +13057,25 @@ class WP2AI_REST_API
      * Same checks, in the same order, as get_seo_settings(): the plugin read by
      * push_posts() is always the one reported in seo_settings.
      *
-     * @return string|null 'rankmath' | 'yoast' | 'seopress' | 'aioseo' | null.
+     * @return string|null 'squirrly' | 'rankmath' | 'yoast' | 'seopress' | 'aioseo' | null.
      */
     private function detect_active_seo_plugin()
+    {
+        // Squirrly first: when it renders, it rewrites the page's HTML and
+        // removes every other <title> and meta description (see squirrly_state()).
+        if ('renders' === $this->squirrly_state()) {
+            return 'squirrly';
+        }
+        return $this->detect_active_seo_plugin_but_squirrly();
+    }
+
+    /**
+     * detect_active_seo_plugin() without Squirrly: the plugin, if any, whose
+     * tags a page shows when Squirrly prints none of its own.
+     *
+     * @return string|null 'rankmath' | 'yoast' | 'seopress' | 'aioseo' | null.
+     */
+    private function detect_active_seo_plugin_but_squirrly()
     {
         if (class_exists('RankMath')) {
             return 'rankmath';
@@ -11528,6 +13093,507 @@ class WP2AI_REST_API
     }
 
     /**
+     * Oldest Squirrly SEO wp2ai reads and writes: 14.2.7, the version its
+     * request-free service layer SQ_Models_Api_Seo (models/api/Seo.php) was
+     * checked against — target resolution, partial saveSeo(), the hash bound
+     * to its target (readme.txt, 14.2.7). Older ones stay unsupported.
+     */
+    const SQUIRRLY_MIN_VERSION = '14.2.7';
+
+    /**
+     * Whether Squirrly SEO renders the SEO tags of the site's pages
+     * (reference: Squirrly SEO 14.2.7):
+     *   null           not active (SQ_VERSION, squirrly.php:23);
+     *   'renders'      14.2.7 or later, its sq_auto_metas switch on: its
+     *                  front end buffers the page and, for every tag it prints,
+     *                  removes the same tag printed by anyone else
+     *                  (models/Frontend.php:84-169, 262-293);
+     *   'silent'       14.2.7 or later, sq_auto_metas off (its default,
+     *                  classes/helpers/Tools.php:349): it prints nothing, and
+     *                  the page shows another plugin's tags or WordPress' own;
+     *   'unsupported'  older, its API missing, or its options unreadable:
+     *                  whether it renders cannot be told.
+     * Its options are read through SQ_Classes_Helpers_Tools::getOption(), the
+     * defaults merged as Squirrly merges them (Tools.php:852-856, 1005-1016).
+     *
+     * @return string|null
+     */
+    private function squirrly_state()
+    {
+        if (!defined('SQ_VERSION')) {
+            return null;
+        }
+        if (version_compare((string) SQ_VERSION, self::SQUIRRLY_MIN_VERSION, '<')
+            || !class_exists('SQ_Classes_Helpers_Tools') || !class_exists('SQ_Classes_ObjController')) {
+            return 'unsupported';
+        }
+        try {
+            return SQ_Classes_Helpers_Tools::getOption('sq_auto_metas') ? 'renders' : 'silent';
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: Squirrly SEO options unreadable — %s: %s in %s:%d. Its SEO values are sent as unavailable.', get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            return 'unsupported';
+        }
+    }
+
+    // ─── SEO writes ───────────────────────────────────────────────────────────
+    //
+    // The post's own SEO title and description are written to the SEO plugin
+    // that renders them, never into the fields of an inactive one. Each plugin
+    // is recognised as the read recognises it (detect_active_seo_plugin()).
+
+    /**
+     * Post meta holding the post's own SEO title and description, for the SEO
+     * plugins that keep them there. All in One SEO (its aioseo_posts table)
+     * and Squirrly (its qss table) are written through their own API instead.
+     *
+     *   Yoast SEO   _yoast_wpseo_title, _yoast_wpseo_metadesc
+     *   Rank Math   rank_math_title, rank_math_description
+     *   SEOPress    _seopress_titles_title, _seopress_titles_desc: written by
+     *               its own metabox and REST route with update_post_meta(), an
+     *               empty value deleted (SEOPress 10.2,
+     *               src/Actions/Admin/ModuleMetabox.php:182-189,
+     *               src/Actions/Api/TitleDescriptionMeta.php), read back on
+     *               render with get_post_meta() (TitleOption::getSingleCptTitle()).
+     * All in One SEO: its aioseo_posts table, through Models\Post::getPost()
+     * and savePost(), from AIOSEO_WRITE_MIN_VERSION (read_seo_store_value(),
+     * write_seo_store_value()).
+     * Squirrly SEO: its qss table, through SQ_Models_Api_Seo::getSeo() and
+     * saveSeo(), from SQUIRRLY_MIN_VERSION (write_squirrly_value()).
+     */
+    const SEO_META_KEYS = array(
+        'yoast'    => array('seo_title' => '_yoast_wpseo_title', 'seo_description' => '_yoast_wpseo_metadesc'),
+        'rankmath' => array('seo_title' => 'rank_math_title', 'seo_description' => 'rank_math_description'),
+        'seopress' => array('seo_title' => '_seopress_titles_title', 'seo_description' => '_seopress_titles_desc'),
+    );
+
+    /**
+     * Meta of a revision holding the SEO values it proposes, whatever the SEO
+     * plugin (from 0.6.140; before, the Yoast and Rank Math keys, still read).
+     */
+    const REVISION_SEO_META_KEYS = array(
+        'seo_title'       => '_wp2ai_seo_title',
+        'seo_description' => '_wp2ai_seo_description',
+    );
+
+    /**
+     * Key of rollback_state() under which the values of the SEO plugins kept
+     * outside post meta are stored. Not a meta key: never written as one.
+     */
+    const ROLLBACK_SEO_STATE_KEY = '__wp2ai_seo_stores';
+
+    /**
+     * Oldest All in One SEO wp2ai writes to. Its public save,
+     * Models\Post::savePost(), changes only the fields it is given from 4.9.8
+     * (sanitizeAndSetDefaults(), "Patch semantics", app/Common/Models/Post.php);
+     * up to 4.9.7.2 it reset every field it was not given — robots, keyphrases,
+     * social, schema — to its default, so writing a title would wipe the rest
+     * of the post's AIOSEO settings. Checked in the sources of 4.9.0, 4.9.5,
+     * 4.9.7.2 (reset) and 4.9.8, 4.9.9, 5.0.0.1, 5.0.1, 5.0.2, 5.0.3 (patch).
+     */
+    const AIOSEO_WRITE_MIN_VERSION = '4.9.8';
+
+    /**
+     * Every active SEO plugin wp2ai writes to, in detect_active_seo_plugin()'s
+     * order, so the first one is the plugin the read follows. Usually one;
+     * when several are active, each renders its own tags and any of them may
+     * be the one the page shows, so all are written and the page stays right
+     * whichever wins.
+     *
+     * Squirrly comes first when it renders (it then removes every other
+     * plugin's tags from the page), and is listed when its version cannot be
+     * written, so the write is refused; a Squirrly that prints nothing is not
+     * written to (squirrly_state()).
+     *
+     * @return string[] 'squirrly' | 'rankmath' | 'yoast' | 'seopress' | 'aioseo'.
+     */
+    private function active_seo_write_targets()
+    {
+        $targets  = array();
+        $squirrly = $this->squirrly_state();
+        if ('renders' === $squirrly || 'unsupported' === $squirrly) {
+            $targets[] = 'squirrly';
+        }
+        if (class_exists('RankMath')) {
+            $targets[] = 'rankmath';
+        }
+        if (defined('WPSEO_VERSION')) {
+            $targets[] = 'yoast';
+        }
+        if (function_exists('seopress_init')) {
+            $targets[] = 'seopress';
+        }
+        if (defined('AIOSEO_VERSION')) {
+            $targets[] = 'aioseo';
+        }
+        return $targets;
+    }
+
+    /**
+     * The SEO plugins a title or description can be written to now, or the
+     * reason none can, as a WP_Error seo_plugin_not_writable (status 409)
+     * whose data names the plugin(s): data.seo_plugins, data.refused
+     * (plugin => reason) and data.unmanaged (SEO plugins active that wp2ai
+     * does not write to). All or nothing: when one active plugin cannot be
+     * written, none is, or the page would depend on which one wins.
+     *
+     * @return string[]|WP_Error
+     */
+    private function seo_write_targets_or_error()
+    {
+        $targets = $this->active_seo_write_targets();
+        $refused = array();
+        foreach ($targets as $plugin) {
+            $why = $this->seo_write_refusal($plugin);
+            if (null !== $why) {
+                $refused[$plugin] = $why;
+            }
+        }
+        $unmanaged = array();
+        foreach (self::UNMANAGED_SEO_PLUGINS as $slug => $plugin) {
+            // Squirrly is listed (and refused) above unless it prints nothing.
+            if ('squirrly-seo' !== $slug && defined($plugin['marker'])) {
+                $unmanaged[] = $slug;
+            }
+        }
+        if (!empty($targets) && empty($refused)) {
+            return $targets;
+        }
+        if (!empty($refused)) {
+            $message = 'The SEO title and description cannot be written: ' . implode('; ', array_map(function ($plugin, $why) {
+                return $plugin . ' — ' . $why;
+            }, array_keys($refused), $refused)) . '.';
+        } elseif (!empty($unmanaged)) {
+            $message = sprintf('The SEO title and description cannot be written: the active SEO plugin (%s) is not one wp2ai writes to, and writing elsewhere would not change the page.', implode(', ', $unmanaged));
+        } elseif ('silent' === $this->squirrly_state()) {
+            $message = 'The SEO title and description cannot be written: Squirrly SEO is active but prints no title nor description (its SEO metas are switched off), and no other SEO plugin is active, so writing would not change the page.';
+        } else {
+            $message = 'The SEO title and description cannot be written: no SEO plugin is active, and WordPress itself has no per-post SEO title or description.';
+        }
+        return new WP_Error('seo_plugin_not_writable', $message, array(
+            'status'      => 409,
+            'seo_plugins' => $targets,
+            'refused'     => (object) $refused,
+            'unmanaged'   => $unmanaged,
+            // Active, but printing nothing: not written to.
+            'silent'      => 'silent' === $this->squirrly_state() ? array('squirrly') : array(),
+        ));
+    }
+
+    /**
+     * Why an active SEO plugin cannot be written on this site, or null.
+     *
+     * @param string $plugin Plugin slug.
+     * @return string|null
+     */
+    private function seo_write_refusal($plugin)
+    {
+        if ('squirrly' === $plugin) {
+            if ('renders' !== $this->squirrly_state()) {
+                return sprintf('Squirrly SEO %s is older than %s, or its settings cannot be read: whether it renders the page cannot be told', SQ_VERSION, self::SQUIRRLY_MIN_VERSION);
+            }
+            if (!SQ_Classes_ObjController::getClassPath('SQ_Models_Api_Seo')) {
+                return sprintf('Squirrly SEO %s does not have the SQ_Models_Api_Seo service wp2ai writes through', SQ_VERSION);
+            }
+        }
+        if ('aioseo' === $plugin) {
+            if (!class_exists('\\AIOSEO\\Plugin\\Common\\Models\\Post') || !method_exists('\\AIOSEO\\Plugin\\Common\\Models\\Post', 'savePost') || !method_exists('\\AIOSEO\\Plugin\\Common\\Models\\Post', 'getPost')) {
+                return 'All in One SEO ' . AIOSEO_VERSION . ' does not have the Models\Post::savePost() and getPost() wp2ai writes through';
+            }
+            if (version_compare((string) AIOSEO_VERSION, self::AIOSEO_WRITE_MIN_VERSION, '<')) {
+                return sprintf('All in One SEO %s resets every other SEO setting of a post when one is saved; wp2ai writes to it from %s', AIOSEO_VERSION, self::AIOSEO_WRITE_MIN_VERSION);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The post's own SEO title or description in the first active SEO plugin
+     * (the one the read follows), as stored: '' when it has none, or when
+     * none is active or its value cannot be read (logged).
+     *
+     * @param int    $post_id Post ID.
+     * @param string $field   'seo_title' | 'seo_description'.
+     * @return string
+     */
+    private function read_seo_own_field($post_id, $field)
+    {
+        $targets = $this->active_seo_write_targets();
+        if (empty($targets)) {
+            return '';
+        }
+        $value = $this->read_seo_own_value($targets[0], (int) $post_id, $field);
+        return is_wp_error($value) ? '' : $value;
+    }
+
+    /**
+     * The post's own SEO title or description in one SEO plugin, as stored
+     * ('' when none): not the rendered value, which may come from a template.
+     *
+     * @param string $plugin  Plugin slug.
+     * @param int    $post_id Post ID.
+     * @param string $field   'seo_title' | 'seo_description'.
+     * @return string|WP_Error WP_Error, logged, when the plugin's read throws.
+     */
+    private function read_seo_own_value($plugin, $post_id, $field)
+    {
+        try {
+            if (isset(self::SEO_META_KEYS[$plugin])) {
+                return (string) get_post_meta((int) $post_id, self::SEO_META_KEYS[$plugin][$field], true);
+            }
+            return $this->read_seo_store_value($plugin, (int) $post_id, $field);
+        } catch (\Throwable $e) {
+            return $this->seo_write_failure($plugin, 'read', $post_id, $field, $e);
+        }
+    }
+
+    /**
+     * Reads the post's own value from an SEO plugin that keeps it outside
+     * post meta. Throws on any plugin error.
+     *
+     * @param string $plugin  Plugin slug.
+     * @param int    $post_id Post ID.
+     * @param string $field   'seo_title' | 'seo_description'.
+     * @return string
+     */
+    private function read_seo_store_value($plugin, $post_id, $field)
+    {
+        if ('aioseo' === $plugin) {
+            // The post's row of aioseo_posts (Models\Post::getPost(),
+            // app/Common/Models/Post.php): its title / description column, null
+            // when the post has no value of its own. AIOSEO's database layer
+            // keeps every query's result for the rest of the PHP request
+            // (Utils\Database::$cache): dropped first, so a value changed
+            // earlier in this request is read as it is now.
+            $aioseo = aioseo();
+            if (isset($aioseo->core->db) && method_exists($aioseo->core->db, 'bustCache')) {
+                $aioseo->core->db->bustCache('aioseo_posts');
+            }
+            $row   = \AIOSEO\Plugin\Common\Models\Post::getPost((int) $post_id);
+            $value = 'seo_title' === $field ? $row->title : $row->description;
+            return null === $value ? '' : (string) $value;
+        }
+        if ('squirrly' === $plugin) {
+            // Squirrly's service layer (models/api/Seo.php getSeo()): the post's
+            // qss row, decoded; without one, the legacy _sq_title /
+            // _sq_description meta Squirrly renders as the post's own value
+            // (models/domain/Sq.php:76-101).
+            $seo = SQ_Classes_ObjController::getClass('SQ_Models_Api_Seo')->getSeo(array('post_id' => (int) $post_id));
+            if (is_wp_error($seo) || !is_array($seo) || !isset($seo['seo']) || !is_array($seo['seo'])) {
+                throw new \UnexpectedValueException(is_wp_error($seo) ? esc_html($seo->get_error_message()) : 'SQ_Models_Api_Seo::getSeo() gave no seo array.');
+            }
+            $column = 'seo_title' === $field ? 'title' : 'description';
+            $value  = isset($seo['seo'][$column]) ? (string) $seo['seo'][$column] : '';
+            if ('' === $value) {
+                $value = html_entity_decode((string) get_post_meta((int) $post_id, 'seo_title' === $field ? '_sq_title' : '_sq_description', true), ENT_QUOTES, 'UTF-8');
+            }
+            return $value;
+        }
+        throw new \UnexpectedValueException(sprintf('No SEO store reader for %s.', esc_html($plugin)));
+    }
+
+    /**
+     * Writes the post's own SEO title or description to one SEO plugin, ''
+     * clearing it so the plugin falls back to its template.
+     *
+     * @param string $plugin  Plugin slug.
+     * @param int    $post_id Post ID.
+     * @param string $field   'seo_title' | 'seo_description'.
+     * @param string $value   Sanitized value, or ''.
+     * @return true|WP_Error WP_Error, logged, when the plugin refused or threw.
+     */
+    private function write_seo_own_value($plugin, $post_id, $field, $value)
+    {
+        try {
+            if (isset(self::SEO_META_KEYS[$plugin])) {
+                $key = self::SEO_META_KEYS[$plugin][$field];
+                if ('' === $value) {
+                    delete_post_meta((int) $post_id, $key);
+                } else {
+                    update_post_meta((int) $post_id, $key, wp_slash($value));
+                }
+                return true;
+            }
+            return $this->write_seo_store_value($plugin, (int) $post_id, $field, $value);
+        } catch (\Throwable $e) {
+            return $this->seo_write_failure($plugin, 'write', $post_id, $field, $e);
+        }
+    }
+
+    /**
+     * Writes the post's own value to an SEO plugin that keeps it outside post
+     * meta. Throws on any plugin error; returns a WP_Error when the plugin
+     * answers one.
+     *
+     * @param string $plugin  Plugin slug.
+     * @param int    $post_id Post ID.
+     * @param string $field   'seo_title' | 'seo_description'.
+     * @param string $value   Sanitized value, or ''.
+     * @return true|WP_Error
+     */
+    private function write_seo_store_value($plugin, $post_id, $field, $value)
+    {
+        if ('aioseo' === $plugin) {
+            // AIOSEO's own save (app/Common/Models/Post.php savePost()): the
+            // aioseo_save_post filter, the default-format check, the patch of
+            // this one column ('' stored as null: the post-type template
+            // applies), the _aioseo_title / _aioseo_description mirror, its meta
+            // cache busted, then aioseo_insert_post. It answers a database
+            // error as a string.
+            $column = 'seo_title' === $field ? 'title' : 'description';
+            $error  = \AIOSEO\Plugin\Common\Models\Post::savePost((int) $post_id, array($column => $value));
+            if (is_string($error) && '' !== $error) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: SEO aioseo %s write of post %d refused by Models\Post::savePost() — %s', $field, (int) $post_id, wp_strip_all_tags($error)));
+                return new WP_Error('seo_write_failed', sprintf('aioseo %s write of post %d refused: %s', $field, (int) $post_id, wp_strip_all_tags($error)));
+            }
+            return true;
+        }
+        if ('squirrly' === $plugin) {
+            return $this->write_squirrly_value((int) $post_id, $field, $value);
+        }
+        throw new \UnexpectedValueException(sprintf('No SEO store writer for %s.', esc_html($plugin)));
+    }
+
+    /**
+     * Writes a post's own title or description through Squirrly's service
+     * layer, SQ_Models_Api_Seo::saveSeo() (models/api/Seo.php:315-406): only
+     * this field changes, '' clears it, clearTitle() / clearDescription() and
+     * wp_encode_emoji() store it as its own editor does, then
+     * sq_seo_before_save and sq_save_seo_after run. Squirrly has no other
+     * write path that keeps this logic: SQ_Models_Qss::updateSqSeo(), the
+     * internal one that checks no user, skips those sanitizers, that filter
+     * (through which Squirrly keeps its WooCommerce fields and internal
+     * links) and that action.
+     *
+     * saveSeo() checks the current user may edit the post's SEO (canEdit():
+     * sq_manage_snippets, or edit_post on the post). wp2ai's connector requests
+     * carry no user, so when the current one cannot, the site's first
+     * administrator (lowest ID) who can edit the post is the current user for
+     * this one call: wp2ai keeps no record of who paired the site. Only the
+     * saveSeo() call runs in that window — the service is fetched before —
+     * and the previous user is put back in a finally block, after a refusal or
+     * any Throwable as after a success. No administrator who can edit the
+     * post: refused, nothing written.
+     *
+     * A cleared value also deletes the legacy _sq_title / _sq_description
+     * meta, which Squirrly would otherwise render as the post's own value.
+     *
+     * @param int    $post_id Post ID.
+     * @param string $field   'seo_title' | 'seo_description'.
+     * @param string $value   Sanitized value, or ''.
+     * @return true|WP_Error
+     */
+    private function write_squirrly_value($post_id, $field, $value)
+    {
+        $service  = SQ_Classes_ObjController::getClass('SQ_Models_Api_Seo');
+        if (!is_object($service) || !method_exists($service, 'saveSeo')) {
+            return new WP_Error('seo_write_failed', 'squirrly write refused: SQ_Models_Api_Seo::saveSeo() is not available.');
+        }
+        $column   = 'seo_title' === $field ? 'title' : 'description';
+        $target   = array('post_id' => (int) $post_id);
+        $fields   = array($column => $value);
+        $previous = get_current_user_id();
+        $writer   = $previous;
+        if (!SQ_Models_Api_Seo::canEdit((int) $post_id)) {
+            $writer = $this->squirrly_writer_id((int) $post_id);
+            if (0 === $writer) {
+                return new WP_Error('seo_write_failed', sprintf('squirrly %s write of post %d refused: no administrator of the site can edit it, and Squirrly writes as a user who can.', $field, (int) $post_id));
+            }
+        }
+
+        if ($writer !== $previous) {
+            wp_set_current_user($writer);
+        }
+        try {
+            $result = $service->saveSeo($target, $fields);
+        } finally {
+            if ($writer !== $previous) {
+                wp_set_current_user($previous);
+            }
+        }
+
+        if (is_wp_error($result)) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: SEO squirrly %s write of post %d refused by SQ_Models_Api_Seo::saveSeo() — %s: %s', $field, (int) $post_id, $result->get_error_code(), wp_strip_all_tags($result->get_error_message())));
+            return new WP_Error('seo_write_failed', sprintf('squirrly %s write of post %d refused: %s', $field, (int) $post_id, wp_strip_all_tags($result->get_error_message())));
+        }
+        if ('' === $value) {
+            delete_post_meta((int) $post_id, 'seo_title' === $field ? '_sq_title' : '_sq_description');
+        }
+        return true;
+    }
+
+    /**
+     * The user Squirrly writes a post's SEO as, for write_squirrly_value():
+     * the site's first administrator (lowest ID) who can edit the post, or 0.
+     *
+     * @param int $post_id Post ID.
+     * @return int
+     */
+    private function squirrly_writer_id($post_id)
+    {
+        $ids = get_users(array(
+            'role'    => 'administrator',
+            'orderby' => 'ID',
+            'order'   => 'ASC',
+            'fields'  => 'ID',
+            'number'  => 20,
+        ));
+        foreach ((array) $ids as $id) {
+            if (user_can((int) $id, 'edit_post', (int) $post_id)) {
+                return (int) $id;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Writes a post's SEO title or description to every SEO plugin it can go
+     * to now (seo_write_targets_or_error()).
+     *
+     * @param int    $post_id Post ID.
+     * @param string $field   'seo_title' | 'seo_description'.
+     * @param string $value   Sanitized value, or '' to clear.
+     * @return array<string, string> plugin => why it was not written; empty
+     *         when written everywhere.
+     */
+    private function write_seo_field($post_id, $field, $value)
+    {
+        $targets = $this->seo_write_targets_or_error();
+        if (is_wp_error($targets)) {
+            return array('*' => $targets->get_error_message());
+        }
+        $failures = array();
+        foreach ($targets as $plugin) {
+            $result = $this->write_seo_own_value($plugin, (int) $post_id, $field, (string) $value);
+            if (is_wp_error($result)) {
+                $failures[$plugin] = $result->get_error_message();
+            }
+        }
+        return $failures;
+    }
+
+    /**
+     * Logs a third-party SEO plugin call that threw during a read or write of
+     * a post's own SEO value, and turns it into a WP_Error.
+     *
+     * @param string     $plugin  Plugin slug.
+     * @param string     $what    'read' | 'write'.
+     * @param int        $post_id Post ID.
+     * @param string     $field   'seo_title' | 'seo_description'.
+     * @param \Throwable $e       What was thrown.
+     * @return WP_Error
+     */
+    private function seo_write_failure($plugin, $what, $post_id, $field, $e)
+    {
+        $message = sprintf('%s %s of post %d failed — %s: %s in %s:%d.', $plugin, $field . ' ' . $what, (int) $post_id, get_class($e), wp_strip_all_tags($e->getMessage()), basename($e->getFile()), $e->getLine());
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log('wp2ai: SEO ' . $message);
+        return new WP_Error('seo_' . $what . '_failed', $message);
+    }
+
+    /**
      * SEO plugins that render a page's <title> and meta description but whose
      * values this plugin cannot read, each recognised by a constant its main
      * file defines unconditionally at load time — checked in the plugin
@@ -11536,7 +13602,9 @@ class WP2AI_REST_API
      *   The SEO Framework 5.1.4  autodescription.php:56    THE_SEO_FRAMEWORK_VERSION
      *   Slim SEO 4.11.0          slim-seo.php:35           SLIM_SEO_VER
      *   SmartCrawl 3.16.4        wpmu-dev-seo.php:176      SMARTCRAWL_PLUGIN_BASENAME
-     *   Squirrly SEO 14.2.6      squirrly.php:23           SQ_VERSION
+     *   Squirrly SEO 14.2.6      squirrly.php:23           SQ_VERSION (only
+     *                            older than SQUIRRLY_MIN_VERSION, or unreadable:
+     *                            see squirrly_state())
      *   WP Meta SEO 4.5.18       wp-meta-seo.php:199       WPMSEO_VERSION
      *
      * 'marker' is the constant tested, 'version' the one holding the version
@@ -11560,6 +13628,10 @@ class WP2AI_REST_API
     private function detect_unmanaged_seo_plugin()
     {
         foreach (self::UNMANAGED_SEO_PLUGINS as $slug => $markers) {
+            // A supported Squirrly that prints nothing is no renderer at all.
+            if ('squirrly-seo' === $slug && 'unsupported' !== $this->squirrly_state()) {
+                continue;
+            }
             if (defined($markers['marker'])) {
                 return $slug;
             }
@@ -11656,6 +13728,7 @@ class WP2AI_REST_API
             'yoast'    => 'WPSEO_VERSION',
             'seopress' => 'SEOPRESS_VERSION',
             'aioseo'   => 'AIOSEO_VERSION',
+            'squirrly' => 'SQ_VERSION',
         );
         foreach (self::UNMANAGED_SEO_PLUGINS as $slug => $markers) {
             if (null !== $markers['version']) {
@@ -11778,6 +13851,23 @@ class WP2AI_REST_API
                     break;
                 case 'aioseo':
                     $read = $this->read_aioseo_seo_field($field, $post);
+                    break;
+                case 'squirrly':
+                    $read = $this->read_squirrly_seo_field($field, $post);
+                    if (null === $read) {
+                        // Squirrly prints no such tag for this post: the page shows
+                        // another SEO plugin's, or WordPress' own title and no
+                        // description.
+                        $other = $this->detect_active_seo_plugin_but_squirrly();
+                        if (null !== $other) {
+                            return $this->read_seo_field($other, $field, $post);
+                        }
+                        if ('seo_description' === $field) {
+                            return array('value' => null, 'source' => 'none');
+                        }
+                        $core = trim(html_entity_decode((string) $this->wp_core_document_title($post), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+                        return array('value' => '' === $core ? null : $core, 'source' => 'none');
+                    }
                     break;
                 default:
                     throw new \UnexpectedValueException('No SEO field reader for this plugin.');
@@ -12209,6 +14299,65 @@ class WP2AI_REST_API
         if ('seo_description' === $field && is_string($value) && '' === trim($value) && $this->is_static_posts_page($post)) {
             $value = $aioseo->helpers->decodeHtmlEntities(get_bloginfo('description'));
         }
+
+        return array('value' => $value, 'custom' => $custom);
+    }
+
+    /**
+     * Squirrly SEO: the title or description its front end prints for the
+     * post, built by its own pipeline (reference: Squirrly SEO 14.2.7).
+     *
+     *   SQ_Models_Api_Seo::resolveTarget()  models/api/Seo.php:99-117, through
+     *     SQ_Models_Snippet::getCurrentSnippet() → SQ_Models_Frontend::setPost():
+     *     the post's context ('home' for the page_on_front page, whatever
+     *     show_on_front says; its post type otherwise, models/Frontend.php:432-474),
+     *     its qss row (url_hash md5(ID)), then the Automation pattern of that
+     *     context, tokens replaced (models/domain/Post.php:66-145,
+     *     controllers/Patterns.php:33-99). The result is $post->sq.
+     *   Output pass: SQ_Classes_Helpers_Sanitize::clearTitle() for the title
+     *     (models/services/Title.php:18), clearDescription() for the
+     *     description (models/services/Description.php:18), printed as is.
+     *   Printed only when sq_auto_title / sq_auto_description, the effective
+     *     doseo and do_metas all hold (models/Frontend.php:264-279,
+     *     Title.php:10-21, Description.php:10-39); null otherwise.
+     *
+     * Storage: the post's own value is its qss row's title / description
+     * (SQ_Models_Qss::getSqSeo()), or the legacy _sq_title / _sq_description
+     * meta when the row has none (models/domain/Sq.php:76-101). A post value is
+     * 'custom', a pattern-built one 'template'.
+     *
+     * @param string  $field 'seo_title' | 'seo_description'.
+     * @param WP_Post $post  Post being serialised.
+     * @return array{value:mixed, custom:bool}|null Null: Squirrly prints no such tag.
+     */
+    private function read_squirrly_seo_field($field, $post)
+    {
+        $is_title = 'seo_title' === $field;
+        if (!SQ_Classes_Helpers_Tools::getOption($is_title ? 'sq_auto_title' : 'sq_auto_description')) {
+            return null;
+        }
+
+        $api    = SQ_Classes_ObjController::getClass('SQ_Models_Api_Seo');
+        $target = is_object($api) ? $api->resolveTarget(array('post_id' => (int) $post->ID)) : null;
+        if (!is_object($target) || is_wp_error($target) || !isset($target->sq) || !is_object($target->sq)) {
+            throw new \UnexpectedValueException(is_wp_error($target) ? esc_html($target->get_error_message()) : 'SQ_Models_Api_Seo::resolveTarget() gave no post.');
+        }
+        $sq = $target->sq;
+        if (empty($sq->doseo) || empty($sq->do_metas)) {
+            return null;
+        }
+
+        $value = $is_title
+            ? SQ_Classes_Helpers_Sanitize::clearTitle((string) $sq->title)
+            : SQ_Classes_Helpers_Sanitize::clearDescription((string) $sq->description);
+        if ('' === trim((string) $value)) {
+            return null;
+        }
+
+        $column = $is_title ? 'title' : 'description';
+        $stored = SQ_Classes_ObjController::getClass('SQ_Models_Qss')->getSqSeo((string) $target->hash);
+        $custom = (is_object($stored) && '' !== (string) $stored->{$column})
+            || '' !== (string) get_post_meta((int) $post->ID, $is_title ? '_sq_title' : '_sq_description', true);
 
         return array('value' => $value, 'custom' => $custom);
     }

@@ -441,9 +441,9 @@ class WP2AI_Admin
                 <div class="wp2ai-card wp2ai-hero">
                     <img class="wp2ai-hero-logo" src="<?php echo esc_url(WP2AI_CONNECTOR_URL . 'assets/wp2ai-logo-name.png'); ?>" alt="wp2ai" />
                     <div>
-                        <div class="wp2ai-hero-title"><?php echo esc_html__('The WordPress control center for the age of AI', 'mcp-connector-for-wp2ai'); ?></div>
-                        <p class="wp2ai-muted wp2ai-subheadline"><?php echo esc_html__('All your WordPress sites. One AI conversation. Everything under control.', 'mcp-connector-for-wp2ai'); ?></p>
-                        <p class="wp2ai-muted"><?php echo esc_html__('wp2ai synthesises all your WordPress data and gives your AI superpowers. Connect via the MCP protocol. Works with ChatGPT, Claude, Gemini, and any MCP-compatible tool.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <div class="wp2ai-hero-title"><?php echo esc_html__('WordPress control center for the age of AI', 'mcp-connector-for-wp2ai'); ?></div>
+                        <p class="wp2ai-muted wp2ai-subheadline"><?php echo esc_html__('The WordPress MCP server that protects your sites from AI mistakes.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <p class="wp2ai-muted"><?php echo esc_html__('Connect ChatGPT, Claude, Gemini or any MCP-compatible assistant via MCP: wp2ai checks changes before they go live, audits your content and keeps a history of every action.', 'mcp-connector-for-wp2ai'); ?></p>
                         <p class="wp2ai-muted wp2ai-microcopy"><?php echo esc_html__('Up and running in 2 minutes. No technical setup required.', 'mcp-connector-for-wp2ai'); ?></p>
                     </div>
                 </div>
@@ -545,12 +545,12 @@ class WP2AI_Admin
                             <p><?php echo esc_html__('Click “Connect my site”. A wp2ai page opens to sign in then redirects you back here. No key to copy, no technical setup.', 'mcp-connector-for-wp2ai'); ?></p>
                         </div>
                         <div class="wp2ai-step">
-                            <h3><?php echo esc_html__('2. Your AI gets superpowers', 'mcp-connector-for-wp2ai'); ?></h3>
-                            <p><?php echo esc_html__('Your AI assistants can read, update, and publish content directly on WordPress via MCP, with full verification before anything goes live.', 'mcp-connector-for-wp2ai'); ?></p>
+                            <h3><?php echo esc_html__('2. Your AI works on your site', 'mcp-connector-for-wp2ai'); ?></h3>
+                            <p><?php echo esc_html__('Your AI assistant reads, updates and publishes content on WordPress via MCP. From the Solo plan, any change to published content waits for your approval.', 'mcp-connector-for-wp2ai'); ?></p>
                         </div>
                         <div class="wp2ai-step">
                             <h3><?php echo esc_html__('3. You stay in control', 'mcp-connector-for-wp2ai'); ?></h3>
-                            <p><?php echo esc_html__('Access the wp2ai dashboard to monitor all AI actions, detect issues, apply corrections, and set protection rules per site.', 'mcp-connector-for-wp2ai'); ?></p>
+                            <p><?php echo esc_html__('From the Solo plan, follow every AI action in the wp2ai dashboard, detect issues, apply corrections and set protection rules per site.', 'mcp-connector-for-wp2ai'); ?></p>
                         </div>
                     </div>
                 </div>
@@ -665,27 +665,39 @@ class WP2AI_Admin
             admin_url('admin.php')
         );
 
-        // rawurlencode() ensures the return_url (which contains '?' and '&') is
-        // treated as a single parameter value and not mangled by URL parsers.
-        return add_query_arg(
-            array(
-                'source'     => 'wordpress',
-                'site_url'   => home_url(),
-                'site_name'  => get_bloginfo('name'),
-                // Base URL of the WordPress admin, sent for one purpose only: it
-                // lets the app check that return_url points at the same origin as
-                // the one where admin.php is actually reachable. That origin is not
-                // necessarily site_url's — WP_HOME and WP_SITEURL differ whenever
-                // WordPress lives in its own subdirectory, or on a headless setup
-                // where the public front end is served from somewhere else
-                // entirely. site_url stays home_url(): it is the site's public
-                // identity, displayed and stored product-side, which is a different
-                // question from where the admin answers.
-                'admin_url'  => admin_url(),
-                'return_url' => rawurlencode($return_url),
-            ),
-            $pairing_url
+        // add_query_arg() does not encode the values it is given, so every value
+        // is rawurlencode()d here, exactly once: the app reads each one back
+        // through a single decode (Uri.queryParameters). Left raw, a site title
+        // such as "Dupont & Fils #1" — or any title with an apostrophe, which
+        // WordPress stores as "&#039;" — cut site_name at the '&' and turned the
+        // rest of the URL into a fragment at the '#', silently dropping admin_url
+        // and return_url, so the pairing could never come back to this site.
+        $params = array(
+            'source'    => 'wordpress',
+            'site_url'  => home_url(),
+            'site_name' => WP2AI_API::read_site_title('pairing URL'),
+            // Base URL of the WordPress admin, sent for one purpose only: it
+            // lets the app check that return_url points at the same origin as
+            // the one where admin.php is actually reachable. That origin is not
+            // necessarily site_url's — WP_HOME and WP_SITEURL differ whenever
+            // WordPress lives in its own subdirectory, or on a headless setup
+            // where the public front end is served from somewhere else
+            // entirely. site_url stays home_url(): it is the site's public
+            // identity, displayed and stored product-side, which is a different
+            // question from where the admin answers.
+            'admin_url' => admin_url(),
         );
+
+        // An unreadable site title is left out rather than replaced by a
+        // stand-in: the app then falls back to its own display of the site.
+        $params = array_map('rawurlencode', array_filter($params, 'is_string'));
+
+        // return_url keeps its single rawurlencode(), unchanged: the app reads it
+        // through queryParameters and then a second Uri.decodeFull, and that
+        // contract predates this encoding of the other values.
+        $params['return_url'] = rawurlencode($return_url);
+
+        return add_query_arg($params, $pairing_url);
     }
 
     /**

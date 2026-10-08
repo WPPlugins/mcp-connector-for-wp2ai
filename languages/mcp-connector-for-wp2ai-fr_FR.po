@@ -1,0 +1,240 @@
+# French translation of MCP Connector for wp2ai, bundled with the plugin.
+# Loaded only when no French language pack from translate.wordpress.org is
+# installed: WordPress reads wp-content/languages/plugins first.
+# Copyright (C) 2026 webNdev
+# This file is distributed under the same license as the MCP Connector for wp2ai plugin.
+msgid ""
+msgstr ""
+"Project-Id-Version: MCP Connector for wp2ai\n"
+"Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/mcp-connector-for-wp2ai\n"
+"Last-Translator: webNdev <paattal@webndev.io>\n"
+"Language-Team: French\n"
+"Language: fr_FR\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=n > 1;\n"
+"X-Domain: mcp-connector-for-wp2ai\n"
+
+#. Plugin Name of the plugin
+#: mcp-connector-for-wp2ai.php
+msgid "MCP Connector for wp2ai"
+msgstr "MCP Connector for wp2ai"
+
+#. Plugin URI of the plugin
+#: mcp-connector-for-wp2ai.php
+msgid "https://wp2ai.io"
+msgstr "https://wp2ai.io"
+
+#. Description of the plugin
+#: mcp-connector-for-wp2ai.php
+msgid "The WordPress control center for AI. Connect your sites via MCP, track all AI actions, and control what gets published. Works with ChatGPT, Claude, Gemini and any MCP tool."
+msgstr "Le centre de contrôle WordPress pour l’IA. Connectez vos sites via MCP, suivez les actions IA et gardez le contrôle sur ce qui est publié. Compatible avec ChatGPT, Claude, Gemini et tout outil MCP."
+
+#. Author of the plugin
+#: mcp-connector-for-wp2ai.php
+msgid "webNdev"
+msgstr "webNdev"
+
+#. Author URI of the plugin
+#: mcp-connector-for-wp2ai.php
+msgid "https://webndev.io"
+msgstr "https://webndev.io"
+
+#: includes/class-wp2ai-admin.php:127
+#: includes/class-wp2ai-admin.php:128
+#: includes/class-wp2ai-admin.php:435
+msgid "wp2ai"
+msgstr "wp2ai"
+
+#: includes/class-wp2ai-admin.php:238
+msgid "This connection request is invalid or has expired. Please start again from the “Connect my site” button."
+msgstr "Cette demande de connexion n’est pas valide ou a expiré. Recommencez depuis le bouton « Connecter mon site »."
+
+#. translators: %s: error message returned by the wp2ai API.
+#: includes/class-wp2ai-admin.php:262
+#, php-format
+msgid "wp2ai returned an error: %s"
+msgstr "wp2ai a renvoyé une erreur : %s"
+
+#: includes/class-wp2ai-admin.php:270
+msgid "The connection could not be completed because the required data is missing."
+msgstr "La connexion n’a pas pu être finalisée car les données nécessaires sont manquantes."
+
+#: includes/class-wp2ai-admin.php:287
+msgid "You have reached the site limit of your current plan. To connect this site, please <a href=\"https://wp2ai.io/#pricing\" target=\"_blank\" rel=\"noopener\">upgrade to a higher plan</a>."
+msgstr "La limite de sites de votre plan actuel est atteinte. Pour connecter ce site, <a href=\"https://wp2ai.io/fr/#pricing\" target=\"_blank\" rel=\"noopener\">passez à un plan supérieur</a>."
+
+#: includes/class-wp2ai-admin.php:291
+msgid "This site is already connected to another wp2ai account. Please disconnect it from that account first before connecting it here."
+msgstr "Ce site est déjà connecté à un autre compte wp2ai. Veuillez d’abord le déconnecter de ce compte avant de pouvoir le connecter ici."
+
+#: includes/class-wp2ai-admin.php:302
+msgid "wp2ai did not return valid connector credentials."
+msgstr "wp2ai n’a pas renvoyé des identifiants de connecteur valides."
+
+#: includes/class-wp2ai-admin.php:331
+msgid "Your site is now connected to wp2ai."
+msgstr "Votre site est maintenant connecté à wp2ai."
+
+#: includes/class-wp2ai-admin.php:353
+msgid "Your site has been disconnected from wp2ai."
+msgstr "Votre site a été déconnecté de wp2ai."
+
+#: includes/class-wp2ai-admin.php:355
+msgid "Your site has been disconnected. wp2ai could not be reached to end the connection on its side; this will be finalized automatically."
+msgstr "Votre site a été déconnecté. wp2ai n’a pas pu être joint pour mettre fin à la connexion de son côté ; elle sera finalisée automatiquement."
+
+#: includes/class-wp2ai-admin.php:444
+msgid "WordPress control center for the age of AI"
+msgstr "Centre de contrôle WordPress à l’ère de l’IA"
+
+#: includes/class-wp2ai-admin.php:445
+msgid "The WordPress MCP server that protects your sites from AI mistakes."
+msgstr "Le serveur MCP WordPress qui protège vos sites des erreurs de votre IA."
+
+#: includes/class-wp2ai-admin.php:446
+msgid "Connect ChatGPT, Claude, Gemini or any MCP-compatible assistant via MCP: wp2ai checks changes before they go live, audits your content and keeps a history of every action."
+msgstr "Connectez ChatGPT, Claude, Gemini ou tout assistant compatible MCP via MCP : wp2ai vérifie les modifications avant leur mise en ligne, audite vos contenus et conserve l’historique de chaque action."
+
+#: includes/class-wp2ai-admin.php:447
+msgid "Up and running in 2 minutes. No technical setup required."
+msgstr "Opérationnel en 2 minutes. Aucun réglage technique nécessaire."
+
+#: includes/class-wp2ai-admin.php:454
+msgid "Connection"
+msgstr "Connexion"
+
+#: includes/class-wp2ai-admin.php:456
+msgid "Connected"
+msgstr "Connecté"
+
+#: includes/class-wp2ai-admin.php:456
+msgid "Not connected"
+msgstr "Non connecté"
+
+#: includes/class-wp2ai-admin.php:459
+msgid "Your site is linked to wp2ai. Manage all your publications, track AI actions, and control what gets published from the wp2ai dashboard."
+msgstr "Votre site est relié à wp2ai. Gérez vos publications, suivez les actions IA et contrôlez ce qui est publié depuis le tableau de bord wp2ai."
+
+#: includes/class-wp2ai-admin.php:459
+msgid "Connect your site in seconds. Then access wp2ai to track, control, and fix your WordPress content across all your sites."
+msgstr "Connectez votre site en quelques secondes. Accédez ensuite à wp2ai pour suivre, contrôler et corriger vos contenus WordPress sur tous vos sites."
+
+#: includes/class-wp2ai-admin.php:466
+msgid "Connect my site"
+msgstr "Connecter mon site"
+
+#: includes/class-wp2ai-admin.php:472
+msgid "Open wp2ai"
+msgstr "Ouvrir wp2ai"
+
+#: includes/class-wp2ai-admin.php:478
+msgid "Disconnect"
+msgstr "Déconnecter"
+
+#: includes/class-wp2ai-admin.php:488
+msgid "Last full sync"
+msgstr "Dernière synchronisation complète"
+
+#: includes/class-wp2ai-admin.php:490
+msgid "No full sync has finished on this site yet."
+msgstr "Aucune synchronisation complète ne s’est encore terminée sur ce site."
+
+#: includes/class-wp2ai-admin.php:499
+msgid "Completed, with content not synced"
+msgstr "Terminée, avec des contenus non synchronisés"
+
+#: includes/class-wp2ai-admin.php:502
+msgid "Completed"
+msgstr "Terminée"
+
+#: includes/class-wp2ai-admin.php:505
+msgid "Failed"
+msgstr "Échec"
+
+#. translators: 1: date and time the sync finished, 2: number of posts synced, 3: number of posts whose content could not be read
+#: includes/class-wp2ai-admin.php:518
+#, php-format
+msgid "Finished on %1$s — %2$d posts synced, %3$d not synced: their content could not be read."
+msgstr "Terminée le %1$s. %2$d contenus synchronisés, %3$d non synchronisés : leur contenu n’a pas pu être lu."
+
+#. translators: 1: date and time the sync finished, 2: number of posts synced
+#: includes/class-wp2ai-admin.php:526
+#, php-format
+msgid "Finished on %1$s — %2$d posts synced."
+msgstr "Terminée le %1$s. %2$d contenus synchronisés."
+
+#: includes/class-wp2ai-admin.php:541
+msgid "How it works"
+msgstr "Comment ça fonctionne"
+
+#: includes/class-wp2ai-admin.php:544
+msgid "1. One-click connection"
+msgstr "1. Connexion en un clic"
+
+#: includes/class-wp2ai-admin.php:545
+msgid "Click “Connect my site”. A wp2ai page opens to sign in then redirects you back here. No key to copy, no technical setup."
+msgstr "Cliquez sur « Connecter mon site ». Une page wp2ai s’ouvre pour vous identifier puis vous redirige ici. Aucune clé à copier, aucun réglage technique."
+
+#: includes/class-wp2ai-admin.php:548
+msgid "2. Your AI works on your site"
+msgstr "2. Votre IA travaille sur votre site"
+
+#: includes/class-wp2ai-admin.php:549
+msgid "Your AI assistant reads, updates and publishes content on WordPress via MCP. From the Solo plan, any change to published content waits for your approval."
+msgstr "Votre assistant IA lit, met à jour et publie des contenus sur WordPress via MCP. Dès le plan Solo, toute modification d’un contenu publié attend votre accord."
+
+#: includes/class-wp2ai-admin.php:552
+msgid "3. You stay in control"
+msgstr "3. Vous gardez le contrôle"
+
+#: includes/class-wp2ai-admin.php:553
+msgid "From the Solo plan, follow every AI action in the wp2ai dashboard, detect issues, apply corrections and set protection rules per site."
+msgstr "Dès le plan Solo, suivez chaque action de l’IA dans le tableau de bord wp2ai, détectez les problèmes, appliquez les corrections et définissez des règles de protection par site."
+
+#. translators: 1: attempts made so far, 2: maximum attempts.
+#: includes/class-wp2ai-admin.php:579
+#, php-format
+msgid "Your site is disconnected. wp2ai has not yet confirmed that the connection is ended on its side; this is retried automatically (attempt %1$d of %2$d)."
+msgstr "Votre site est déconnecté. wp2ai n’a pas encore confirmé la fin de la connexion de son côté ; une nouvelle tentative est faite automatiquement (tentative %1$d sur %2$d)."
+
+#: includes/class-wp2ai-admin.php:587
+msgid "wp2ai never confirmed that the previous connection of this site was ended. To be sure it is, remove this site from your wp2ai account."
+msgstr "wp2ai n’a jamais confirmé la fin de la précédente connexion de ce site. Par précaution, supprimez ce site de votre compte wp2ai."
+
+#: includes/class-wp2ai-admin.php:877
+msgid "You are not allowed to perform this action."
+msgstr "Vous n’avez pas l’autorisation d’effectuer cette action."
+
+#: includes/class-wp2ai-api.php:170
+msgid "wp2ai API is not configured yet."
+msgstr "L’API wp2ai n’est pas encore configurée."
+
+#: includes/class-wp2ai-api.php:201
+msgid "Unknown API error."
+msgstr "Erreur inconnue de l’API."
+
+#: includes/class-wp2ai-api.php:225
+msgid "Invalid JSON response from wp2ai."
+msgstr "Réponse JSON de wp2ai non valide."
+
+#: includes/class-wp2ai-rest-api.php:8343
+msgid "Every 5 minutes (wp2ai)"
+msgstr "Toutes les 5 minutes (wp2ai)"
+
+#: includes/class-wp2ai-rest-api.php:15096
+msgid "This preview link has expired. Please generate a new one from the wp2ai app."
+msgstr "Ce lien d’aperçu a expiré. Générez-en un nouveau depuis l’application wp2ai."
+
+#: includes/class-wp2ai-rest-api.php:15097
+msgid "Preview Expired"
+msgstr "Aperçu expiré"
+
+#: includes/class-wp2ai-rest-api.php:15113
+msgid "Invalid preview token."
+msgstr "Jeton d’aperçu non valide."
+
+#: includes/class-wp2ai-rest-api.php:15114
+msgid "Access Denied"
+msgstr "Accès refusé"
