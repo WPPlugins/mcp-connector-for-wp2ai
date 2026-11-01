@@ -61,9 +61,11 @@ if (is_array($wp2ai_pending_revocation) && ! empty($wp2ai_pending_revocation['co
 delete_option('wp2ai_connector_options');
 delete_option('wp2ai_sync_walk');
 delete_option('wp2ai_seo_scrape_queue');
+delete_option('wp2ai_seo_scrape_owner');
 delete_option('wp2ai_loopback_fatal');
 delete_option('wp2ai_last_sync_walk');
 delete_option('wp2ai_client_walk_unsent');
+delete_option('wp2ai_site_walk_report');
 // Retry state of work the wp2ai API did not confirm yet: a batch of the SEO
 // scrape, the backoff of published pages whose read failed, refused save_post
 // pushes, event outcomes, post change notifications, post-processing requests
@@ -80,6 +82,7 @@ delete_option('wp2ai_template_changes');
 delete_option('wp2ai_pending_revocation');
 delete_option('wp2ai_revocation_unconfirmed');
 delete_transient('wp2ai_admin_notice');
+delete_transient('wp2ai_sync_cooldown');
 
 // The one-shot hooks can be scheduled when the plugin is removed — a walk in
 // progress owns a step, a finished walk queues a scrape, a post saved under

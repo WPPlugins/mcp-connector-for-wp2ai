@@ -3,9 +3,9 @@
 .wp2ai-wrap .wp2ai-card { background: #fff; border: 1px solid #dcdcde; border-radius: 14px; padding: 24px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
 .wp2ai-wrap .wp2ai-hero { display: flex; gap: 18px; align-items: flex-start; gap: 16px; }
 .wp2ai-wrap .wp2ai-hero-logo { height: 36px; width: auto; flex: 0 0 auto; }
-.wp2ai-wrap .wp2ai-hero-title { margin: 0 0 6px; font-size: 30px; line-height: 1.2; font-weight: 600; }
+.wp2ai-wrap .wp2ai-hero-title { margin: 0 0 6px; font-size: 23px; line-height: 1.2; font-weight: 600; }
 .wp2ai-wrap .wp2ai-muted { color: #50575e; margin: 0; font-size: 14px; line-height: 1.5; }
-.wp2ai-wrap .wp2ai-subheadline { font-size: 16px; margin-bottom: 8px; }
+.wp2ai-wrap .wp2ai-subheadline { font-size: 16px; margin-bottom: 14px; }
 .wp2ai-wrap .wp2ai-microcopy { font-size: 13px; margin-top: 8px; }
 .wp2ai-wrap .wp2ai-status-row { display: flex; justify-content: space-between; gap: 24px; align-items: center; flex-wrap: wrap; }
 .wp2ai-wrap .wp2ai-status-chip { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 10px 14px; font-weight: 700; }
@@ -24,5 +24,4 @@
 @media (max-width: 782px) {
     .wp2ai-wrap .wp2ai-hero { align-items: flex-start; }
     .wp2ai-wrap .wp2ai-hero-logo { height: 28px; }
-    .wp2ai-wrap .wp2ai-hero-title { font-size: 26px; }
 }

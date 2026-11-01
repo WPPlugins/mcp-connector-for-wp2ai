@@ -116,6 +116,17 @@ class WP2AI_API
     }
 
     /**
+     * URL of the endpoint a failed pairing is reported to, from the admin's
+     * browser (WP2AI_Admin::enqueue_pairing_failure_report()).
+     *
+     * @return string
+     */
+    public function pairing_failure_report_url()
+    {
+        return trailingslashit($this->get_base_url()) . 'report_pairing_failure';
+    }
+
+    /**
      * Asks wp2ai to revoke a connector, and waits for its answer.
      *
      * Blocking, 5 s at most: the revocation only counts as done on a 2xx. The

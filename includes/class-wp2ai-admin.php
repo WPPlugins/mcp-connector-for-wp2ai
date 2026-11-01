@@ -33,6 +33,19 @@ class WP2AI_Admin
     const PAIRING_TOKEN_TTL = 900; // 15 minutes
 
     /**
+     * Prefix of the transient holding the report of a failed pairing exchange,
+     * until the plugin page that shows the error sends it from the admin's
+     * browser. The current user's ID is appended, as for the pairing token.
+     */
+    const PAIRING_FAILURE_TRANSIENT_PREFIX = 'wp2ai_pairing_failure_';
+
+    /**
+     * Seconds a failure report waits for the plugin page to be shown: the
+     * redirect that follows the failure loads it straight away.
+     */
+    const PAIRING_FAILURE_TTL = 300;
+
+    /**
      * API client.
      *
      * @var WP2AI_API
@@ -114,6 +127,8 @@ class WP2AI_Admin
             array(),
             WP2AI_CONNECTOR_VERSION
         );
+
+        $this->enqueue_pairing_failure_report();
     }
 
     /**
@@ -295,6 +310,7 @@ class WP2AI_Admin
 
             WP2AI_Storage::set_error($message);
             $this->set_notice('error', $message);
+            $this->queue_pairing_failure_report($this->describe_pairing_failure($response), $state);
             $this->redirect_to_page();
         }
 
@@ -302,6 +318,7 @@ class WP2AI_Admin
             $message = __('wp2ai did not return valid connector credentials.', 'mcp-connector-for-wp2ai');
             WP2AI_Storage::set_error($message);
             $this->set_notice('error', $message);
+            $this->queue_pairing_failure_report(array('category' => 'missing_credentials'), $state);
             $this->redirect_to_page();
         }
 
@@ -429,7 +446,7 @@ class WP2AI_Admin
         $is_connected = ! empty($options['connector_id']);
         $connect_url = $this->build_connect_start_url();
         $dashboard_url = $this->get_dashboard_url();
-        $last_sync = get_option(WP2AI_REST_API::LAST_SYNC_WALK_OPTION);
+        $last_sync = WP2AI_REST_API::last_sync_walk();
         ?>
         <div class="wrap wp2ai-wrap">
             <h1 class="screen-reader-text"><?php echo esc_html__('wp2ai', 'mcp-connector-for-wp2ai'); ?></h1>
@@ -441,10 +458,10 @@ class WP2AI_Admin
                 <div class="wp2ai-card wp2ai-hero">
                     <img class="wp2ai-hero-logo" src="<?php echo esc_url(WP2AI_CONNECTOR_URL . 'assets/wp2ai-logo-name.png'); ?>" alt="wp2ai" />
                     <div>
-                        <div class="wp2ai-hero-title"><?php echo esc_html__('WordPress control center for the age of AI', 'mcp-connector-for-wp2ai'); ?></div>
-                        <p class="wp2ai-muted wp2ai-subheadline"><?php echo esc_html__('The WordPress MCP server that protects your sites from AI mistakes.', 'mcp-connector-for-wp2ai'); ?></p>
-                        <p class="wp2ai-muted"><?php echo esc_html__('Connect ChatGPT, Claude, Gemini or any MCP-compatible assistant via MCP: wp2ai checks changes before they go live, audits your content and keeps a history of every action.', 'mcp-connector-for-wp2ai'); ?></p>
-                        <p class="wp2ai-muted wp2ai-microcopy"><?php echo esc_html__('Up and running in 2 minutes. No technical setup required.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <div class="wp2ai-hero-title"><?php echo esc_html__('Edit, audit and publish safely with your AI', 'mcp-connector-for-wp2ai'); ?></div>
+                        <p class="wp2ai-muted wp2ai-subheadline"><?php echo esc_html__('The WordPress MCP server that protects your sites from AI mistakes. Nothing is published without your approval. Undo anything in one click.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <p class="wp2ai-muted"><?php echo esc_html__('Up to 30 checks on every piece of content: incomplete pages, missing SEO, broken links, poorly structured posts. wp2ai flags, your AI fixes, you approve.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <p class="wp2ai-muted wp2ai-microcopy"><?php echo esc_html__('Works with ChatGPT, Claude, Gemini and any MCP-compatible assistant. Up and running in 2 minutes, no technical setup.', 'mcp-connector-for-wp2ai'); ?></p>
                     </div>
                 </div>
 
@@ -483,7 +500,7 @@ class WP2AI_Admin
                     </div>
                 </div>
 
-                <?php if ($is_connected || is_array($last_sync)) : ?>
+                <?php if ($is_connected) : ?>
                     <div class="wp2ai-card">
                         <h2 style="margin:0 0 10px;"><?php echo esc_html__('Last full sync', 'mcp-connector-for-wp2ai'); ?></h2>
                         <?php if (! is_array($last_sync) || empty($last_sync['finished_at'])) : ?>
@@ -761,6 +778,145 @@ class WP2AI_Admin
         }
 
         return hash_equals($expected, $provided);
+    }
+
+    /**
+     * The facts of a failed pairing exchange, as WP2AI_API::exchange_pairing_code()
+     * returned them: at which stage it failed, and the codes that came with it.
+     * No message: a transport message can name hosts or proxies of the site.
+     *
+     * Categories:
+     * - not_configured: no API base URL, nothing was attempted;
+     * - blocked: WordPress itself did not send the request
+     *   (http_request_not_executed, WP_HTTP_BLOCK_EXTERNAL);
+     * - transport: the request got no HTTP answer (DNS, connection, timeout,
+     *   TLS...), with the WP_Error code and, when cURL gave one, its errno;
+     * - http_status: an answer outside 2xx, with its status and the API's
+     *   error code when the body carried one;
+     * - invalid_response: a 2xx answer that is not JSON.
+     * missing_credentials, a 2xx answer without connector credentials, is
+     * reported by handle_callback() itself.
+     *
+     * @param WP_Error $error What the exchange returned.
+     *
+     * @return array<string, mixed>
+     */
+    private function describe_pairing_failure($error)
+    {
+        $code = (string) $error->get_error_code();
+        $data = $error->get_error_data();
+        $data = is_array($data) ? $data : array();
+
+        if ('wp2ai_not_configured' === $code) {
+            return array('category' => 'not_configured');
+        }
+
+        if ('wp2ai_invalid_response' === $code) {
+            return array('category' => 'invalid_response');
+        }
+
+        if ('wp2ai_api_error' === $code) {
+            $api_error_code = isset($data['api_error_code']) ? (string) $data['api_error_code'] : '';
+            return array(
+                'category'       => 'http_status',
+                'http_status'    => isset($data['status_code']) ? (int) $data['status_code'] : null,
+                'api_error_code' => preg_match('/^[A-Za-z0-9_.-]{1,64}\z/', $api_error_code) ? $api_error_code : null,
+            );
+        }
+
+        // Anything else came from the HTTP API itself: no answer was received.
+        $errno = preg_match('/cURL error (\d+)/', (string) $error->get_error_message(), $matches) ? (int) $matches[1] : null;
+
+        return array(
+            'category'      => 'http_request_not_executed' === $code ? 'blocked' : 'transport',
+            'wp_error_code' => preg_match('/^[A-Za-z0-9_.-]{1,64}\z/', $code) ? $code : null,
+            'curl_errno'    => $errno,
+        );
+    }
+
+    /**
+     * Keeps the report of a failed pairing exchange for the plugin page the
+     * admin is sent back to, which sends it (enqueue_pairing_failure_report()).
+     *
+     * The server cannot be told from here: the likely cause of the failure is
+     * that this server cannot reach wp2ai. The admin's browser can, it has just
+     * come from app.wp2ai.io.
+     *
+     * Only facts and versions, never a secret: the pairing session is named by
+     * its state (a UUID that already travels in the callback URL), never by the
+     * pairing code, which is a credential.
+     *
+     * @param array<string, mixed> $failure What describe_pairing_failure() gave.
+     * @param string               $state   The pairing state of the callback.
+     *
+     * @return void
+     */
+    private function queue_pairing_failure_report(array $failure, $state)
+    {
+        global $wp_version;
+
+        $report = array_merge(
+            array(
+                'state'          => wp_is_uuid($state) ? strtolower($state) : null,
+                'category'       => '',
+                'wp_error_code'  => null,
+                'curl_errno'     => null,
+                'http_status'    => null,
+                'api_error_code' => null,
+            ),
+            $failure,
+            array(
+                'plugin_version' => WP2AI_CONNECTOR_VERSION,
+                'wp_version'     => is_string($wp_version) ? $wp_version : null,
+                'php_version'    => PHP_VERSION,
+            )
+        );
+
+        set_transient(self::PAIRING_FAILURE_TRANSIENT_PREFIX . get_current_user_id(), $report, self::PAIRING_FAILURE_TTL);
+    }
+
+    /**
+     * Sends the pending pairing failure report, once, from the admin's browser
+     * to wp2ai's report_pairing_failure endpoint.
+     *
+     * Fire and forget: a no-cors request with a text/plain body, so it needs
+     * no CORS answer and no preflight, and its outcome is never read. Whatever
+     * happens to it — endpoint not deployed yet, network, a content security
+     * policy — the admin sees the same error message as without it, and
+     * nothing else.
+     *
+     * @return void
+     */
+    private function enqueue_pairing_failure_report()
+    {
+        $key    = self::PAIRING_FAILURE_TRANSIENT_PREFIX . get_current_user_id();
+        $report = get_transient($key);
+
+        if (! is_array($report)) {
+            return;
+        }
+
+        delete_transient($key);
+
+        // No API base URL: there is nowhere to report to.
+        if (! $this->api->is_configured()) {
+            return;
+        }
+
+        $flags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES;
+        $url   = wp_json_encode(esc_url_raw($this->api->pairing_failure_report_url()), $flags);
+        $body  = wp_json_encode((string) wp_json_encode($report), $flags);
+
+        if (false === $url || false === $body) {
+            return;
+        }
+
+        wp_register_script('wp2ai-pairing-report', false, array(), WP2AI_CONNECTOR_VERSION, true);
+        wp_enqueue_script('wp2ai-pairing-report');
+        wp_add_inline_script(
+            'wp2ai-pairing-report',
+            '(function(){try{if(window.fetch){window.fetch(' . $url . ',{method:"POST",mode:"no-cors",credentials:"omit",keepalive:true,body:' . $body . '}).catch(function(){});}}catch(e){}})();'
+        );
     }
 
     /**

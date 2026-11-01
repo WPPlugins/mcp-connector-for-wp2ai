@@ -63,6 +63,13 @@ class WP2AI_REST_API
     const MEDIA_IMAGE_TOKEN_TTL = 3600; // 60 minutes
 
     /**
+     * Maximum contents find_media_usage() keeps per source (featured image,
+     * post_content, Elementor, Bricks): the bound on its queries and on the
+     * GET media/{id}/usage response. The delete_media gate used 50 already.
+     */
+    const MEDIA_USAGE_LIMIT = 50;
+
+    /**
      * Floor, in seconds, for the max-age of a token-authenticated image response.
      *
      * A request served a few seconds before the token's window closes would otherwise
@@ -341,6 +348,18 @@ class WP2AI_REST_API
     const CLIENT_WALK_UNSENT_OPTION = 'wp2ai_client_walk_unsent';
 
     /**
+     * Running record of the page walk being served by /trigger-sync, whoever
+     * drives it (the app, wp2ai-mcp's sync_site, the cron walk): the offset and
+     * limit its next page must have to follow on, the posts read and left out
+     * so far, whether every page so far was served in order (a failed page
+     * counting only once its exact retry has served it), and when its offset-0
+     * page was served. Read back by the last page, which
+     * reports the walk to upsert_wp_posts as sync_walk_end (see
+     * open_site_walk_page()).
+     */
+    const SITE_WALK_REPORT_OPTION = 'wp2ai_site_walk_report';
+
+    /**
      * Posts left out a walk keeps with their cause for its report; beyond,
      * they are only counted. Their causes then fill most of the 4000
      * characters mark_event_done keeps.
@@ -443,6 +462,13 @@ class WP2AI_REST_API
      * spaced by api_retry_delay(): 5, 10, 20 min.
      */
     const SYNC_WALK_API_MAX_RETRIES = 3;
+
+    /**
+     * Refusals in a row of a walk's batch by the plugin's own sync cooldown
+     * (another run started less than SYNC_COOLDOWN_TTL ago) that the walk waits
+     * out, each for the time the cooldown still runs, before ending as failed.
+     */
+    const SYNC_WALK_COOLDOWN_MAX_WAITS = 3;
 
     /**
      * Seconds without progress after which the poll takes an in-progress walk over.
@@ -632,6 +658,15 @@ class WP2AI_REST_API
      * apply-revision). Used by fix_block_json_escapes() to gate the filter.
      */
     private static bool $wp2ai_saving = false;
+
+    /**
+     * Revisions mark_own_write_revision() could not mark as wp2ai's during the
+     * write under way: emptied before the write, read after it
+     * (take_unmarked_write_revisions()).
+     *
+     * @var int[]
+     */
+    private static array $unmarked_write_revisions = array();
 
     /**
      * wp_insert_post_data hook at priority 99.
@@ -1062,6 +1097,26 @@ class WP2AI_REST_API
             )
         );
 
+        // Read-only: the contents that display a media attachment, and how
+        // (featured image, post_content, Elementor data, Bricks data). Same
+        // scan as the delete_media usage gate (find_media_usage()).
+        register_rest_route(
+            self::NAMESPACE,
+            '/media/(?P<media_id>\d+)/usage',
+            array(
+                'methods'             => 'GET',
+                'callback'            => array($this, 'handle_get_media_usage'),
+                'permission_callback' => array($this, 'verify_connector_secret'),
+                'args'                => array(
+                    'media_id' => array(
+                        'required'          => true,
+                        'validate_callback' => function($v) { return is_numeric($v) && (int)$v > 0; },
+                        'sanitize_callback' => 'absint',
+                    ),
+                ),
+            )
+        );
+
         // Proxy: image binary for a media attachment.
         // Serves the raw image file with CORS headers — bypasses Apache/Nginx which
         // serve /wp-content/uploads/* as static files without CORS headers, causing
@@ -1157,8 +1212,10 @@ class WP2AI_REST_API
             )
         );
 
-        // Delete a media attachment permanently (wp_delete_attachment force=true).
-        // The 'force' body param (default false) controls trash vs permanent delete.
+        // Delete a media attachment (wp_delete_attachment). With force=false (the
+        // default) it goes to the trash when the media trash is active
+        // (MEDIA_TRASH, see media_trash_enabled()) and is deleted permanently
+        // otherwise; force=true always deletes permanently.
         // Called by MCP delete_media tool.
         register_rest_route(
             self::NAMESPACE,
@@ -1240,6 +1297,8 @@ class WP2AI_REST_API
         // GET  /blocks/{post_id} — enumerate blocks as an indexed list, builder-aware.
         // POST /blocks/{post_id} — apply an array of operations (replace, insert, delete,
         //                          move, replace_all) to the post content atomically.
+        //                          replace_all: Classic Editor posts and the blank
+        //                          create_draft draft only (is_blank_gutenberg_draft()).
         register_rest_route(
             self::NAMESPACE,
             '/blocks/(?P<post_id>\d+)',
@@ -1326,25 +1385,34 @@ class WP2AI_REST_API
 
         // Supported ops and constraints per builder — shown to the AI in the response
         // so it never has to guess what is allowed on this specific post.
-        $ops_by_builder = array(
-            'gutenberg' => array(
-                'supported_ops'       => array('replace', 'insert_before', 'insert_after', 'delete', 'move', 'replace_all'),
-                'builder_constraints' => array(
-                    'insert_before'  => 'Supported for top-level blocks only (top_level=true). innerBlocks inside columns or groups cannot be used as insertion anchors.',
-                    'insert_after'   => 'Supported for top-level blocks only (top_level=true).',
-                    'move'           => 'Supported for top-level blocks only (top_level=true). Use "from" and "to" IDs.',
-                    'content_format' => 'Content must use Gutenberg block markup (<!-- wp:paragraph --><p>...</p><!-- /wp:paragraph -->). Do NOT generate Elementor or Bricks JSON.',
-                ),
+        // replace_all on a block-editor post: only on the blank create_draft draft.
+        $blank_draft    = ($editor_type === 'gutenberg') && $this->is_blank_gutenberg_draft($post->post_content);
+        $gutenberg_info = array(
+            'supported_ops'       => array('replace', 'insert_before', 'insert_after', 'delete', 'move'),
+            'builder_constraints' => array(
+                'insert_before'  => 'Supported for top-level blocks only (top_level=true). innerBlocks inside columns or groups cannot be used as insertion anchors.',
+                'insert_after'   => 'Supported for top-level blocks only (top_level=true).',
+                'move'           => 'Supported for top-level blocks only (top_level=true). The op takes "from" and "to" IDs.',
+                'content_format' => 'Content uses Gutenberg block markup (<!-- wp:paragraph --><p>...</p><!-- /wp:paragraph -->); Elementor and Bricks JSON is not accepted.',
             ),
+        );
+        if ($blank_draft) {
+            $gutenberg_info['supported_ops'][] = 'replace_all';
+        } else {
+            $gutenberg_info['builder_constraints']['replace_all'] = 'NOT SUPPORTED on this block-editor post. replace_all is accepted on Classic Editor posts and on the blank draft create_draft makes (a single empty paragraph).';
+        }
+
+        $ops_by_builder = array(
+            'gutenberg' => $gutenberg_info,
             'elementor' => array(
                 'supported_ops'       => array('replace', 'delete'),
                 'builder_constraints' => array(
-                    'insert_before'  => 'NOT SUPPORTED for Elementor. Inserting new widgets requires the Elementor editor. Use replace to update existing widget content instead.',
+                    'insert_before'  => 'NOT SUPPORTED for Elementor. Inserting new widgets requires the Elementor editor; replace updates the content of existing widgets.',
                     'insert_after'   => 'NOT SUPPORTED for Elementor. Same reason as insert_before.',
                     'move'           => 'NOT SUPPORTED for Elementor. Widget reordering requires the Elementor editor.',
                     'replace_all'    => 'NOT SUPPORTED for Elementor. The page content lives in _elementor_data, not in post_content.',
                     'replace'        => 'Replaces the text content of a widget (heading title, text-editor HTML, button text). The widget structure and styling are preserved — only the text field changes.',
-                    'content_format' => 'For heading widgets: plain text or inline HTML (<strong>, <em>, <a>). For text-editor widgets: HTML paragraphs. Do NOT pass Gutenberg block markup.',
+                    'content_format' => 'For heading widgets: plain text or inline HTML (<strong>, <em>, <a>). For text-editor widgets: HTML paragraphs. Gutenberg block markup is not accepted.',
                 ),
             ),
             'bricks' => array(
@@ -1354,7 +1422,7 @@ class WP2AI_REST_API
                     'insert_after'   => 'NOT SUPPORTED for Bricks Builder.',
                     'move'           => 'NOT SUPPORTED for Bricks Builder.',
                     'replace_all'    => 'NOT SUPPORTED for Bricks Builder.',
-                    'content_format' => 'Plain text or inline HTML only. Do NOT pass Gutenberg block markup or Elementor JSON.',
+                    'content_format' => 'Plain text or inline HTML only; Gutenberg block markup and Elementor JSON are not accepted.',
                 ),
             ),
             'classic' => array(
@@ -1369,8 +1437,11 @@ class WP2AI_REST_API
         $builder_info = isset($ops_by_builder[$editor_type])
             ? $ops_by_builder[$editor_type]
             : array(
-                'supported_ops'       => array('replace', 'replace_all'),
-                'builder_constraints' => array('note' => "Builder '{$editor_type}' has limited block-level support. Only replace and replace_all are available."),
+                'supported_ops'       => array('replace'),
+                'builder_constraints' => array(
+                    'note'        => "Builder '{$editor_type}' has limited block-level support. Only replace is available.",
+                    'replace_all' => "NOT SUPPORTED for {$editor_type}. replace_all is accepted on Classic Editor posts and on the blank draft create_draft makes.",
+                ),
               );
 
         // Composite Elementor IDs are only explained when the page actually
@@ -1392,8 +1463,8 @@ class WP2AI_REST_API
             if ($has_field_ids) {
                 $builder_info['builder_constraints']['field_ids'] =
                     'Widgets carrying several editable texts expose one entry per field, with a composite ID '
-                    . '"<widget id>::<field>" (e.g. 040aa79::description_text). Pass that ID back verbatim in replace ops — '
-                    . 'it targets that one field and leaves the rest of the widget untouched. Widgets with a single '
+                    . '"<widget id>::<field>" (e.g. 040aa79::description_text). A replace op on exactly that ID '
+                    . 'targets that one field and leaves the rest of the widget untouched. Widgets with a single '
                     . 'editable field keep their bare widget ID.';
             }
 
@@ -1402,8 +1473,8 @@ class WP2AI_REST_API
                     'IDs of the form "<widget id>::<repeater>.<row>.<field>" (e.g. 040aa79::tabs.0.tab_title) address one row '
                     . 'of a repeating list (accordion, tabs, toggle, icon-list). THE ROW INDEX IS POSITIONAL, exactly like gb-N: '
                     . 'it is only valid for the current state of the post, and any write that adds or removes rows invalidates '
-                    . 'every row index on that widget. Compose all ops for a given post in a single edit_blocks batch, and '
-                    . 'call GET /blocks again before any further edit.';
+                    . 'every row index on that widget. One edit_blocks batch holding all the ops of a post keeps them valid; '
+                    . 'after a write, GET /blocks returns the current IDs.';
             }
         }
 
@@ -1420,7 +1491,7 @@ class WP2AI_REST_API
         ) {
             $residual_content_warning =
                 "post_content is non-empty but this page is managed by {$editor_type}. " .
-                "The content in post_content is residual (not rendered on the front-end) and must NOT be edited or analysed. " .
+                "The content in post_content is residual: it is not rendered on the front-end, and editing or analysing it changes nothing visitors see. " .
                 "All editable content has been loaded from the builder's meta and is reflected in the blocks array above.";
         }
 
@@ -1487,7 +1558,7 @@ class WP2AI_REST_API
             $message .= "What visitors see at this page's URL comes from the Elementor archive template {$source_id}"
                       . ($title !== '' ? " (\"{$title}\")" : '')
                       . ", which is also what wp2ai analyses for this page. Editing the blocks above has no visible effect: "
-                      . "call get_blocks and edit_blocks with wp_post_id {$source_id} to change the displayed content — "
+                      . "the displayed content is edited through get_blocks and edit_blocks with wp_post_id {$source_id} — "
                       . 'a template edit applies everywhere that template is used.';
         } else {
             $message .= "Editing them has no visible effect: the listing is rendered by the theme's archive template.";
@@ -1507,7 +1578,10 @@ class WP2AI_REST_API
      *   insert_after  — insert new content after the block identified by 'id'
      *   delete        — remove the block identified by 'id'
      *   move          — move the block 'from' to just before the block 'to'
-     *   replace_all   — replace the entire post content (Gutenberg / Classic only)
+     *   replace_all   — replace the entire post content: Classic Editor posts, and the
+     *                   blank draft handle_create_draft() writes on a block-editor site
+     *                   (is_blank_gutenberg_draft()). Refused on any other post with
+     *                   replace_all_not_supported_on_gutenberg / replace_all_not_supported.
      *
      * Builder constraints are enforced and returned as op-level errors — the
      * response always includes per-op results so the AI knows exactly what worked.
@@ -1539,7 +1613,7 @@ class WP2AI_REST_API
         $ops  = isset($body['ops']) && is_array($body['ops']) ? $body['ops'] : array();
 
         if (empty($ops)) {
-            return $this->error_response('missing_ops', 'ops array is required and must not be empty.', 400);
+            return $this->error_response('missing_ops', 'ops array is missing or empty.', 400);
         }
 
         $editor_type = $this->detect_builder($post_id, $post->post_content);
@@ -1603,7 +1677,7 @@ class WP2AI_REST_API
 
             foreach ($ops as $i => $op_raw) {
                 if (!is_array($op_raw)) {
-                    $failed[] = array('index' => $i, 'reason' => 'Each op must be an object.');
+                    $failed[] = array('index' => $i, 'code' => 'invalid_op', 'reason' => 'This op is not an object.');
                     continue;
                 }
 
@@ -1617,22 +1691,22 @@ class WP2AI_REST_API
 
                     // ── replace ──────────────────────────────────────────────
                     case 'replace':
-                        if (empty($id)) { $failed[] = array('op' => $op, 'reason' => '"id" is required for replace.'); break; }
+                        if (empty($id)) { $failed[] = array('op' => $op, 'code' => 'missing_id', 'reason' => '"id" is required for replace.'); break; }
 
                         $result = $this->gb_path_replace($gb_blocks, $gb_path_map, $id, $content);
                         if ($result['success']) {
                             $applied[] = array('op' => 'replace', 'id' => $id);
                             $dirty = true;
                         } else {
-                            $failed[] = array('op' => 'replace', 'id' => $id, 'reason' => $result['reason']);
+                            $failed[] = $this->blocks_failure('replace', $id, $result);
                         }
                         break;
 
                     // ── insert_before / insert_after ─────────────────────────
                     case 'insert_before':
                     case 'insert_after':
-                        if (empty($id))      { $failed[] = array('op' => $op, 'reason' => '"id" is required.');      break; }
-                        if (empty($content)) { $failed[] = array('op' => $op, 'reason' => '"content" is required.'); break; }
+                        if (empty($id))      { $failed[] = array('op' => $op, 'code' => 'missing_id', 'reason' => '"id" is required.');      break; }
+                        if (empty($content)) { $failed[] = array('op' => $op, 'code' => 'missing_content', 'reason' => '"content" is required.'); break; }
 
                         $before = ($op === 'insert_before');
                         $result = $this->gb_path_insert($gb_blocks, $gb_path_map, $id, $content, $before);
@@ -1640,17 +1714,17 @@ class WP2AI_REST_API
                             $applied[] = array('op' => $op, 'id' => $id);
                             $dirty = true;
                         } else {
-                            $failed[] = array('op' => $op, 'id' => $id, 'reason' => $result['reason']);
+                            $failed[] = array('op' => $op, 'id' => $id, 'code' => isset($result['code']) ? $result['code'] : 'op_failed', 'reason' => $result['reason']);
                         }
                         break;
 
                     // ── delete ───────────────────────────────────────────────
                     case 'delete':
-                        if (empty($id)) { $failed[] = array('op' => $op, 'reason' => '"id" is required for delete.'); break; }
+                        if (empty($id)) { $failed[] = array('op' => $op, 'code' => 'missing_id', 'reason' => '"id" is required for delete.'); break; }
 
                         $entry = $this->gb_path_resolve($gb_path_map, $id);
                         if ($entry === null) {
-                            $failed[] = array('op' => 'delete', 'id' => $id, 'reason' => "Block '{$id}' not found. Re-call GET /blocks to get the current block list.");
+                            $failed[] = array('op' => 'delete', 'id' => $id, 'code' => 'block_not_found', 'reason' => "Block '{$id}' not found. GET /blocks returns the current block list.");
                             break;
                         }
                         // Defer deletion — local_idx/parent_path resolved at apply
@@ -1660,20 +1734,27 @@ class WP2AI_REST_API
 
                     // ── move ─────────────────────────────────────────────────
                     case 'move':
-                        if (empty($from) || empty($to)) { $failed[] = array('op' => $op, 'reason' => '"from" and "to" are required for move.'); break; }
+                        if (empty($from) || empty($to)) { $failed[] = array('op' => $op, 'code' => 'missing_move_ids', 'reason' => '"from" and "to" are required for move.'); break; }
 
                         $result = $this->gb_path_move($gb_blocks, $gb_path_map, $from, $to);
                         if ($result['success']) {
                             $applied[] = array('op' => 'move', 'from' => $from, 'to' => $to);
                             $dirty = true;
                         } else {
-                            $failed[] = array('op' => 'move', 'from' => $from, 'to' => $to, 'reason' => $result['reason']);
+                            $failed[] = array('op' => 'move', 'from' => $from, 'to' => $to, 'code' => isset($result['code']) ? $result['code'] : 'op_failed', 'reason' => $result['reason']);
                         }
                         break;
 
                     // ── replace_all ──────────────────────────────────────────
+                    // Only on the blank draft handle_create_draft() writes, as
+                    // the block tree stands at this op: on any other block-editor
+                    // post it would discard every existing block at once.
                     case 'replace_all':
-                        if (empty($content)) { $failed[] = array('op' => $op, 'reason' => '"content" is required for replace_all.'); break; }
+                        if (empty($content)) { $failed[] = array('op' => $op, 'code' => 'missing_content', 'reason' => '"content" is required for replace_all.'); break; }
+                        if (!$this->is_blank_gutenberg_draft(serialize_blocks($gb_blocks))) {
+                            $failed[] = $this->replace_all_refusal('gutenberg');
+                            break;
+                        }
 
                         $gb_blocks   = parse_blocks($this->kses_written_content($content));
                         $gb_path_map = array();
@@ -1684,7 +1765,8 @@ class WP2AI_REST_API
                         break;
 
                     default:
-                        $failed[] = array('op' => $op ?: '(empty)', 'reason' => "Unknown op '{$op}'. Supported: replace, insert_before, insert_after, delete, move, replace_all.");
+                        $failed[] = array('op' => $op ?: '(empty)', 'code' => 'unknown_op', 'reason' => "Unknown op '{$op}'. Supported: replace, insert_before, insert_after, delete, move"
+                            . ($this->is_blank_gutenberg_draft(serialize_blocks($gb_blocks)) ? ', replace_all.' : '. replace_all is accepted on Classic Editor posts and on the blank draft create_draft makes.'));
                 }
             }
 
@@ -1702,7 +1784,7 @@ class WP2AI_REST_API
                 foreach ($pending_deletes as $del) {
                     $r_entry = $this->gb_path_resolve($gb_path_map, $del['original_id']);
                     if ($r_entry === null) {
-                        $failed[] = array('op' => 'delete', 'id' => $del['original_id'], 'reason' => "Block '{$del['original_id']}' could not be located for deletion — it may have been removed by a preceding op in this batch.");
+                        $failed[] = array('op' => 'delete', 'id' => $del['original_id'], 'code' => 'block_not_found', 'reason' => "Block '{$del['original_id']}' could not be located for deletion — it may have been removed by a preceding op in this batch.");
                         continue;
                     }
                     $resolved_deletes[] = array(
@@ -1723,7 +1805,7 @@ class WP2AI_REST_API
                         $applied[] = array('op' => 'delete', 'id' => $del['original_id']);
                         $dirty = true;
                     } else {
-                        $failed[] = array('op' => 'delete', 'id' => $del['original_id'], 'reason' => "Block '{$del['original_id']}' could not be deleted — index out of range after prior ops.");
+                        $failed[] = array('op' => 'delete', 'id' => $del['original_id'], 'code' => 'block_not_found', 'reason' => "Block '{$del['original_id']}' could not be deleted — index out of range after prior ops.");
                     }
                     unset($parent);
                 }
@@ -1743,7 +1825,7 @@ class WP2AI_REST_API
 
         foreach ($ops as $i => $op_raw) {
             if (!is_array($op_raw)) {
-                $failed[] = array('index' => $i, 'reason' => 'Each op must be an object.');
+                $failed[] = array('index' => $i, 'code' => 'invalid_op', 'reason' => 'This op is not an object.');
                 continue;
             }
 
@@ -1757,7 +1839,7 @@ class WP2AI_REST_API
 
                 // ── replace ──────────────────────────────────────────────────
                 case 'replace':
-                    if (empty($id)) { $failed[] = array('op' => $op, 'reason' => '"id" is required for replace.'); break; }
+                    if (empty($id)) { $failed[] = array('op' => $op, 'code' => 'missing_id', 'reason' => '"id" is required for replace.'); break; }
 
                     $result = $this->blocks_op_replace($editor_type, $post_content, $elementor_data, $bricks_data, $id, $content);
                     if ($result['success']) {
@@ -1765,15 +1847,15 @@ class WP2AI_REST_API
                         $applied[] = array('op' => 'replace', 'id' => $id);
                         $dirty = true;
                     } else {
-                        $failed[] = array('op' => 'replace', 'id' => $id, 'reason' => $result['reason']);
+                        $failed[] = $this->blocks_failure('replace', $id, $result);
                     }
                     break;
 
                 // ── insert_before / insert_after ─────────────────────────────
                 case 'insert_before':
                 case 'insert_after':
-                    if (empty($id)) { $failed[] = array('op' => $op, 'reason' => '"id" is required.'); break; }
-                    if (empty($content)) { $failed[] = array('op' => $op, 'reason' => '"content" is required.'); break; }
+                    if (empty($id)) { $failed[] = array('op' => $op, 'code' => 'missing_id', 'reason' => '"id" is required.'); break; }
+                    if (empty($content)) { $failed[] = array('op' => $op, 'code' => 'missing_content', 'reason' => '"content" is required.'); break; }
 
                     $before = ($op === 'insert_before');
                     $result = $this->blocks_op_insert($editor_type, $post_content, $id, $content, $before);
@@ -1782,13 +1864,13 @@ class WP2AI_REST_API
                         $applied[] = array('op' => $op, 'id' => $id);
                         $dirty = true;
                     } else {
-                        $failed[] = array('op' => $op, 'id' => $id, 'reason' => $result['reason']);
+                        $failed[] = array('op' => $op, 'id' => $id, 'code' => isset($result['code']) ? $result['code'] : 'op_failed', 'reason' => $result['reason']);
                     }
                     break;
 
                 // ── delete ───────────────────────────────────────────────────
                 case 'delete':
-                    if (empty($id)) { $failed[] = array('op' => $op, 'reason' => '"id" is required for delete.'); break; }
+                    if (empty($id)) { $failed[] = array('op' => $op, 'code' => 'missing_id', 'reason' => '"id" is required for delete.'); break; }
 
                     $result = $this->blocks_op_delete($editor_type, $post_content, $elementor_data, $bricks_data, $id);
                     if ($result['success']) {
@@ -1796,13 +1878,13 @@ class WP2AI_REST_API
                         $applied[] = array('op' => 'delete', 'id' => $id);
                         $dirty = true;
                     } else {
-                        $failed[] = array('op' => 'delete', 'id' => $id, 'reason' => $result['reason']);
+                        $failed[] = array('op' => 'delete', 'id' => $id, 'code' => isset($result['code']) ? $result['code'] : 'op_failed', 'reason' => $result['reason']);
                     }
                     break;
 
                 // ── move ─────────────────────────────────────────────────────
                 case 'move':
-                    if (empty($from) || empty($to)) { $failed[] = array('op' => $op, 'reason' => '"from" and "to" are required for move.'); break; }
+                    if (empty($from) || empty($to)) { $failed[] = array('op' => $op, 'code' => 'missing_move_ids', 'reason' => '"from" and "to" are required for move.'); break; }
 
                     $result = $this->blocks_op_move($editor_type, $post_content, $from, $to);
                     if ($result['success']) {
@@ -1810,19 +1892,27 @@ class WP2AI_REST_API
                         $applied[] = array('op' => 'move', 'from' => $from, 'to' => $to);
                         $dirty = true;
                     } else {
-                        $failed[] = array('op' => 'move', 'from' => $from, 'to' => $to, 'reason' => $result['reason']);
+                        $failed[] = array('op' => 'move', 'from' => $from, 'to' => $to, 'code' => isset($result['code']) ? $result['code'] : 'op_failed', 'reason' => $result['reason']);
                     }
                     break;
 
                 // ── replace_all ──────────────────────────────────────────────
                 case 'replace_all':
-                    if (empty($content)) { $failed[] = array('op' => $op, 'reason' => '"content" is required for replace_all.'); break; }
+                    if (empty($content)) { $failed[] = array('op' => $op, 'code' => 'missing_content', 'reason' => '"content" is required for replace_all.'); break; }
 
                     if ($editor_type === 'elementor' || $editor_type === 'bricks') {
                         $failed[] = array(
                             'op'     => 'replace_all',
-                            'reason' => "replace_all is not supported for {$editor_type}. The page content lives in the builder's meta, not in post_content. Use replace ops targeting individual block IDs instead.",
+                            'code'   => 'replace_all_not_supported',
+                            'reason' => "replace_all is not supported for {$editor_type}. The page content lives in the builder's meta, not in post_content. replace ops on individual block IDs edit it.",
                         );
+                        break;
+                    }
+                    // Classic Editor only. A block-editor post reaches this branch
+                    // only without parse_blocks, which leaves its blank draft
+                    // unrecognisable: refused too.
+                    if ($editor_type !== 'classic') {
+                        $failed[] = $this->replace_all_refusal($editor_type);
                         break;
                     }
 
@@ -1832,7 +1922,8 @@ class WP2AI_REST_API
                     break;
 
                 default:
-                    $failed[] = array('op' => $op ?: '(empty)', 'reason' => "Unknown op '{$op}'. Supported: replace, insert_before, insert_after, delete, move, replace_all.");
+                    $failed[] = array('op' => $op ?: '(empty)', 'code' => 'unknown_op', 'reason' => "Unknown op '{$op}'. Supported: replace, insert_before, insert_after, delete, move"
+                        . ($editor_type === 'classic' ? ', replace_all.' : '.'));
             }
         }
         } // end non-Gutenberg path
@@ -1889,6 +1980,8 @@ class WP2AI_REST_API
                 // Persist builder metas on the revision.
                 // _wp_put_post_revision() only captures post_title and post_content —
                 // custom metas must be saved manually for Elementor and Bricks previews.
+                // Each one that does not land is reported in not_written.
+                $not_written = array();
                 if ($editor_type === 'elementor' && is_array($elementor_data)) {
                     // JSON_UNESCAPED_UNICODE preserves UTF-8 chars (é,è,ê…) instead of
                     // encoding them as \uXXXX. Without it, wp's DB layer strips the
@@ -1896,13 +1989,15 @@ class WP2AI_REST_API
                     // wp_slash() mirrors Elementor's own storage convention.
                     $el_json = wp_json_encode($elementor_data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                     if ($el_json !== false) {
-                        update_metadata('post', $revision_id, '_elementor_data', wp_slash($el_json));
+                        $this->put_revision_meta($revision_id, '_elementor_data', $el_json, $not_written);
+                    } else {
+                        $not_written[] = array('meta' => '_elementor_data', 'code' => 'elementor_data_invalid');
                     }
                 } else {
                     // Snapshot current live Elementor data for accurate preview rendering.
                     $current_el = get_post_meta($post_id, '_elementor_data', true);
                     if (!empty($current_el)) {
-                        update_metadata('post', $revision_id, '_elementor_data', wp_slash($current_el));
+                        $this->put_revision_meta($revision_id, '_elementor_data', $current_el, $not_written);
                     }
                 }
 
@@ -1917,7 +2012,7 @@ class WP2AI_REST_API
                 } else {
                     $current_bricks = get_post_meta($post_id, '_bricks_page_content_2', true);
                     if (!empty($current_bricks)) {
-                        update_metadata('post', $revision_id, '_bricks_page_content_2', wp_slash($current_bricks));
+                        $this->put_revision_meta($revision_id, '_bricks_page_content_2', $current_bricks, $not_written);
                     }
                 }
 
@@ -1926,12 +2021,15 @@ class WP2AI_REST_API
                 $changed_keys = array('content');
                 if ($editor_type === 'elementor') $changed_keys = array('elementor_data');
                 if ($editor_type === 'bricks')    $changed_keys = array('bricks_data');
-                update_metadata('post', $revision_id, '_wp2ai_fields_changed', implode(',', $changed_keys));
+                $fields_raw = implode(',', $changed_keys);
+                $this->note_revision_meta(update_metadata('post', $revision_id, '_wp2ai_fields_changed', $fields_raw), $revision_id, '_wp2ai_fields_changed', wp_unslash($fields_raw), $not_written);
 
                 // Fingerprint the live state the ops were computed against. Nothing
                 // in this branch writes to the live post, so it still holds the base
                 // state. handle_apply_revision() compares it before writing.
-                $this->store_revision_base_fingerprint($revision_id, $post_id, $changed_keys);
+                if (!$this->store_revision_base_fingerprint($revision_id, $post_id, $changed_keys)) {
+                    $not_written[] = array('meta' => '_wp2ai_base_fingerprint', 'code' => 'revision_meta_not_written');
+                }
 
                 // projected_content_raw — the full patched Gutenberg HTML after applying
                 // all ops, returned so the MCP can pass it to EF dry_run simulation.
@@ -1943,12 +2041,19 @@ class WP2AI_REST_API
                     'editor_type'    => $editor_type,
                     'applied'        => $applied,
                     'failed'         => $failed,
+                    'code'           => empty($failed) ? null : 'ops_failed',
                     'persisted'      => false,
                     'wp_revision_id' => (int) $revision_id,
                     // fields_changed — see handle_create_revision(): the exact set
                     // persisted in _wp2ai_fields_changed and replayed on apply.
                     'fields_changed' => $changed_keys,
                 );
+                // The revision exists but lacks what its preview or apply reads.
+                if (!empty($not_written)) {
+                    $edit_blocks_response['success']     = false;
+                    $edit_blocks_response['code']        = 'revision_incomplete';
+                    $edit_blocks_response['not_written'] = $not_written;
+                }
                 if ($editor_type !== 'elementor' && $editor_type !== 'bricks') {
                     $edit_blocks_response['projected_content_raw'] = $post_content;
                 } else {
@@ -1978,8 +2083,10 @@ class WP2AI_REST_API
 
             // Capture the pre-action state as a WP revision so the MCP can store a
             // revision_id in action_logs and offer rollback via wp_restore_post_revision().
-            $rollback_revision_id = $this->save_rollback_revision($post_id);
+            $rollback_not_written = array();
+            $rollback_revision_id = $this->save_rollback_revision($post_id, $rollback_not_written);
 
+            self::$unmarked_write_revisions = array();
             self::$wp2ai_saving = true;
             add_filter('wp_insert_post_data', array('WP2AI_REST_API', 'fix_block_json_escapes'), 99);
             kses_remove_filters();
@@ -1993,6 +2100,7 @@ class WP2AI_REST_API
             kses_init_filters();
             remove_filter('wp_insert_post_data', array('WP2AI_REST_API', 'fix_block_json_escapes'), 99);
             self::$wp2ai_saving = false;
+            $this->take_unmarked_write_revisions($rollback_not_written);
 
             // Persist builder meta
             if ($editor_type === 'elementor' && is_array($elementor_data)) {
@@ -2039,18 +2147,27 @@ class WP2AI_REST_API
             }
         }
 
-        return new WP_REST_Response($this->with_removed_elements(array(
+        $direct_response = array(
             'success'        => count($applied) > 0 && count($failed) === 0,
             'post_id'        => $post_id,
             'editor_type'    => $editor_type,
             'applied'        => $applied,
             'failed'         => $failed,
+            'code'           => empty($failed) ? null : 'ops_failed',
             'persisted'      => $dirty,
             // Revision ID of the pre-action state — present only for direct-write
             // paths (create_revision=false). The MCP stores this in action_logs
             // so the action can be rolled back via wp_restore_post_revision().
             'wp_revision_id' => $rollback_revision_id ?? null,
-        )), 200);
+        );
+        // The write is made, but its undo will not put back what the
+        // rollback revision lacks, or will be refused for want of a mark.
+        if (!empty($rollback_not_written)) {
+            $direct_response['success']     = false;
+            $direct_response['code']        = 'rollback_state_not_written';
+            $direct_response['not_written'] = $rollback_not_written;
+        }
+        return new WP_REST_Response($this->with_removed_elements($direct_response), 200);
     }
 
     /**
@@ -2064,16 +2181,23 @@ class WP2AI_REST_API
      * since restoring a revision that differs would lose work. When it does
      * differ, a new revision is forced, as Bricks does for its own saves.
      *
-     * @param int $post_id Post ID.
+     * The state stored with it (store_rollback_state()) and the mark of a
+     * revision it creates (mark_rollback_point()) that do not land are
+     * recorded in $not_written as {meta, code}: the revision is kept, but its
+     * undo will not put back the SEO and Bricks state, or the undo of an
+     * earlier action will be refused.
+     *
+     * @param int   $post_id     Post ID.
+     * @param array $not_written Receives the undo state not stored.
      * @return int|null Revision ID, or null when revisions are disabled for the post.
      */
-    private function save_rollback_revision($post_id)
+    private function save_rollback_revision($post_id, array &$not_written = array())
     {
         $state       = $this->rollback_state($post_id);
         $revision_id = wp_save_post_revision($post_id);
         if (!is_wp_error($revision_id) && $revision_id) {
-            $this->store_rollback_state((int) $revision_id, $state);
-            $this->mark_rollback_point((int) $revision_id);
+            $this->store_rollback_state((int) $revision_id, $state, $not_written);
+            $this->mark_rollback_point((int) $revision_id, $not_written);
             return (int) $revision_id;
         }
 
@@ -2093,7 +2217,7 @@ class WP2AI_REST_API
         if ($latest && $this->revision_matches_post($latest, $post)) {
             $stored = get_metadata('post', (int) $latest->ID, self::ROLLBACK_STATE_META, true);
             if (!is_array($stored) || $stored === $state) {
-                $this->store_rollback_state((int) $latest->ID, $state);
+                $this->store_rollback_state((int) $latest->ID, $state, $not_written);
                 return (int) $latest->ID;
             }
         }
@@ -2107,8 +2231,8 @@ class WP2AI_REST_API
         if (is_wp_error($revision_id) || !$revision_id) {
             return null;
         }
-        $this->store_rollback_state((int) $revision_id, $state);
-        $this->mark_rollback_point((int) $revision_id);
+        $this->store_rollback_state((int) $revision_id, $state, $not_written);
+        $this->mark_rollback_point((int) $revision_id, $not_written);
         return (int) $revision_id;
     }
 
@@ -2117,14 +2241,16 @@ class WP2AI_REST_API
      * post as it was just before a wp2ai write, never an edit. The undo guard
      * counts it as wp2ai's, so a later wp2ai write does not block the undo of
      * an earlier one. A revision it reuses is not marked: it may be the one a
-     * person's edit created.
+     * person's edit created. A mark that did not land is recorded in
+     * $not_written: the guard would take the revision for a human edit.
      *
-     * @param int $revision_id Revision just created.
+     * @param int   $revision_id Revision just created.
+     * @param array $not_written Receives {meta, code}.
      * @return void
      */
-    private function mark_rollback_point($revision_id)
+    private function mark_rollback_point($revision_id, array &$not_written = array())
     {
-        update_metadata('post', (int) $revision_id, '_wp2ai_rollback_point', '1');
+        $this->note_revision_meta(update_metadata('post', (int) $revision_id, '_wp2ai_rollback_point', '1'), (int) $revision_id, '_wp2ai_rollback_point', '1', $not_written);
     }
 
     /**
@@ -2192,15 +2318,127 @@ class WP2AI_REST_API
 
     /**
      * Stores rollback_state() on the rollback revision, slashed as
-     * update_metadata() unslashes it.
+     * update_metadata() unslashes it, and records it in $not_written when it
+     * did not land.
      *
      * @param int   $revision_id Rollback revision.
      * @param array $state       rollback_state().
+     * @param array $not_written Receives {meta, code}.
      * @return void
      */
-    private function store_rollback_state($revision_id, array $state)
+    private function store_rollback_state($revision_id, array $state, array &$not_written = array())
     {
-        update_metadata('post', (int) $revision_id, self::ROLLBACK_STATE_META, wp_slash($state));
+        $this->put_revision_meta((int) $revision_id, self::ROLLBACK_STATE_META, $state, $not_written);
+    }
+
+    /**
+     * Whether a meta write left the value it was given. update_metadata()
+     * returns false both when the write failed and when the value stored was
+     * already that one: the second is told apart by reading the value back,
+     * so an unchanged value never counts as a failure.
+     *
+     * @param mixed  $result    What update_metadata() or update_post_meta() returned.
+     * @param string $meta_type Meta type ('post').
+     * @param int    $object_id Object ID.
+     * @param string $key       Meta key.
+     * @param mixed  $expected  The value meant to be stored, unslashed.
+     * @return bool
+     */
+    private function meta_write_landed($result, $meta_type, $object_id, $key, $expected)
+    {
+        if (false !== $result) {
+            return true;
+        }
+        if (!metadata_exists($meta_type, (int) $object_id, $key)) {
+            return false;
+        }
+        $stored = get_metadata($meta_type, (int) $object_id, $key, true);
+        if (is_scalar($expected)) {
+            return is_scalar($stored) && (string) $stored === (string) $expected;
+        }
+        return maybe_serialize($stored) === maybe_serialize($expected);
+    }
+
+    /**
+     * Whether a post now holds exactly the terms it was given. WordPress does
+     * not report a relationship it failed to insert or delete:
+     * wp_set_object_terms() returns the term IDs either way, so the terms are
+     * read back. IDs that are not terms of the taxonomy are skipped, as
+     * WordPress skips them; an empty category list leaves the default
+     * category or none.
+     *
+     * @param int    $post_id  Post.
+     * @param string $taxonomy Taxonomy slug.
+     * @param int[]  $term_ids Term IDs written.
+     * @return bool
+     */
+    private function terms_landed($post_id, $taxonomy, array $term_ids)
+    {
+        $expected = array();
+        foreach ($term_ids as $id) {
+            if ((int) $id > 0 && term_exists((int) $id, $taxonomy)) {
+                $expected[] = (int) $id;
+            }
+        }
+        $expected = array_values(array_unique($expected));
+        sort($expected);
+        $now = $this->object_term_ids($post_id, $taxonomy);
+        if (null === $now) {
+            return false;
+        }
+        if (empty($expected) && 'category' === $taxonomy) {
+            return array() === array_diff($now, array((int) get_option('default_category')));
+        }
+        return $now === $expected;
+    }
+
+    /**
+     * Whether a meta delete left the key absent. delete_metadata() returns
+     * false both when the delete failed and when there was nothing to delete.
+     *
+     * @param mixed  $result    What delete_metadata() or delete_post_meta() returned.
+     * @param string $meta_type Meta type ('post').
+     * @param int    $object_id Object ID.
+     * @param string $key       Meta key.
+     * @return bool
+     */
+    private function meta_delete_landed($result, $meta_type, $object_id, $key)
+    {
+        return false !== $result || !metadata_exists($meta_type, (int) $object_id, $key);
+    }
+
+    /**
+     * Records in $not_written a revision meta write that did not leave its
+     * value (meta_write_landed()).
+     *
+     * @param mixed  $result      What update_metadata() returned.
+     * @param int    $revision_id Revision.
+     * @param string $key         Meta key.
+     * @param mixed  $expected    The value meant to be stored, unslashed.
+     * @param array  $not_written Receives {meta, code}.
+     * @return void
+     */
+    private function note_revision_meta($result, $revision_id, $key, $expected, array &$not_written)
+    {
+        if (!$this->meta_write_landed($result, 'post', $revision_id, $key, $expected)) {
+            $not_written[] = array('meta' => $key, 'code' => 'revision_meta_not_written');
+        }
+    }
+
+    /**
+     * Writes a revision meta the way every revision write does — the value
+     * wp_slash()ed, as update_metadata() unslashes it — and records it in
+     * $not_written when it did not land.
+     *
+     * @param int    $revision_id Revision.
+     * @param string $key         Meta key.
+     * @param mixed  $value       Value, unslashed.
+     * @param array  $not_written Receives {meta, code}.
+     * @return void
+     */
+    private function put_revision_meta($revision_id, $key, $value, array &$not_written)
+    {
+        $this->note_revision_meta(update_metadata('post', $revision_id, $key, wp_slash($value)), $revision_id, $key, $value, $not_written);
     }
 
     /**
@@ -2217,16 +2455,21 @@ class WP2AI_REST_API
      * value was kept only for SEO plugins no longer active. Empty when every
      * SEO value was given back.
      *
+     * A meta or Bricks area that could not be put back is reported in
+     * $not_restored as {meta, code}, never counted among the keys put back.
+     *
      * @param int   $post_id          Post.
      * @param int   $revision_id      Rollback revision.
      * @param array $seo_not_restored Set to the SEO fields not given back.
      * @param array $seo_restored     Set to the SEO fields given back.
+     * @param array $not_restored     Set to the metas not put back.
      * @return string[] The meta keys put back.
      */
-    private function restore_rollback_state($post_id, $revision_id, &$seo_not_restored = array(), &$seo_restored = array())
+    private function restore_rollback_state($post_id, $revision_id, &$seo_not_restored = array(), &$seo_restored = array(), &$not_restored = array())
     {
         $seo_not_restored = array();
         $seo_restored     = array();
+        $not_restored     = array();
         $state = get_metadata('post', (int) $revision_id, self::ROLLBACK_STATE_META, true);
         if (!is_array($state)) {
             return array();
@@ -2267,15 +2510,20 @@ class WP2AI_REST_API
                 continue;
             }
             if (null === $value) {
-                delete_post_meta((int) $post_id, $key);
+                if (!$this->meta_delete_landed(delete_post_meta((int) $post_id, $key), 'post', $post_id, $key)) {
+                    $not_restored[] = array('meta' => (string) $key, 'code' => 'meta_not_deleted');
+                    continue;
+                }
             } elseif (isset($areas[$key]) && is_array($value)) {
                 if ('stored' !== $this->put_bricks_elements((int) $post_id, $value, $areas[$key])) {
                     // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
                     error_log(sprintf('wp2ai: undo of post %d — Bricks %s could not be put back as it was.', (int) $post_id, $areas[$key]));
+                    $not_restored[] = array('meta' => (string) $key, 'code' => 'bricks_not_restored');
                     continue;
                 }
-            } else {
-                update_post_meta((int) $post_id, $key, wp_slash($value));
+            } elseif (!$this->meta_write_landed(update_post_meta((int) $post_id, $key, wp_slash($value)), 'post', $post_id, $key, $value)) {
+                $not_restored[] = array('meta' => (string) $key, 'code' => 'meta_not_restored');
+                continue;
             }
             $restored[] = $key;
         }
@@ -2399,6 +2647,8 @@ class WP2AI_REST_API
     /**
      * Marks the revision WordPress creates while wp2ai itself writes a post
      * ($wp2ai_saving): the rollback guard tells it apart from a human edit.
+     * A mark that did not land is kept in $unmarked_write_revisions for the
+     * write to report it.
      *
      * @param int $revision_id Revision just inserted.
      * @return void
@@ -2406,8 +2656,28 @@ class WP2AI_REST_API
     public function mark_own_write_revision($revision_id)
     {
         if (self::$wp2ai_saving) {
-            add_metadata('post', (int) $revision_id, '_wp2ai_write', '1', true);
+            $result = add_metadata('post', (int) $revision_id, '_wp2ai_write', '1', true);
+            if (!$this->meta_write_landed($result, 'post', (int) $revision_id, '_wp2ai_write', '1')) {
+                self::$unmarked_write_revisions[] = (int) $revision_id;
+            }
         }
+    }
+
+    /**
+     * Records in $not_written, as {meta, code}, that the write which just ran
+     * left a revision without its _wp2ai_write mark, and empties the list.
+     * The undo guard takes such a revision for a human edit: the undo of this
+     * write and of earlier ones will be refused.
+     *
+     * @param array $not_written Receives {meta, code}.
+     * @return void
+     */
+    private function take_unmarked_write_revisions(array &$not_written)
+    {
+        if (!empty(self::$unmarked_write_revisions)) {
+            $not_written[] = array('meta' => '_wp2ai_write', 'code' => 'revision_meta_not_written');
+        }
+        self::$unmarked_write_revisions = array();
     }
 
     // ─── Endpoint: POST /rollback ────────────────────────────────────────────
@@ -2415,10 +2685,11 @@ class WP2AI_REST_API
     /**
      * Restores a WordPress post to its pre-action state.
      *
-     * Three strategies selected by action_type:
+     * Strategies selected by action_type:
      *   "revision"     — wp_restore_post_revision(revision_id)
      *   "snapshot"     — re-apply individual field values from snapshot_before
-     *   "trash_post"   — wp_untrash_post(wp_post_id)
+     *   "trash_post"   — wp_untrash_post(wp_post_id), back to the status it had
+     *   "manage_term"  — undoes a manage-term operation from its `before`
      *   "create_draft" — wp_trash_post(wp_post_id) — draft only
      *
      * @param WP_REST_Request $request
@@ -2489,6 +2760,7 @@ class WP2AI_REST_API
                 }
 
                 // Restore content — bypass kses to preserve Gutenberg block markup.
+                self::$unmarked_write_revisions = array();
                 self::$wp2ai_saving = true;
                 add_filter('wp_insert_post_data', array('WP2AI_REST_API', 'fix_block_json_escapes'), 99);
                 kses_remove_filters();
@@ -2498,6 +2770,8 @@ class WP2AI_REST_API
                 kses_init_filters();
                 remove_filter('wp_insert_post_data', array('WP2AI_REST_API', 'fix_block_json_escapes'), 99);
                 self::$wp2ai_saving = false;
+                $not_written = array();
+                $this->take_unmarked_write_revisions($not_written);
 
                 if (is_wp_error($restored) || false === $restored) {
                     $msg = is_wp_error($restored) ? $restored->get_error_message() : 'Unknown error';
@@ -2508,11 +2782,12 @@ class WP2AI_REST_API
                 // kept when the revision was saved, then Elementor's render caches.
                 $seo_not_restored = array();
                 $seo_restored     = array();
-                $restored_meta    = $this->restore_rollback_state($post_id, $revision_id, $seo_not_restored, $seo_restored);
+                $not_restored     = array();
+                $restored_meta    = $this->restore_rollback_state($post_id, $revision_id, $seo_not_restored, $seo_restored, $not_restored);
                 $purged           = $this->purge_elementor_caches($post_id);
 
                 $response = array(
-                    'success'          => true,
+                    'success'          => empty($not_restored) && empty($seo_not_restored) && empty($not_written),
                     'strategy'         => 'revision',
                     'revision_id'      => $revision_id,
                     'wp_post_id'       => $post_id,
@@ -2529,6 +2804,21 @@ class WP2AI_REST_API
                     // The fields WordPress revisions by default (as in
                     // revision_matches_post()).
                     $response['restored_fields']  = array_merge(array('post_title', 'post_content', 'post_excerpt'), $seo_restored);
+                    $response['code']             = 'seo_not_restored';
+                }
+                // A meta or Bricks area kept with the revision that is not
+                // back as it was.
+                if (!empty($not_restored)) {
+                    $response['code']         = 'rollback_partial';
+                    $response['not_restored'] = $not_restored;
+                }
+                // The undo is made, but the revision it created is unmarked:
+                // the undo of an earlier action will be refused.
+                if (!empty($not_written)) {
+                    if (!isset($response['code'])) {
+                        $response['code'] = 'rollback_state_not_written';
+                    }
+                    $response['not_written'] = $not_written;
                 }
                 return new WP_REST_Response($response, 200);
             }
@@ -2544,13 +2834,28 @@ class WP2AI_REST_API
                     return $this->error_response('missing_post_id', 'wp_post_id is required.', 400);
                 }
                 if (empty($snapshot_before)) {
-                    return $this->error_response('missing_snapshot', 'snapshot_before is required and must not be empty.', 400);
+                    return $this->error_response('missing_snapshot', 'snapshot_before is missing or empty.', 400);
                 }
                 $seo_not_restored = array();
+                // Each field written but not back as it was: {field, code}.
+                $not_restored = array();
 
                 $post = get_post($wp_post_id);
                 if (! $post) {
                     return $this->error_response('post_not_found', "Post {$wp_post_id} not found.", 404);
+                }
+
+                // The featured image is put back only when it is still the one
+                // the undone action left; any other change since would be
+                // lost: refused before anything is written.
+                if (array_key_exists('featured_image_id', $snapshot_before)) {
+                    if (!array_key_exists('featured_image_set', $snapshot_before)) {
+                        return $this->error_response('missing_snapshot', 'snapshot_before holds featured_image_id without featured_image_set, the image the action left: whether it changed since cannot be checked. Nothing was changed.', 400);
+                    }
+                    $featured_now = (int) get_post_thumbnail_id($wp_post_id);
+                    if ($featured_now !== (int) $snapshot_before['featured_image_set']) {
+                        return $this->error_response('featured_image_changed_since', "The featured image of post {$wp_post_id} changed after this action (now " . ($featured_now ?: 'none') . '). Undoing it would lose that change. Nothing was changed.', 409, array('featured_image_id' => $featured_now));
+                    }
                 }
 
                 $restored_fields = array();
@@ -2572,8 +2877,12 @@ class WP2AI_REST_API
                 if (array_key_exists('post_status', $snapshot_before)) {
                     $status = sanitize_key((string) $snapshot_before['post_status']);
                     if ('trash' === $status) {
-                        wp_trash_post($wp_post_id);
-                        $restored_fields[] = 'post_status:trash';
+                        // Already in the trash counts as put back.
+                        if (wp_trash_post($wp_post_id) || 'trash' === get_post_status($wp_post_id)) {
+                            $restored_fields[] = 'post_status:trash';
+                        } else {
+                            $not_restored[] = array('field' => 'post_status', 'code' => 'post_not_trashed');
+                        }
                     } else {
                         $update_args['post_status'] = $status;
                         $restored_fields[] = 'post_status';
@@ -2621,40 +2930,98 @@ class WP2AI_REST_API
 
                 // Taxonomies — flat format from handle_set_taxonomies snapshot_before
                 // Keys that are taxonomy slugs contain arrays of term IDs.
-                $non_tax_keys = array('post_name','post_status','post_title','post_excerpt','seo_title','seo_description','alt_text','title','caption','description');
+                // Featured image: the attachment back, or none for 0.
+                if (array_key_exists('featured_image_id', $snapshot_before)) {
+                    $featured = (int) $snapshot_before['featured_image_id'];
+                    if ($featured > 0) {
+                        set_post_thumbnail($wp_post_id, $featured);
+                    } else {
+                        delete_post_thumbnail($wp_post_id);
+                    }
+                    if ($featured === (int) get_post_thumbnail_id($wp_post_id)) {
+                        $restored_fields[] = 'featured_image_id';
+                    } else {
+                        $not_restored[] = array('field' => 'featured_image_id', 'code' => 'meta_not_restored');
+                    }
+                }
+
+                $non_tax_keys = array('post_name','post_status','post_title','post_excerpt','seo_title','seo_description','alt_text','title','caption','description','created_terms','featured_image_id','featured_image_set');
                 foreach ($snapshot_before as $key => $value) {
                     if (in_array($key, $non_tax_keys, true)) continue;
                     $tax_slug = sanitize_key((string) $key);
                     if (! taxonomy_exists($tax_slug))         continue;
                     $term_ids = array_map('absint', (array) $value);
                     if ('category' === $tax_slug) {
-                        wp_set_post_categories($wp_post_id, $term_ids);
+                        $set = wp_set_post_categories($wp_post_id, $term_ids);
                     } else {
-                        wp_set_post_terms($wp_post_id, $term_ids, $tax_slug);
+                        $set = wp_set_post_terms($wp_post_id, $term_ids, $tax_slug);
+                    }
+                    if (false === $set || is_wp_error($set) || !$this->terms_landed($wp_post_id, $tax_slug, $term_ids)) {
+                        $entry = array('field' => "taxonomy:{$tax_slug}", 'code' => 'terms_not_restored');
+                        if (is_wp_error($set)) {
+                            $entry['error'] = $set->get_error_message();
+                        }
+                        $not_restored[] = $entry;
+                        continue;
                     }
                     $restored_fields[] = "taxonomy:{$tax_slug}";
                 }
 
+                // Terms the undone taxonomy change created: from its
+                // snapshot_before (set-taxonomies puts them there), or from
+                // the request when the caller kept them apart. Checked once the
+                // post holds its terms of before again.
+                $created_terms = array_key_exists('created_terms', $snapshot_before)
+                    ? (array) $snapshot_before['created_terms']
+                    : (isset($body['created_terms']) ? (array) $body['created_terms'] : array());
+                $created_terms = $this->remove_created_terms($created_terms);
+
                 // Media attachment fields
                 if (array_key_exists('alt_text', $snapshot_before)) {
-                    update_post_meta($wp_post_id, '_wp_attachment_image_alt', sanitize_text_field((string) $snapshot_before['alt_text']));
-                    $restored_fields[] = 'alt_text';
+                    $alt = sanitize_text_field((string) $snapshot_before['alt_text']);
+                    // update_post_meta() stores the value unslashed.
+                    if ($this->meta_write_landed(update_post_meta($wp_post_id, '_wp_attachment_image_alt', $alt), 'post', $wp_post_id, '_wp_attachment_image_alt', wp_unslash($alt))) {
+                        $restored_fields[] = 'alt_text';
+                    } else {
+                        $not_restored[] = array('field' => 'alt_text', 'code' => 'meta_not_restored');
+                    }
                 }
-                $media_args = array('ID' => $wp_post_id);
-                if (array_key_exists('title', $snapshot_before))       { $media_args['post_title']   = sanitize_text_field((string) $snapshot_before['title']);   $restored_fields[] = 'media_title'; }
-                if (array_key_exists('caption', $snapshot_before))     { $media_args['post_excerpt']  = wp_kses_post((string) $snapshot_before['caption']);        $restored_fields[] = 'caption'; }
-                if (array_key_exists('description', $snapshot_before)) { $media_args['post_content']  = wp_kses_post((string) $snapshot_before['description']);    $restored_fields[] = 'media_description'; }
+                $media_args   = array('ID' => $wp_post_id);
+                $media_fields = array();
+                if (array_key_exists('title', $snapshot_before))       { $media_args['post_title']   = sanitize_text_field((string) $snapshot_before['title']);   $media_fields[] = 'media_title'; }
+                if (array_key_exists('caption', $snapshot_before))     { $media_args['post_excerpt']  = wp_kses_post((string) $snapshot_before['caption']);        $media_fields[] = 'caption'; }
+                if (array_key_exists('description', $snapshot_before)) { $media_args['post_content']  = wp_kses_post((string) $snapshot_before['description']);    $media_fields[] = 'media_description'; }
                 if (count($media_args) > 1) {
-                    wp_update_post($media_args);
+                    // wp_update_post() returns 0 when nothing was written.
+                    $media_result = wp_update_post($media_args);
+                    if (is_wp_error($media_result) || 0 === (int) $media_result) {
+                        foreach ($media_fields as $media_field) {
+                            $not_restored[] = array('field' => $media_field, 'code' => 'media_fields_not_restored');
+                        }
+                    } else {
+                        $restored_fields = array_merge($restored_fields, $media_fields);
+                    }
                 }
 
+                $code = null;
+                if (!empty($not_restored)) {
+                    $code = 'rollback_partial';
+                } elseif (!empty($seo_not_restored)) {
+                    $code = 'seo_not_restored';
+                }
                 return new WP_REST_Response(array(
-                    'success'         => true,
+                    'success'         => empty($not_restored) && empty($seo_not_restored),
                     'strategy'        => 'snapshot',
                     'wp_post_id'      => $wp_post_id,
                     'restored_fields' => $restored_fields,
+                    // Fields the snapshot held that are not back as they were.
+                    'not_restored'    => !empty($not_restored) ? $not_restored : null,
                     // SEO fields the snapshot held but no active SEO plugin took.
                     'seo_not_restored' => !empty($seo_not_restored) ? $seo_not_restored : null,
+                    // Terms the change created: deleted, kept (with a code) or
+                    // already gone.
+                    'created_terms'   => !empty($created_terms) ? $created_terms : null,
+                    'code'            => $code,
                     'post_url'        => get_permalink($wp_post_id),
                 ), 200);
             }
@@ -2665,15 +3032,32 @@ class WP2AI_REST_API
                 if (! $wp_post_id) {
                     return $this->error_response('missing_post_id', 'wp_post_id is required.', 400);
                 }
-                $result = wp_untrash_post($wp_post_id);
+                // Since WordPress 5.6, wp_untrash_post() restores a post as a
+                // draft. Undoing a trash puts it back in the status it had,
+                // which WordPress kept in _wp_trash_meta_status: its own
+                // wp_untrash_post_set_previous_status() does that, hooked for
+                // this one call only, so every other restore from the trash on
+                // the site keeps WordPress's behaviour.
+                $previous_status = (string) get_post_meta($wp_post_id, '_wp_trash_meta_status', true);
+                add_filter('wp_untrash_post_status', 'wp_untrash_post_set_previous_status', 10, 3);
+                try {
+                    $result = wp_untrash_post($wp_post_id);
+                } finally {
+                    remove_filter('wp_untrash_post_status', 'wp_untrash_post_set_previous_status', 10);
+                }
                 if (! $result) {
                     return $this->error_response('untrash_failed', "Failed to restore post {$wp_post_id} from trash.", 500);
                 }
+                clean_post_cache($wp_post_id);
                 return new WP_REST_Response(array(
-                    'success'    => true,
-                    'strategy'   => 'trash_post',
-                    'wp_post_id' => $wp_post_id,
-                    'post_url'   => get_permalink($wp_post_id),
+                    'success'         => true,
+                    'strategy'        => 'trash_post',
+                    'wp_post_id'      => $wp_post_id,
+                    'post_url'        => get_permalink($wp_post_id),
+                    // The status the post is back in, and the one it had
+                    // before the trash ('' when WordPress kept none).
+                    'post_status'     => (string) get_post_status($wp_post_id),
+                    'previous_status' => $previous_status,
                 ), 200);
             }
 
@@ -2706,13 +3090,504 @@ class WP2AI_REST_API
                 ), 200);
             }
 
+            // ── Strategy 5: undo a manage-term operation ─────────────────────
+            case 'manage_term': {
+                $before = isset($body['before']) && is_array($body['before']) ? $body['before'] : array();
+                return $this->undo_term_operation($before);
+            }
+
             default:
                 return $this->error_response(
                     'unknown_action_type',
-                    "Unknown action_type: {$action_type}. Supported: revision, snapshot, trash_post, create_draft.",
+                    "Unknown action_type: {$action_type}. Supported: revision, snapshot, trash_post, create_draft, manage_term.",
                     400
                 );
         }
+    }
+
+    /**
+     * Term IDs an object holds in a taxonomy, sorted: the form the term undo
+     * compares and records.
+     *
+     * @param int    $object_id Object (post) ID.
+     * @param string $taxonomy  Taxonomy slug.
+     * @return int[]|null Null when WordPress could not read them.
+     */
+    private function object_term_ids($object_id, $taxonomy)
+    {
+        $ids = wp_get_object_terms((int) $object_id, $taxonomy, array('fields' => 'ids', 'orderby' => 'none'));
+        if (is_wp_error($ids)) {
+            return null;
+        }
+        $ids = array_map('intval', (array) $ids);
+        sort($ids);
+        return $ids;
+    }
+
+    /**
+     * A term name or description as plain text. WordPress stores them
+     * HTML-encoded (pre_term_name runs _wp_specialchars: "&" is kept as
+     * "&amp;"); every route that returns a term returns this instead. Writing
+     * it back through wp_insert_term() / wp_update_term() goes through the same
+     * filters and stores exactly what was there.
+     *
+     * @param string $value Name or description as stored.
+     * @return string
+     */
+    private function term_text($value)
+    {
+        return html_entity_decode((string) $value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    }
+
+    /**
+     * Deletes the terms an undone taxonomy change created, each only when
+     * nothing uses it any more and it is still as the change left it: no
+     * object holds it, no child term, same name (and slug when given). A term
+     * that fails a check is kept, with the code saying why; that is the undo
+     * working as meant, not a failure of it.
+     *
+     * @param array $entries {taxonomy, id, name, slug?} per term.
+     * @return array {taxonomy, id, outcome: deleted|kept|gone, code?, object_ids?} per term.
+     */
+    private function remove_created_terms(array $entries)
+    {
+        $outcomes = array();
+        foreach ($entries as $entry) {
+            $entry    = is_array($entry) ? $entry : array();
+            $taxonomy = isset($entry['taxonomy']) ? sanitize_key((string) $entry['taxonomy']) : '';
+            $term_id  = isset($entry['id']) ? (int) $entry['id'] : 0;
+            $outcome  = array('taxonomy' => $taxonomy, 'id' => $term_id);
+            if (!$term_id || '' === $taxonomy || !taxonomy_exists($taxonomy) || !isset($entry['name'])) {
+                $outcomes[] = $outcome + array('outcome' => 'kept', 'code' => 'missing_term_before');
+                continue;
+            }
+            $term = get_term($term_id, $taxonomy);
+            if (!$term || is_wp_error($term)) {
+                $outcomes[] = $outcome + array('outcome' => 'gone');
+                continue;
+            }
+            if ($this->term_text($term->name) !== $this->term_text($entry['name'])
+                || (isset($entry['slug']) && $term->slug !== (string) $entry['slug'])) {
+                $outcomes[] = $outcome + array('outcome' => 'kept', 'code' => 'term_changed_since');
+                continue;
+            }
+            $objects = get_objects_in_term($term_id, $taxonomy);
+            if (is_wp_error($objects) || !empty($objects)) {
+                $outcomes[] = $outcome + array('outcome' => 'kept', 'code' => 'term_in_use', 'object_ids' => is_wp_error($objects) ? array() : array_map('intval', $objects));
+                continue;
+            }
+            $children = get_terms(array('taxonomy' => $taxonomy, 'parent' => $term_id, 'hide_empty' => false, 'fields' => 'ids'));
+            if (is_wp_error($children) || !empty($children)) {
+                $outcomes[] = $outcome + array('outcome' => 'kept', 'code' => 'term_has_children');
+                continue;
+            }
+            // false: the taxonomy's default term, which WordPress never deletes.
+            $deleted    = wp_delete_term($term_id, $taxonomy);
+            $outcomes[] = true === $deleted
+                ? $outcome + array('outcome' => 'deleted')
+                : $outcome + array('outcome' => 'kept', 'code' => 'term_not_deleted');
+        }
+        return $outcomes;
+    }
+
+    /**
+     * What a term delete changes beyond the term row, read before
+     * wp_delete_term(): the term itself, its meta, the term IDs each of its
+     * objects holds in the taxonomy, its child terms (WordPress moves them to
+     * the term's parent) and the menu items pointing to it (WordPress deletes
+     * them). The `before` of a delete, completed by term_delete_after().
+     *
+     * @param WP_Term $term Term about to be deleted.
+     * @return array
+     */
+    private function term_delete_before($term)
+    {
+        $taxonomy    = $term->taxonomy;
+        $assignments = array();
+        $object_ids  = get_objects_in_term((int) $term->term_id, $taxonomy);
+        foreach (is_wp_error($object_ids) ? array() : (array) $object_ids as $object_id) {
+            $assignments[(string) (int) $object_id] = $this->object_term_ids($object_id, $taxonomy);
+        }
+
+        $children = get_terms(array(
+            'taxonomy'   => $taxonomy,
+            'parent'     => (int) $term->term_id,
+            'hide_empty' => false,
+            'fields'     => 'ids',
+        ));
+
+        $menu_items = get_posts(array(
+            'post_type'   => 'nav_menu_item',
+            'post_status' => 'any',
+            'numberposts' => -1,
+            'fields'      => 'ids',
+            'meta_query'  => array(
+                array('key' => '_menu_item_type', 'value' => 'taxonomy'),
+                array('key' => '_menu_item_object', 'value' => $taxonomy),
+                array('key' => '_menu_item_object_id', 'value' => (string) (int) $term->term_id),
+            ),
+        ));
+
+        return array(
+            'operation'   => 'delete',
+            'taxonomy'    => $taxonomy,
+            'term'        => array(
+                'id'          => (int) $term->term_id,
+                'name'        => $this->term_text($term->name),
+                'slug'        => $term->slug,
+                'parent'      => (int) $term->parent,
+                'description' => $this->term_text($term->description),
+                'taxonomy'    => $taxonomy,
+            ),
+            'meta'        => get_term_meta((int) $term->term_id),
+            'assignments' => $assignments,
+            'children'    => is_wp_error($children) ? array() : array_map('intval', (array) $children),
+            'menu_items'  => count($menu_items),
+            'seo'         => $this->term_seo_outside_meta($term),
+        );
+    }
+
+    /**
+     * The term's SEO data that SEO plugins keep outside wp_termmeta, which
+     * wp_delete_term() leaves behind or loses with the term ID:
+     *   - yoast: its entry in the wpseo_taxonomy_meta option;
+     *   - aioseo: its rows in All in One SEO's aioseo_terms table, when the
+     *     site has one (AIOSEO Pro).
+     * A key is present only when the site holds data for the term. A source
+     * that could not be read is null and listed in not_read: the undo then
+     * reports it, never takes it for "nothing to restore".
+     *
+     * @param WP_Term $term Term about to be deleted.
+     * @return array
+     */
+    private function term_seo_outside_meta($term)
+    {
+        $term_id = (int) $term->term_id;
+        $seo     = array();
+
+        try {
+            $option = get_option('wpseo_taxonomy_meta');
+            if (is_array($option) && isset($option[$term->taxonomy][$term_id]) && is_array($option[$term->taxonomy][$term_id])) {
+                $seo['yoast'] = $option[$term->taxonomy][$term_id];
+            }
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: Yoast SEO data of term %d not read before its delete — %s: %s in %s:%d.', $term_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            $seo['yoast']      = null;
+            $seo['not_read'][] = 'yoast';
+        }
+
+        $table = $this->aioseo_terms_table();
+        if (null !== $table) {
+            global $wpdb;
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- AIOSEO's own table, which has no WordPress API; $table is the site prefix plus a fixed name, checked to exist; read once per term delete, so the undo can give the rows back.
+            $rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM `{$table}` WHERE term_id = %d", $term_id), ARRAY_A);
+            if (!is_array($rows) || '' !== (string) $wpdb->last_error) {
+                $seo['aioseo']     = null;
+                $seo['not_read'][] = 'aioseo';
+            } elseif (!empty($rows)) {
+                $seo['aioseo'] = $rows;
+            }
+        }
+
+        return $seo;
+    }
+
+    /**
+     * All in One SEO's term table when the site has one (AIOSEO Pro creates
+     * it, AIOSEO Lite does not), else null.
+     *
+     * @return string|null
+     */
+    private function aioseo_terms_table()
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'aioseo_terms';
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- existence check of a third-party table, once per term delete or undo.
+        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+        return $found === $table ? $table : null;
+    }
+
+    /**
+     * Gives the recreated term the SEO data term_seo_outside_meta() read
+     * before the delete. Runs on created_term, before Yoast builds the term's
+     * indexable (it does at PHP_INT_MAX), so Yoast builds it from the restored
+     * values.
+     *
+     * @param array  $seo      The `seo` of the delete's `before`.
+     * @param string $taxonomy Taxonomy.
+     * @param int    $old_id   Term ID before the delete.
+     * @param int    $new_id   Term ID of the recreated term.
+     * @return array not_restored entries, each with a source and a code.
+     */
+    private function restore_term_seo(array $seo, $taxonomy, $old_id, $new_id)
+    {
+        $not_restored = array();
+        foreach ((array) ($seo['not_read'] ?? array()) as $source) {
+            $not_restored[] = array('source' => (string) $source, 'code' => 'term_seo_not_read');
+        }
+
+        if (isset($seo['yoast']) && is_array($seo['yoast'])) {
+            $restored = false;
+            try {
+                $option = get_option('wpseo_taxonomy_meta');
+                $option = is_array($option) ? $option : array();
+                unset($option[$taxonomy][$old_id]);
+                $option[$taxonomy][$new_id] = $seo['yoast'];
+                update_option('wpseo_taxonomy_meta', $option);
+                $check    = get_option('wpseo_taxonomy_meta');
+                $restored = is_array($check) && isset($check[$taxonomy][$new_id]) && $check[$taxonomy][$new_id] == $seo['yoast'];
+            } catch (\Throwable $e) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: Yoast SEO data of term %d not restored on term %d — %s: %s in %s:%d.', (int) $old_id, (int) $new_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            }
+            if (!$restored) {
+                $not_restored[] = array('source' => 'yoast', 'code' => 'term_seo_not_restored');
+            }
+        }
+
+        if (isset($seo['aioseo']) && is_array($seo['aioseo'])) {
+            $table = $this->aioseo_terms_table();
+            foreach ($seo['aioseo'] as $row) {
+                $row = (array) $row;
+                unset($row['id']);
+                $row['term_id'] = (int) $new_id;
+                $written        = false;
+                if (null !== $table) {
+                    global $wpdb;
+                    // A row the delete left behind (no AIOSEO Pro to remove it)
+                    // or one made for the new term is updated, never doubled.
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- AIOSEO's own table, which has no WordPress API; $table is the site prefix plus a fixed name, checked to exist.
+                    $at = $wpdb->get_var($wpdb->prepare("SELECT term_id FROM `{$table}` WHERE term_id IN (%d, %d) ORDER BY term_id = %d DESC LIMIT 1", (int) $new_id, (int) $old_id, (int) $new_id));
+                    // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- write to AIOSEO's own table, which has no WordPress API, once per term undo.
+                    $written = null !== $at
+                        ? false !== $wpdb->update($table, $row, array('term_id' => (int) $at))
+                        : false !== $wpdb->insert($table, $row);
+                    // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+                }
+                if (!$written) {
+                    $not_restored[] = array('source' => 'aioseo', 'code' => 'term_seo_not_restored');
+                }
+            }
+        }
+
+        return $not_restored;
+    }
+
+    /**
+     * Adds to the `before` of a delete what each object holds once the term is
+     * gone (WordPress may have given it the taxonomy's default term): the
+     * state the undo checks is still there before touching anything.
+     *
+     * @param array $before term_delete_before() result.
+     * @return array
+     */
+    private function term_delete_after(array $before)
+    {
+        $after = array();
+        foreach (array_keys($before['assignments']) as $object_id) {
+            clean_object_term_cache((int) $object_id, get_post_type((int) $object_id) ?: 'post');
+            $after[(string) $object_id] = $this->object_term_ids((int) $object_id, $before['taxonomy']);
+        }
+        $before['assignments_after'] = $after;
+        return $before;
+    }
+
+    /**
+     * Undoes a manage-term operation from the `before` its response carried:
+     *   - create: deletes the term it created;
+     *   - rename: gives the term back its name and slug;
+     *   - delete: creates the term again (name, slug, parent, description,
+     *     meta), gives each object back the terms it held, and puts its child
+     *     terms back under it. The term gets a new ID: WordPress cannot reuse
+     *     the old one.
+     * Every condition is checked before anything is written. When the state is
+     * no longer the one the operation left (the term edited, assigned or
+     * deleted since, objects whose terms changed, a slug now taken, menu items
+     * WordPress deleted with the term), the undo is refused with a code:
+     * written anyway, it would not give back what the operation took.
+     *
+     * @param array $before The `before` of the manage-term response.
+     * @return WP_REST_Response
+     */
+    private function undo_term_operation(array $before)
+    {
+        $operation = isset($before['operation']) ? (string) $before['operation'] : '';
+        $taxonomy  = isset($before['taxonomy']) ? sanitize_key((string) $before['taxonomy']) : '';
+
+        if (!in_array($operation, array('create', 'rename', 'delete'), true) || '' === $taxonomy) {
+            return $this->error_response('missing_term_before', 'before is not the `before` object of a manage-term response (operation create, rename or delete, and its taxonomy).', 400);
+        }
+        if (!taxonomy_exists($taxonomy)) {
+            return $this->error_response('invalid_taxonomy', "Taxonomy '{$taxonomy}' does not exist.", 400);
+        }
+
+        if ('create' === $operation || 'rename' === $operation) {
+            $term_id = isset($before['term_id']) ? (int) $before['term_id'] : 0;
+            $term    = $term_id ? get_term($term_id, $taxonomy) : null;
+            if (!$term || is_wp_error($term)) {
+                return $this->error_response('term_not_found', "Term {$term_id} no longer exists in taxonomy '{$taxonomy}'. Nothing was changed.", 404);
+            }
+            // The term as the operation left it: created or renamed to.
+            $left = 'create' === $operation ? $before : (isset($before['renamed_to']) && is_array($before['renamed_to']) ? $before['renamed_to'] : array());
+            // Compared as plain text: a `before` returned before term names
+            // were decoded still carries the stored, encoded form.
+            if (!isset($left['name'], $left['slug']) || $this->term_text($term->name) !== $this->term_text($left['name']) || $term->slug !== (string) $left['slug']) {
+                return $this->error_response('term_changed_since', "Term {$term_id} was edited after this operation (now '" . $this->term_text($term->name) . "', slug '{$term->slug}'). Undoing it would lose that edit. Nothing was changed.", 409);
+            }
+
+            if ('create' === $operation) {
+                $children = get_terms(array('taxonomy' => $taxonomy, 'parent' => $term_id, 'hide_empty' => false, 'fields' => 'ids'));
+                $objects  = get_objects_in_term($term_id, $taxonomy);
+                if (!is_wp_error($objects) && !empty($objects)) {
+                    return $this->error_response('term_in_use', "Term {$term_id} was assigned to " . count($objects) . ' content(s) after it was created. Deleting it would remove it from them. Nothing was changed.', 409, array('object_ids' => array_map('intval', $objects)));
+                }
+                if (!is_wp_error($children) && !empty($children)) {
+                    return $this->error_response('term_has_children', "Term {$term_id} has child terms created after it. Deleting it would move them. Nothing was changed.", 409, array('child_ids' => array_map('intval', $children)));
+                }
+                $deleted = wp_delete_term($term_id, $taxonomy);
+                if (is_wp_error($deleted) || true !== $deleted) {
+                    return $this->error_response('term_error', is_wp_error($deleted) ? $deleted->get_error_message() : "Term {$term_id} could not be deleted.", 400);
+                }
+                return new WP_REST_Response(array(
+                    'success'   => true,
+                    'strategy'  => 'manage_term',
+                    'operation' => 'create',
+                    'taxonomy'  => $taxonomy,
+                    'term_id'   => $term_id,
+                    'undone'    => 'deleted',
+                ), 200);
+            }
+
+            if (!isset($before['name'], $before['slug'])) {
+                return $this->error_response('missing_term_before', 'before of a rename does not hold the name and slug the term had.', 400);
+            }
+            $result = wp_update_term($term_id, $taxonomy, array(
+                'name' => sanitize_text_field((string) $before['name']),
+                'slug' => sanitize_title((string) $before['slug']),
+            ));
+            if (is_wp_error($result)) {
+                return $this->error_response('term_error', $result->get_error_message(), 400);
+            }
+            $term = get_term($term_id, $taxonomy);
+            return new WP_REST_Response(array(
+                'success'   => true,
+                'strategy'  => 'manage_term',
+                'operation' => 'rename',
+                'taxonomy'  => $taxonomy,
+                'term_id'   => $term_id,
+                'undone'    => 'renamed_back',
+                'term'      => array('id' => $term_id, 'name' => $this->term_text($term->name), 'slug' => $term->slug),
+            ), 200);
+        }
+
+        // ── delete ──────────────────────────────────────────────────────────
+        $old  = isset($before['term']) && is_array($before['term']) ? $before['term'] : array();
+        $name = isset($old['name']) ? sanitize_text_field((string) $old['name']) : '';
+        $slug = isset($old['slug']) ? sanitize_title((string) $old['slug']) : '';
+        if ('' === $name || '' === $slug || !isset($old['id'], $before['assignments'], $before['assignments_after']) || !is_array($before['assignments']) || !is_array($before['assignments_after'])) {
+            return $this->error_response('missing_term_before', 'before of a delete does not hold the term and the assignments before and after the delete.', 400);
+        }
+        $old_id   = (int) $old['id'];
+        $parent   = isset($old['parent']) ? (int) $old['parent'] : 0;
+        $children = isset($before['children']) ? array_map('intval', (array) $before['children']) : array();
+
+        if (!empty($before['menu_items'])) {
+            return $this->error_response('term_menu_items_lost', 'WordPress deleted the ' . (int) $before['menu_items'] . ' menu item(s) pointing to this term with it; they cannot be given back. Nothing was changed.', 409);
+        }
+        if ($parent) {
+            $parent_term = get_term($parent, $taxonomy);
+            if (!$parent_term || is_wp_error($parent_term)) {
+                return $this->error_response('term_parent_missing', "The parent term {$parent} no longer exists. Nothing was changed.", 409);
+            }
+        }
+        $taken = get_term_by('slug', $slug, $taxonomy);
+        if ($taken && !is_wp_error($taken)) {
+            return $this->error_response('term_slug_taken', "A term with the slug '{$slug}' exists again in taxonomy '{$taxonomy}' (term " . (int) $taken->term_id . '). Nothing was changed.', 409, array('term_id' => (int) $taken->term_id));
+        }
+        $changed = array();
+        foreach ($before['assignments_after'] as $object_id => $ids_after) {
+            $now  = $this->object_term_ids((int) $object_id, $taxonomy);
+            $want = array_map('intval', (array) $ids_after);
+            sort($want);
+            if (null === $now || $now !== $want) {
+                $changed[] = (int) $object_id;
+            }
+        }
+        if (!empty($changed)) {
+            return $this->error_response('term_assignments_changed', 'The terms of ' . count($changed) . ' content(s) in this taxonomy changed after the delete. Giving back the terms they held would overwrite those changes. Nothing was changed.', 409, array('object_ids' => $changed));
+        }
+        foreach ($children as $child_id) {
+            $child = get_term($child_id, $taxonomy);
+            if (!$child || is_wp_error($child) || (int) $child->parent !== $parent) {
+                return $this->error_response('term_children_changed', "Child term {$child_id} was deleted or moved after the delete. Nothing was changed.", 409, array('term_id' => $child_id));
+            }
+        }
+
+        // SEO data kept outside wp_termmeta goes back on created_term, before
+        // Yoast builds the new term's indexable from it.
+        $seo         = isset($before['seo']) && is_array($before['seo']) ? $before['seo'] : array();
+        $seo_missing = null;
+        $seo_hook    = function ($term_id, $tt_id, $tax) use ($seo, $taxonomy, $old_id, &$seo_missing) {
+            if (null === $seo_missing && $tax === $taxonomy) {
+                $seo_missing = $this->restore_term_seo($seo, $taxonomy, $old_id, (int) $term_id);
+            }
+        };
+        add_action('created_term', $seo_hook, 10, 3);
+        $created = wp_insert_term($name, $taxonomy, array(
+            'slug'        => $slug,
+            'parent'      => $parent,
+            'description' => isset($old['description']) ? sanitize_textarea_field((string) $old['description']) : '',
+        ));
+        remove_action('created_term', $seo_hook, 10);
+        if (is_wp_error($created)) {
+            return $this->error_response('term_error', $created->get_error_message(), 400);
+        }
+        $new_id = (int) $created['term_id'];
+
+        // From here the term exists again: whatever cannot be written is
+        // reported, never claimed restored.
+        $not_restored = null !== $seo_missing ? $seo_missing : $this->restore_term_seo($seo, $taxonomy, $old_id, $new_id);
+        foreach (isset($before['meta']) && is_array($before['meta']) ? $before['meta'] : array() as $key => $values) {
+            foreach ((array) $values as $value) {
+                if (false === add_term_meta($new_id, (string) $key, maybe_unserialize($value))) {
+                    $not_restored[] = array('meta' => (string) $key, 'code' => 'term_meta_not_restored');
+                }
+            }
+        }
+        foreach ($before['assignments'] as $object_id => $ids_before) {
+            $ids = array();
+            foreach ((array) $ids_before as $id) {
+                $ids[] = (int) $id === $old_id ? $new_id : (int) $id;
+            }
+            $set = wp_set_object_terms((int) $object_id, $ids, $taxonomy);
+            if (is_wp_error($set)) {
+                $not_restored[] = array('object_id' => (int) $object_id, 'code' => 'object_terms_not_restored', 'error' => $set->get_error_message());
+            }
+        }
+        foreach ($children as $child_id) {
+            $moved = wp_update_term($child_id, $taxonomy, array('parent' => $new_id));
+            if (is_wp_error($moved)) {
+                $not_restored[] = array('child_id' => $child_id, 'code' => 'child_term_not_restored', 'error' => $moved->get_error_message());
+            }
+        }
+
+        $response = array(
+            'success'     => empty($not_restored),
+            'strategy'    => 'manage_term',
+            'operation'   => 'delete',
+            'taxonomy'    => $taxonomy,
+            'undone'      => 'recreated',
+            'term_id'     => $new_id,
+            'old_term_id' => $old_id,
+            'objects'     => count($before['assignments']),
+            'children'    => count($children),
+        );
+        if (!empty($not_restored)) {
+            $response['code']         = 'term_undo_partial';
+            $response['not_restored'] = $not_restored;
+        }
+        return new WP_REST_Response($response, 200);
     }
 
 
@@ -3632,7 +4507,7 @@ class WP2AI_REST_API
             } elseif ($rendered['source'] === 'component') {
                 $block['editable_here'] = false;
                 $block['edit_target']   = 'bricks_component:' . $rendered['source_id'];
-                $block['edit_note']     = 'Bricks component: stored in the site-wide components list, not in a post — edit it in the Bricks builder.';
+                $block['edit_note']     = 'Bricks component: stored in the site-wide components list, not in a post — it is editable in the Bricks builder only.';
             }
             $restored = $this->suspected_lost_escapes($raw_value);
             if ($restored !== null) {
@@ -3697,6 +4572,78 @@ class WP2AI_REST_API
     // ─── Block op helpers ─────────────────────────────────────────────────────
 
     /**
+     * The edit_blocks 'failed' entry of a refused op, carrying the stable
+     * 'code' of the refusal when it has one.
+     *
+     * @param string $op     Op name.
+     * @param string $id     Target ID.
+     * @param array  $result Refusal: ['reason' => string, 'code' => string (optional)].
+     * @return array
+     */
+    private function blocks_failure($op, $id, $result)
+    {
+        $entry = array('op' => $op, 'id' => $id, 'reason' => $result['reason']);
+        if (!empty($result['code'])) {
+            $entry['code'] = $result['code'];
+        }
+        return $entry;
+    }
+
+    /**
+     * True when post_content is the blank draft handle_create_draft() writes on
+     * a block-editor site: a single core/paragraph block with no attrs and an
+     * empty <p>, nothing else but whitespace. The one block-editor post on
+     * which replace_all is accepted — it has no block to lose. Same test as the
+     * MCP server's isBlankGutenbergDraft() (replace_all_guard.ts), which reads
+     * it from get_blocks.
+     *
+     * @param string $post_content Post content.
+     * @return bool
+     */
+    private function is_blank_gutenberg_draft($post_content)
+    {
+        if (!function_exists('parse_blocks')) {
+            return false;
+        }
+        $named = 0;
+        $blank = false;
+        foreach (parse_blocks((string) $post_content) as $block) {
+            if (empty($block['blockName'])) {
+                if ('' !== trim((string) ($block['innerHTML'] ?? ''))) {
+                    return false;
+                }
+                continue;
+            }
+            $named++;
+            $blank = $block['blockName'] === 'core/paragraph'
+                && empty($block['attrs'])
+                && empty($block['innerBlocks'])
+                && preg_match('#^\s*<p>\s*</p>\s*$#', (string) $block['innerHTML']);
+        }
+        return $named === 1 && $blank;
+    }
+
+    /**
+     * The edit_blocks refusal of replace_all outside Classic Editor posts and
+     * the blank create_draft draft. Codes match the MCP server's own refusals.
+     *
+     * @param string $editor_type Detected editor.
+     * @return array 'failed' entry.
+     */
+    private function replace_all_refusal($editor_type)
+    {
+        $gutenberg = ($editor_type === 'gutenberg');
+        return array(
+            'op'     => 'replace_all',
+            'code'   => $gutenberg ? 'replace_all_not_supported_on_gutenberg' : 'replace_all_not_supported',
+            'reason' => ($gutenberg
+                    ? 'replace_all replaces every block of the post at once, and this block-editor post has content.'
+                    : "replace_all is not supported for {$editor_type}.")
+                . ' It is accepted on Classic Editor posts and on the blank draft create_draft makes (a single empty paragraph). Nothing was written.',
+        );
+    }
+
+    /**
      * Applies a replace op to the appropriate builder's data.
      *
      * For Gutenberg: resolves positional 'gb-N' IDs to block index, then
@@ -3729,14 +4676,15 @@ class WP2AI_REST_API
                 if ($target_block_name !== null && strpos($target_block_name, 'core/') !== 0) {
                     return array(
                         'success' => false,
+                        'code'    => 'replace_non_core_block',
                         'reason'  => sprintf(
                             'op:replace is not allowed on block "%s" (type: %s). '
                             . 'Non-native blocks store JSON in their opening delimiter — '
                             . 'innerHTML substitution corrupts the block boundary and produces malformed content. '
-                            . 'Required pattern (single batched call): '
+                            . 'Accepted pattern (single batched call): '
                             . '[ { "op": "insert_before", "id": "%s", "content": "<native gutenberg blocks>" }, '
                             . '{ "op": "delete", "id": "%s" } ]. '
-                            . 'Never use op:replace on any block whose type does not start with "core/".',
+                            . 'op:replace applies only to blocks whose type starts with "core/".',
                             $id,
                             $target_block_name,
                             $id,
@@ -3754,11 +4702,12 @@ class WP2AI_REST_API
                 if ($this->gb_has_inner_blocks_by_id($post_content, $id)) {
                     return array(
                         'success' => false,
+                        'code'    => 'replace_wrapper_block',
                         'reason'  => sprintf(
                             'op:replace is not allowed on block "%s" because it contains inner blocks. '
                             . 'op:replace on a wrapper block injects content inside the existing outer delimiter, '
                             . 'producing a doubly-nested structure that breaks the page layout. '
-                            . 'Required pattern (single batched call): '
+                            . 'Accepted pattern (single batched call): '
                             . '[ { "op": "insert_before", "id": "%s", "content": "<complete replacement as native gutenberg blocks>" }, '
                             . '{ "op": "delete", "id": "%s" } ].',
                             $id,
@@ -3772,25 +4721,13 @@ class WP2AI_REST_API
                 // If the block has no stable ID, we patch by position using parse_blocks directly.
                 $resolved_id = $this->gb_resolve_id($post_content, $id);
                 if ($resolved_id === null) {
-                    return array('success' => false, 'reason' => "Block '{$id}' not found. Re-call GET /blocks to get the current block list.");
+                    return array('success' => false, 'code' => 'block_not_found', 'reason' => "Block '{$id}' not found. GET /blocks returns the current block list.");
                 }
 
-                // Strip Gutenberg block comment wrappers if the AI included them in content.
-                // When content starts with a block comment (<!-- wp:* -->), parse it and extract
-                // the innerHTML of the first block. This prevents double-wrapping where
-                // serialize_blocks() adds its own block comments on top of the ones in innerHTML,
-                // which causes blocks to appear as "invalid content" in the Gutenberg editor while
-                // still rendering correctly on the front-end.
+                // Block markup in the content is handled by gb_block_replacement(),
+                // reached through both calls below: one block replaces the target
+                // whole, several are refused.
                 $safe_content = $this->kses_written_content($content);
-                if (function_exists('parse_blocks') && strpos(ltrim($safe_content), '<!-- wp:') === 0) {
-                    $parsed = parse_blocks($safe_content);
-                    foreach ($parsed as $parsed_block) {
-                        if (!empty($parsed_block['blockName']) && isset($parsed_block['innerHTML'])) {
-                            $safe_content = $parsed_block['innerHTML'];
-                            break;
-                        }
-                    }
-                }
 
                 if (!empty($resolved_id)) {
                     $result = $this->patch_gutenberg_block($post_content, $resolved_id, $safe_content);
@@ -3800,13 +4737,13 @@ class WP2AI_REST_API
                     $result = $this->gb_replace_by_index($post_content, $index, $safe_content);
                 }
                 if (!$result['success']) {
-                    return array('success' => false, 'reason' => $result['reason']);
+                    return array_intersect_key($result, array('success' => 1, 'reason' => 1, 'code' => 1));
                 }
                 return array('success' => true, 'field' => 'post_content', 'content' => $result['content']);
 
             case 'elementor':
                 if (!is_array($elementor_data)) {
-                    return array('success' => false, 'reason' => 'Elementor data not found or could not be parsed.');
+                    return array('success' => false, 'code' => 'elementor_data_unreadable', 'reason' => 'Elementor data not found or could not be parsed.');
                 }
                 // Determine which settings path to patch. No fallback: patching
                 // an arbitrary key would corrupt _elementor_data while reporting
@@ -3822,22 +4759,23 @@ class WP2AI_REST_API
                 );
                 if ($atomic !== null) {
                     if (isset($atomic['error'])) {
-                        return array('success' => false, 'reason' => $atomic['error']);
+                        return array('success' => false, 'code' => isset($atomic['code']) ? $atomic['code'] : 'atomic_write_refused', 'reason' => $atomic['error']);
                     }
                     $result = $this->patch_elementor_widget($elementor_data, $el_target['widget_id'], $atomic['field'], $atomic['prop']);
                     return $result
                         ? array('success' => true, 'field' => 'elementor_data', 'data' => $result)
-                        : array('success' => false, 'reason' => "Widget '{$el_target['widget_id']}' was not found in _elementor_data.");
+                        : array('success' => false, 'code' => 'widget_not_found', 'reason' => "Widget '{$el_target['widget_id']}' was not found in _elementor_data.");
                 }
 
                 $field     = $this->el_resolve_field($elementor_data, $id);
                 if ($field === null) {
-                    $elsewhere = $this->rendered_elsewhere_hint($editor_type, $elementor_data, $el_target['widget_id']);
+                    $elsewhere = $this->rendered_elsewhere_hint($editor_type, $elementor_data, $el_target['widget_id'], $elsewhere_code);
                     return array(
                         'success' => false,
+                        'code'    => ($elsewhere !== null) ? $elsewhere_code : 'no_editable_field',
                         'reason'  => ($elsewhere !== null)
                             ? $elsewhere
-                            : "Cannot determine the text field for block '{$id}': either the widget does not exist in _elementor_data, or its widget type carries no editable text field. Call GET /blocks to get the current list of editable fields and their IDs.",
+                            : "Cannot determine the text field for block '{$id}': either the widget does not exist in _elementor_data, or its widget type carries no editable text field. GET /blocks returns the current list of editable fields and their IDs.",
                     );
                 }
                 // Sanitise before writing, exactly as the gutenberg case above does.
@@ -3850,14 +4788,15 @@ class WP2AI_REST_API
                 if (!$result) {
                     return array(
                         'success' => false,
-                        'reason'  => "Could not apply replace on block '{$id}': widget '{$el_target['widget_id']}' was not found in _elementor_data, or the path '{$field}' points at a repeater row that no longer exists. Repeater row indexes are positional — call GET /blocks again to get current IDs.",
+                        'code'    => 'widget_not_found',
+                        'reason'  => "Could not apply replace on block '{$id}': widget '{$el_target['widget_id']}' was not found in _elementor_data, or the path '{$field}' points at a repeater row that no longer exists. Repeater row indexes are positional; GET /blocks returns the current IDs.",
                     );
                 }
                 return array('success' => true, 'field' => 'elementor_data', 'data' => $result);
 
             case 'bricks':
                 if (!is_array($bricks_data)) {
-                    return array('success' => false, 'reason' => 'Bricks data not found or could not be parsed.');
+                    return array('success' => false, 'code' => 'bricks_data_unreadable', 'reason' => 'Bricks data not found or could not be parsed.');
                 }
                 $field  = $this->bricks_resolve_field($bricks_data, $id);
                 // Sanitise before writing, exactly as the gutenberg case above does.
@@ -3868,8 +4807,8 @@ class WP2AI_REST_API
                 // is deliberate and documented there; it does not apply here.)
                 $result = $this->patch_bricks_element($bricks_data, $id, $field, $this->kses_written_content($content));
                 if (!$result) {
-                    $elsewhere = $this->rendered_elsewhere_hint($editor_type, $bricks_data, $id);
-                    return array('success' => false, 'reason' => ($elsewhere !== null) ? $elsewhere : "Element '{$id}' not found in _bricks_page_content_2.");
+                    $elsewhere = $this->rendered_elsewhere_hint($editor_type, $bricks_data, $id, $elsewhere_code);
+                    return array('success' => false, 'code' => ($elsewhere !== null) ? $elsewhere_code : 'element_not_found', 'reason' => ($elsewhere !== null) ? $elsewhere : "Element '{$id}' not found in _bricks_page_content_2.");
                 }
                 return array('success' => true, 'field' => 'bricks_data', 'data' => $result);
 
@@ -3879,11 +4818,11 @@ class WP2AI_REST_API
                     $index  = (int) substr($id, 3);
                     $result = $this->classic_replace_by_index($post_content, $index, $this->kses_written_content($content));
                     if (!$result['success']) {
-                        return array('success' => false, 'reason' => $result['reason']);
+                        return array('success' => false, 'code' => isset($result['code']) ? $result['code'] : 'block_not_found', 'reason' => $result['reason']);
                     }
                     return array('success' => true, 'field' => 'post_content', 'content' => $result['content']);
                 }
-                return array('success' => false, 'reason' => "Classic editor only supports 'cl-N' positional IDs.");
+                return array('success' => false, 'code' => 'invalid_block_id', 'reason' => "Classic editor only supports 'cl-N' positional IDs.");
         }
     }
 
@@ -3910,13 +4849,14 @@ class WP2AI_REST_API
         if ($editor_type === 'elementor' || $editor_type === 'bricks') {
             return array(
                 'success' => false,
-                'reason'  => "{$dir} is not supported for {$editor_type}. Widget insertion requires the {$editor_type} editor. Use 'replace' to update existing widget content instead.",
+                'code'    => 'insert_not_supported',
+                'reason'  => "{$dir} is not supported for {$editor_type}. Widget insertion requires the {$editor_type} editor; 'replace' updates the content of existing widgets.",
             );
         }
 
         if ($editor_type === 'gutenberg') {
             if (!function_exists('parse_blocks') || !function_exists('serialize_blocks')) {
-                return array('success' => false, 'reason' => 'parse_blocks / serialize_blocks not available.');
+                return array('success' => false, 'code' => 'parser_unavailable', 'reason' => 'parse_blocks / serialize_blocks not available.');
             }
 
             // Resolve positional or stable ID to a top-level index
@@ -3924,7 +4864,8 @@ class WP2AI_REST_API
             if ($top_index === null) {
                 return array(
                     'success' => false,
-                    'reason'  => "Block '{$id}' not found at top level. insert_before/insert_after only work on top-level blocks (top_level=true in GET /blocks). Use replace for nested blocks.",
+                    'code'    => 'block_not_top_level',
+                    'reason'  => "Block '{$id}' not found at top level. insert_before/insert_after only work on top-level blocks (top_level=true in GET /blocks). Nested blocks accept replace.",
                 );
             }
 
@@ -3946,7 +4887,7 @@ class WP2AI_REST_API
             return $result;
         }
 
-        return array('success' => false, 'reason' => "Cannot resolve block '{$id}' for {$dir} in {$editor_type} editor.");
+        return array('success' => false, 'code' => 'block_not_found', 'reason' => "Cannot resolve block '{$id}' for {$dir} in {$editor_type} editor.");
     }
 
     /**
@@ -3965,17 +4906,17 @@ class WP2AI_REST_API
 
             case 'gutenberg':
                 if (!function_exists('parse_blocks') || !function_exists('serialize_blocks')) {
-                    return array('success' => false, 'reason' => 'parse_blocks not available.');
+                    return array('success' => false, 'code' => 'parser_unavailable', 'reason' => 'parse_blocks not available.');
                 }
                 $resolved_id = $this->gb_resolve_id($post_content, $id);
                 if ($resolved_id === null) {
-                    return array('success' => false, 'reason' => "Block '{$id}' not found.");
+                    return array('success' => false, 'code' => 'block_not_found', 'reason' => "Block '{$id}' not found.");
                 }
                 $blocks = parse_blocks($post_content);
                 $found  = false;
                 $this->gb_delete_block_recursive($blocks, !empty($resolved_id) ? $resolved_id : null, empty($resolved_id) ? (int) substr($id, 3) : null, $found);
                 if (!$found) {
-                    return array('success' => false, 'reason' => "Block '{$id}' could not be deleted — not found in block tree.");
+                    return array('success' => false, 'code' => 'block_not_found', 'reason' => "Block '{$id}' could not be deleted — not found in block tree.");
                 }
                 // Remove orphan spacer: when a block is deleted, any core/spacer immediately
                 // preceding it at the top level is also removed. This prevents a spacer that
@@ -3987,7 +4928,7 @@ class WP2AI_REST_API
 
             case 'elementor':
                 if (!is_array($elementor_data)) {
-                    return array('success' => false, 'reason' => 'Elementor data not available.');
+                    return array('success' => false, 'code' => 'elementor_data_unreadable', 'reason' => 'Elementor data not available.');
                 }
                 // delete removes a whole widget, so a field-level ID makes no
                 // sense here — refuse rather than guess which one was meant.
@@ -3995,25 +4936,26 @@ class WP2AI_REST_API
                     $el_widget = $this->el_split_block_id($id);
                     return array(
                         'success' => false,
-                        'reason'  => "delete targets a whole widget, not a single field. '{$id}' addresses one field of a widget. Use the bare widget ID '{$el_widget['widget_id']}' to delete the widget, or use replace on '{$id}' to clear or rewrite just that field.",
+                        'code'    => 'delete_needs_widget_id',
+                        'reason'  => "delete targets a whole widget, not a single field. '{$id}' addresses one field of a widget. delete on the bare widget ID '{$el_widget['widget_id']}' removes the widget; replace on '{$id}' clears or rewrites just that field.",
                     );
                 }
                 $found = false;
                 $this->el_delete_widget_recursive($elementor_data, $id, $found);
                 if (!$found) {
-                    return array('success' => false, 'reason' => "Widget '{$id}' not found in _elementor_data.");
+                    return array('success' => false, 'code' => 'widget_not_found', 'reason' => "Widget '{$id}' not found in _elementor_data.");
                 }
                 return array('success' => true, 'field' => 'elementor_data', 'data' => $elementor_data);
 
             case 'bricks':
                 if (!is_array($bricks_data)) {
-                    return array('success' => false, 'reason' => 'Bricks data not available.');
+                    return array('success' => false, 'code' => 'bricks_data_unreadable', 'reason' => 'Bricks data not available.');
                 }
                 $result_data = array_values(array_filter($bricks_data, function($el) use ($id) {
                     return !is_array($el) || ($el['id'] ?? '') !== $id;
                 }));
                 if (count($result_data) === count($bricks_data)) {
-                    return array('success' => false, 'reason' => "Element '{$id}' not found in _bricks_page_content_2.");
+                    return array('success' => false, 'code' => 'element_not_found', 'reason' => "Element '{$id}' not found in _bricks_page_content_2.");
                 }
                 return array('success' => true, 'field' => 'bricks_data', 'data' => $result_data);
 
@@ -4023,7 +4965,7 @@ class WP2AI_REST_API
                     $result = $this->classic_delete_by_index($post_content, $index);
                     return $result;
                 }
-                return array('success' => false, 'reason' => "Cannot delete block '{$id}' in {$editor_type} editor.");
+                return array('success' => false, 'code' => 'delete_not_supported', 'reason' => "Cannot delete block '{$id}' in {$editor_type} editor.");
         }
     }
 
@@ -4044,29 +4986,30 @@ class WP2AI_REST_API
         if ($editor_type !== 'gutenberg' && $editor_type !== 'classic') {
             return array(
                 'success' => false,
+                'code'    => 'move_not_supported',
                 'reason'  => "move is not supported for {$editor_type}. Block reordering requires the {$editor_type} editor.",
             );
         }
 
         if ($editor_type !== 'gutenberg') {
-            return array('success' => false, 'reason' => 'move is only supported for Gutenberg in this version.');
+            return array('success' => false, 'code' => 'move_not_supported', 'reason' => 'move is only supported for Gutenberg in this version.');
         }
 
         if (!function_exists('parse_blocks') || !function_exists('serialize_blocks')) {
-            return array('success' => false, 'reason' => 'parse_blocks not available.');
+            return array('success' => false, 'code' => 'parser_unavailable', 'reason' => 'parse_blocks not available.');
         }
 
         $from_index = $this->gb_resolve_top_level_index($post_content, $from);
         $to_index   = $this->gb_resolve_top_level_index($post_content, $to);
 
         if ($from_index === null) {
-            return array('success' => false, 'reason' => "Source block '{$from}' not found at top level. move only works on top-level blocks (top_level=true in GET /blocks).");
+            return array('success' => false, 'code' => 'block_not_top_level', 'reason' => "Source block '{$from}' not found at top level. move only works on top-level blocks (top_level=true in GET /blocks).");
         }
         if ($to_index === null) {
-            return array('success' => false, 'reason' => "Target block '{$to}' not found at top level.");
+            return array('success' => false, 'code' => 'block_not_top_level', 'reason' => "Target block '{$to}' not found at top level.");
         }
         if ($from_index === $to_index) {
-            return array('success' => false, 'reason' => "Source and target blocks are the same — nothing to move.");
+            return array('success' => false, 'code' => 'move_same_block', 'reason' => "Source and target blocks are the same — nothing to move.");
         }
 
         $blocks      = parse_blocks($post_content);
@@ -4232,62 +5175,521 @@ class WP2AI_REST_API
      * For blocks with a stable attr ID that may be an array-item ID (RankMath
      * FAQ, Kadence accordion, etc.), delegates to replace_gutenberg_block()
      * which handles the attrs JSON update. For all other blocks (positional or
-     * block-level stable ID), mutates innerHTML / innerContent via path.
+     * block-level stable ID), writes what gb_block_replacement() decides via
+     * path: the whole block, or its innerHTML / innerContent.
      *
      * @param array  &$gb_blocks Parsed blocks tree (modified in-place).
-     * @param array   $map       Path map from gb_build_path_map().
+     * @param array  &$map       Path map from gb_build_path_map() (entries nested
+     *                           under a block replaced whole are dropped).
      * @param string  $id        Target block ID (gb-N or stable attr ID).
      * @param string  $content   Replacement content.
-     * @return array ['success' => bool, 'reason' => string]
+     * @return array ['success' => bool, 'reason' => string, 'code' => string on a refusal]
      */
-    private function gb_path_replace(&$gb_blocks, $map, $id, $content)
+    private function gb_path_replace(&$gb_blocks, &$map, $id, $content)
     {
         $entry = $this->gb_path_resolve($map, $id);
         if ($entry === null) {
-            return array('success' => false, 'reason' => "Block '{$id}' not found. Re-call GET /blocks to get the current block list.");
+            return array('success' => false, 'code' => 'block_not_found', 'reason' => "Block '{$id}' not found. GET /blocks returns the current block list.");
         }
 
         $safe_content = $this->kses_written_content($content);
-
-        // Strip Gutenberg block comment wrappers when the AI supplies full block
-        // markup — prevents double-wrapping where serialize_blocks() would add
-        // its own comment wrappers on top of the ones already in the content.
-        if (strpos(ltrim($safe_content), '<!-- wp:') === 0) {
-            $parsed_new = parse_blocks($safe_content);
-            foreach ($parsed_new as $pb) {
-                if (!empty($pb['blockName']) && isset($pb['innerHTML'])) {
-                    $safe_content = $pb['innerHTML'];
-                    break;
-                }
-            }
-        }
 
         // For array-item IDs (e.g. RankMath FAQ items, Kadence accordion panels):
         // replace_gutenberg_block() updates attrs JSON only — innerHTML is left
         // stale intentionally (WordPress regenerates it on next save_post hook).
         // We detect array-item IDs by checking whether the ID matches the block's
         // own block-level attr (anchor/id/…); if not, it must be a child item.
-        $block = &$this->gb_get_by_path($gb_blocks, $entry['path']);
         $is_block_level_id = ($entry['id'] === $id) || (strpos($id, 'gb-') === 0);
 
         if (!$is_block_level_id) {
             // Delegate to replace_gutenberg_block() which walks the full tree
             // to find and patch the array-item attrs.
             $found = false;
-            $this->replace_gutenberg_block($gb_blocks, $id, $safe_content, $found);
+            $error = null;
+            $this->replace_gutenberg_block($gb_blocks, $id, $safe_content, $found, $error);
+            if ($error !== null) {
+                return array('success' => false) + $error;
+            }
             if (!$found) {
-                return array('success' => false, 'reason' => "Block '{$id}' not found. Re-call GET /blocks to get the current block list.");
+                return array('success' => false, 'code' => 'block_not_found', 'reason' => "Block '{$id}' not found. GET /blocks returns the current block list.");
             }
             return array('success' => true);
         }
 
-        // Block-level replace: mutate innerHTML and innerContent in-place.
-        $block['innerHTML'] = $safe_content;
+        $block       = &$this->gb_get_by_path($gb_blocks, $entry['path']);
+        $replacement = $this->gb_block_replacement($block, $safe_content, $id);
+
+        if (isset($replacement['code'])) {
+            unset($block);
+            return array('success' => false) + $replacement;
+        }
+
+        if (isset($replacement['block'])) {
+            // The whole block is replaced in place, one block for one: every
+            // other entry of the map keeps its path. The old block's inner
+            // blocks are gone, so their entries are dropped — a later op of
+            // this batch on one of them finds nothing rather than a block of
+            // the replacement.
+            $block = $replacement['block'];
+            unset($block);
+            $this->gb_map_forget_descendants($map, $entry['path'], !empty($replacement['block']['innerBlocks']));
+            return array('success' => true);
+        }
+
+        $block['innerHTML'] = $replacement['html'];
+        $block['attrs']     = $replacement['attrs'];
         if (!empty($block['innerContent'])) {
-            $block['innerContent'][0] = $safe_content;
+            $block['innerContent'][0] = $replacement['html'];
         }
         unset($block);
         return array('success' => true);
+    }
+
+    /**
+     * Works out what a replace writes in place of one Gutenberg block. Every
+     * path that rewrites a block applies these rules — edit_blocks replace
+     * (gb_path_replace(), gb_replace_by_index()) and apply_content_patch with
+     * a block_id (replace_gutenberg_block()):
+     *
+     *   - Only a core block is replaced (replace_non_core_block otherwise): a
+     *     third-party block keeps its data in its own attrs and markup, which a
+     *     replace cannot rewrite faithfully. An item inside a third-party
+     *     block's attrs (RankMath FAQ question, accordion pane) is not a block
+     *     replace: replace_gutenberg_block() rewrites that one entry, through
+     *     gb_item_replacement(), and never reaches this method.
+     *   - Block markup (<!-- wp:... -->) holding exactly one block replaces the
+     *     whole block: name, attrs, inner blocks and HTML. A paragraph replaced
+     *     by a heading becomes a valid heading block, never an <h2> inside a
+     *     paragraph block.
+     *   - Block markup holding several blocks is refused (replace_multiple_blocks).
+     *     A replace keeps one block in place of one block, so the paths of the
+     *     edit_blocks path map, built by gb_build_path_map() in step with the
+     *     IDs get_blocks returned, stay valid for the rest of the batch; writing
+     *     several blocks there would shift its siblings under IDs already
+     *     handed out. insert_before / insert_after plus delete add blocks.
+     *   - Raw HTML is written as the block's innerHTML when its root element is
+     *     the block's own; core/html takes any markup. Another root element is
+     *     refused (replace_type_mismatch): it would put one block type's markup
+     *     inside another. So is raw HTML on a block holding inner blocks
+     *     (replace_inner_blocks_html): written in its first HTML slot, it would
+     *     sit beside those inner blocks rather than in their place.
+     *   - Raw HTML for a block whose HTML is one element must be one element
+     *     too: text with no element (replace_html_no_element), or several
+     *     top-level elements or text beside the element
+     *     (replace_html_multiple_elements), would make a block the editor
+     *     reads as invalid. core/html takes any markup; a block whose HTML is
+     *     not an element (core/shortcode) takes text.
+     *   - A block that supports an anchor keeps it when the replacement
+     *     declares none: the existing id goes on the new root element, and
+     *     the anchor attr too when the block had it. A replacement with its
+     *     own id replaces the anchor.
+     *
+     * @param array  $block   Parsed target block.
+     * @param string $content Sanitized replacement content.
+     * @param string $id      Target block ID, quoted in the refusals.
+     * @return array ['block' => array] to replace the whole block,
+     *               ['html' => string, 'attrs' => array] to write as
+     *               innerHTML with those block attrs,
+     *               or ['code' => string, 'reason' => string] when refused.
+     */
+    private function gb_block_replacement($block, $content, $id)
+    {
+        $type   = isset($block['blockName']) ? (string) $block['blockName'] : '';
+
+        if (strpos($type, 'core/') !== 0) {
+            return array(
+                'code'   => 'replace_non_core_block',
+                'reason' => sprintf(
+                    "Block '%s' is a %s block, not a core block: a replace rewrites core blocks only. Nothing was written.",
+                    $id,
+                    $type
+                ),
+            );
+        }
+
+        $pieces = $this->gb_replacement_pieces($content);
+
+        if ($pieces !== null && count($pieces) > 1) {
+            return $this->gb_multiple_blocks_refusal(count($pieces), $id);
+        }
+        if ($pieces !== null && count($pieces) === 1) {
+            if (!empty($pieces[0]['blockName'])) {
+                return array('block' => $this->gb_keep_anchor_on_block($block, $pieces[0]));
+            }
+            // Freeform HTML around stray delimiters: handled as raw HTML.
+            $content = (string) $pieces[0]['innerHTML'];
+        }
+
+        if (!empty($block['innerBlocks'])) {
+            return array(
+                'code'   => 'replace_inner_blocks_html',
+                'reason' => sprintf(
+                    "Block '%s' (%s) holds inner blocks. Replacement HTML without block markup would be written beside them, not in their place. Nothing was written.",
+                    $id,
+                    $type
+                ),
+            );
+        }
+
+        $current_tag = $this->gb_root_tag(isset($block['innerHTML']) ? $block['innerHTML'] : '');
+        $new_tag     = $this->gb_root_tag($content);
+        if ($type !== 'core/html' && $current_tag !== '' && $new_tag !== '' && $current_tag !== $new_tag) {
+            return array(
+                'code'   => 'replace_type_mismatch',
+                'reason' => sprintf(
+                    "The replacement HTML is a <%s> element and block '%s' (%s) a <%s> element: written into this block, it would put one block type's markup inside another. Nothing was written. "
+                    . 'Block markup (<!-- wp:... -->) replaces the block with a block of the type it declares.',
+                    $new_tag,
+                    $id,
+                    $type,
+                    $current_tag
+                ),
+            );
+        }
+
+        if ($type !== 'core/html' && $current_tag !== '') {
+            $top = $this->gb_html_top_level($content);
+            if ($top['elements'] === 0 && $top['text'] === 0) {
+                return array(
+                    'code'   => 'replace_html_no_element',
+                    'reason' => sprintf(
+                        "Block '%s' (%s) is a <%s> element, and the replacement HTML holds no element. Nothing was written.",
+                        $id,
+                        $type,
+                        $current_tag
+                    ),
+                );
+            }
+            if ($top['elements'] === 0) {
+                return array(
+                    'code'   => 'replace_html_no_element',
+                    'reason' => sprintf(
+                        "Block '%s' (%s) is a <%s> element, and the replacement is text with no element around it. Nothing was written.",
+                        $id,
+                        $type,
+                        $current_tag
+                    ),
+                );
+            }
+            if ($top['elements'] + $top['text'] > 1) {
+                return array(
+                    'code'   => 'replace_html_multiple_elements',
+                    'reason' => sprintf(
+                        "Block '%s' (%s) is one <%s> element, and the replacement HTML holds %d top-level elements%s. Nothing was written.",
+                        $id,
+                        $type,
+                        $current_tag,
+                        $top['elements'],
+                        $top['text'] > 0 ? ' and text beside them' : ''
+                    ),
+                );
+            }
+        }
+
+        $html  = $this->gb_keep_anchor_on_html($block, $content, $type);
+        $attrs = isset($block['attrs']) && is_array($block['attrs']) ? $block['attrs'] : array();
+        // The anchor attr follows the id the new HTML carries.
+        $root_id = $this->gb_root_id($html);
+        if (isset($attrs['anchor']) && '' !== $root_id) {
+            $attrs['anchor'] = $root_id;
+        }
+        return array('html' => $html, 'attrs' => $attrs);
+    }
+
+    /**
+     * The anchor of a block: the id of its root element, or the anchor attr
+     * an older save kept in its delimiter. '' when it has none.
+     *
+     * @param array  Parsed block.
+     * @return string
+     */
+    private function gb_block_anchor($block)
+    {
+        $id = $this->gb_root_id(isset($block['innerHTML']) ? $block['innerHTML'] : '');
+        if ('' === $id && isset($block['attrs']['anchor']) && is_string($block['attrs']['anchor'])) {
+            $id = $block['attrs']['anchor'];
+        }
+        return $id;
+    }
+
+    /**
+     * Whether a block type declares anchor support (supports.anchor in its
+     * block.json): the blocks whose root element id is their anchor.
+     *
+     * @param string $type Block name.
+     * @return bool
+     */
+    private function gb_supports_anchor($type)
+    {
+        if ('' === $type || !class_exists('WP_Block_Type_Registry')) {
+            return false;
+        }
+        $block_type = WP_Block_Type_Registry::get_instance()->get_registered($type);
+        return $block_type && function_exists('block_has_support') && block_has_support($block_type, array('anchor'));
+    }
+
+    /**
+     * The id attribute of an HTML fragment's root element, '' when it has
+     * none (same root as gb_root_tag()).
+     *
+     * @param string $html HTML fragment.
+     * @return string
+     */
+    private function gb_root_id($html)
+    {
+        if (!preg_match('/^\s*<[a-zA-Z][a-zA-Z0-9-]*\b([^>]*)>/', (string) $html, $m)) {
+            return '';
+        }
+        if (!preg_match('/\sid\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>"\']+))/i', ' ' . $m[1], $id)) {
+            return '';
+        }
+        $value = isset($id[3]) && '' !== $id[3] ? $id[3] : (isset($id[2]) && '' !== $id[2] ? $id[2] : $id[1]);
+        return html_entity_decode($value, ENT_QUOTES);
+    }
+
+    /**
+     * Writes an id on the root element of an HTML fragment.
+     *
+     * @param string $html HTML fragment whose root element has no id.
+     * @param string $id   Anchor.
+     * @return string
+     */
+    private function gb_with_root_id($html, $id)
+    {
+        return (string) preg_replace_callback(
+            '/^(\s*<[a-zA-Z][a-zA-Z0-9-]*)\b/',
+            function ($m) use ($id) {
+                return $m[1] . ' id="' . esc_attr($id) . '"';
+            },
+            (string) $html,
+            1
+        );
+    }
+
+    /**
+     * Keeps a block's anchor through a replace by raw HTML: when the block
+     * type supports an anchor, the block has one and the new HTML's root
+     * element carries no id, the existing id goes on that root element. A new
+     * HTML with its own id replaces the anchor.
+     *
+     * @param array  $block   Parsed target block.
+     * @param string $content Replacement HTML (same root element).
+     * @param string $type    Block name.
+     * @return string
+     */
+    private function gb_keep_anchor_on_html($block, $content, $type)
+    {
+        $anchor = $this->gb_block_anchor($block);
+        if ('' === $anchor || '' !== $this->gb_root_id($content) || '' === $this->gb_root_tag($content) || !$this->gb_supports_anchor($type)) {
+            return $content;
+        }
+        return $this->gb_with_root_id($content, $anchor);
+    }
+
+    /**
+     * Keeps a block's anchor through a replace by block markup: when both the
+     * target and the new block support an anchor, the target has one and the
+     * new block declares none (no id on its root element, no anchor attr),
+     * the existing id goes on the new root element, and the anchor attr too
+     * when the target had it. A new block with its own id replaces the anchor.
+     *
+     * @param array $block Parsed target block.
+     * @param array $new   Parsed replacement block.
+     * @return array The replacement block.
+     */
+    private function gb_keep_anchor_on_block($block, $new)
+    {
+        $anchor   = $this->gb_block_anchor($block);
+        $new_type = isset($new['blockName']) ? (string) $new['blockName'] : '';
+        $type     = isset($block['blockName']) ? (string) $block['blockName'] : '';
+        if ('' === $anchor || '' !== $this->gb_block_anchor($new) || !$this->gb_supports_anchor($type) || !$this->gb_supports_anchor($new_type)) {
+            return $new;
+        }
+
+        if ('' !== $this->gb_root_tag(isset($new['innerHTML']) ? $new['innerHTML'] : '')) {
+            $new['innerHTML'] = $this->gb_with_root_id($new['innerHTML'], $anchor);
+            // The root element opens in the first HTML chunk of innerContent.
+            foreach ($new['innerContent'] as $i => $chunk) {
+                if (is_string($chunk)) {
+                    if ('' !== $this->gb_root_tag($chunk)) {
+                        $new['innerContent'][$i] = $this->gb_with_root_id($chunk, $anchor);
+                    }
+                    break;
+                }
+            }
+        }
+        if (isset($block['attrs']['anchor'])) {
+            $new['attrs']['anchor'] = $anchor;
+        }
+        return $new;
+    }
+
+    /**
+     * Counts what sits at the top level of an HTML fragment: elements, and
+     * runs of text that are not blank. Comments are skipped; void and
+     * self-closing elements count as elements; a closing tag with no matching
+     * open element is ignored.
+     *
+     * @param string $html HTML fragment.
+     * @return array{elements: int, text: int}
+     */
+    private function gb_html_top_level($html)
+    {
+        $void  = array('area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr');
+        $stack = array();
+        $count = array('elements' => 0, 'text' => 0);
+
+        preg_match_all('/<!--.*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*?(\/?)>|[^<]+|</s', (string) $html, $tokens, PREG_SET_ORDER);
+        foreach ($tokens as $t) {
+            if (strpos($t[0], '<!--') === 0) {
+                continue;
+            }
+            if (!isset($t[2]) || $t[2] === '') {
+                // Text, or a lone '<'.
+                if (empty($stack) && trim($t[0]) !== '') {
+                    $count['text']++;
+                }
+                continue;
+            }
+            $name = strtolower($t[2]);
+            if ($t[1] === '/') {
+                // Closes the innermost open element of that name.
+                for ($at = count($stack) - 1; $at >= 0; $at--) {
+                    if ($stack[$at] === $name) {
+                        $stack = array_slice($stack, 0, $at);
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (empty($stack)) {
+                $count['elements']++;
+            }
+            if (!in_array($name, $void, true) && $t[3] !== '/') {
+                $stack[] = $name;
+            }
+        }
+        return $count;
+    }
+
+    /**
+     * What an array item (RankMath FAQ question, Kadence accordion pane…)
+     * receives from replacement content: its HTML. Block markup holding one
+     * block gives that block's full HTML, inner blocks included, without the
+     * delimiters; several blocks are refused like a block replace.
+     *
+     * @param string $content Sanitized replacement content.
+     * @param string $id      Target item ID, quoted in the refusal.
+     * @return array ['html' => string] or ['code' => string, 'reason' => string]
+     */
+    private function gb_item_replacement($content, $id)
+    {
+        $pieces = $this->gb_replacement_pieces($content);
+        if ($pieces !== null && count($pieces) > 1) {
+            return $this->gb_multiple_blocks_refusal(count($pieces), $id);
+        }
+        if ($pieces !== null && count($pieces) === 1) {
+            return array('html' => $this->gb_block_html($pieces[0]));
+        }
+        return array('html' => $content);
+    }
+
+    /**
+     * Splits replacement content holding block markup into its pieces: each
+     * block, and each run of freeform HTML between blocks that is not blank.
+     *
+     * @param string $content Replacement content.
+     * @return array|null Parsed pieces, or null when the content holds no block delimiter.
+     */
+    private function gb_replacement_pieces($content)
+    {
+        if (!preg_match('/<!--\s+\/?wp:/', (string) $content) || !function_exists('parse_blocks')) {
+            return null;
+        }
+        $pieces = array();
+        foreach (parse_blocks((string) $content) as $parsed) {
+            if (!empty($parsed['blockName']) || '' !== trim((string) ($parsed['innerHTML'] ?? ''))) {
+                $pieces[] = $parsed;
+            }
+        }
+        return $pieces;
+    }
+
+    /**
+     * The replace_multiple_blocks refusal.
+     *
+     * @param int    $count Number of blocks in the replacement content.
+     * @param string $id    Target block ID.
+     * @return array ['code' => string, 'reason' => string]
+     */
+    private function gb_multiple_blocks_refusal($count, $id)
+    {
+        return array(
+            'code'   => 'replace_multiple_blocks',
+            'reason' => sprintf(
+                "The replacement content holds %d blocks, and a replace writes one block in place of block '%s'. Nothing was written. "
+                . 'insert_before / insert_after add blocks next to it.',
+                $count,
+                $id
+            ),
+        );
+    }
+
+    /**
+     * A parsed block's HTML without its delimiters, inner blocks included in
+     * their place.
+     *
+     * @param array $block Parsed block.
+     * @return string
+     */
+    private function gb_block_html($block)
+    {
+        if (empty($block['innerContent']) || !is_array($block['innerContent'])) {
+            return isset($block['innerHTML']) ? (string) $block['innerHTML'] : '';
+        }
+        $html  = '';
+        $child = 0;
+        foreach ($block['innerContent'] as $chunk) {
+            if (is_string($chunk)) {
+                $html .= $chunk;
+            } elseif (isset($block['innerBlocks'][$child])) {
+                $html .= $this->gb_block_html($block['innerBlocks'][$child++]);
+            }
+        }
+        return $html;
+    }
+
+    /**
+     * Lower-case name of the first element of an HTML fragment, '' when it does
+     * not start with an element.
+     *
+     * @param string $html HTML fragment.
+     * @return string
+     */
+    private function gb_root_tag($html)
+    {
+        return preg_match('/^\s*<([a-zA-Z][a-zA-Z0-9-]*)/', (string) $html, $m) ? strtolower($m[1]) : '';
+    }
+
+    /**
+     * After the block at $path was replaced whole: drops the path map entries
+     * of the blocks that were nested under it, and records whether the block
+     * now at $path holds inner blocks.
+     *
+     * @param array &$map              Path map (modified in-place).
+     * @param array  $path             Path of the replaced block.
+     * @param bool   $has_inner_blocks Whether the replacement holds inner blocks.
+     */
+    private function gb_map_forget_descendants(&$map, $path, $has_inner_blocks)
+    {
+        $depth = count($path);
+        foreach ($map as $key => $e) {
+            if (count($e['path']) > $depth && array_slice($e['path'], 0, $depth) === $path) {
+                unset($map[$key]);
+            } elseif ($e['path'] === $path) {
+                $map[$key]['has_inner_blocks'] = $has_inner_blocks;
+            }
+        }
     }
 
     /**
@@ -4309,17 +5711,17 @@ class WP2AI_REST_API
         $entry = $this->gb_path_resolve($map, $id);
         if ($entry === null) {
             $dir = $before ? 'insert_before' : 'insert_after';
-            return array('success' => false, 'reason' => "Block '{$id}' not found. Re-call GET /blocks to get the current block list.");
+            return array('success' => false, 'code' => 'block_not_found', 'reason' => "Block '{$id}' not found. GET /blocks returns the current block list.");
         }
         if (!$entry['top_level']) {
             $dir = $before ? 'insert_before' : 'insert_after';
-            return array('success' => false, 'reason' => "Block '{$id}' is nested inside a structural container. {$dir} only works on top-level blocks (top_level=true in GET /blocks). Use replace for nested blocks.");
+            return array('success' => false, 'code' => 'block_not_top_level', 'reason' => "Block '{$id}' is nested inside a structural container. {$dir} only works on top-level blocks (top_level=true in GET /blocks). Nested blocks accept replace.");
         }
 
         $new_blocks = parse_blocks($this->kses_written_content($content));
         $new_blocks = array_values(array_filter($new_blocks, function($b) { return !empty($b['blockName']); }));
         if (empty($new_blocks)) {
-            return array('success' => false, 'reason' => 'No valid blocks found in the provided content.');
+            return array('success' => false, 'code' => 'no_valid_blocks', 'reason' => 'No valid blocks found in the provided content.');
         }
 
         // Insert at the correct position.
@@ -4353,23 +5755,23 @@ class WP2AI_REST_API
         $to_entry   = $this->gb_path_resolve($map, $to);
 
         if ($from_entry === null) {
-            return array('success' => false, 'reason' => "Source block '{$from}' not found at top level. move only works on top-level blocks (top_level=true in GET /blocks).");
+            return array('success' => false, 'code' => 'block_not_top_level', 'reason' => "Source block '{$from}' not found at top level. move only works on top-level blocks (top_level=true in GET /blocks).");
         }
         if ($to_entry === null) {
-            return array('success' => false, 'reason' => "Target block '{$to}' not found at top level.");
+            return array('success' => false, 'code' => 'block_not_top_level', 'reason' => "Target block '{$to}' not found at top level.");
         }
         if (!$from_entry['top_level']) {
-            return array('success' => false, 'reason' => "Source block '{$from}' is nested — move only works on top-level blocks.");
+            return array('success' => false, 'code' => 'block_not_top_level', 'reason' => "Source block '{$from}' is nested — move only works on top-level blocks.");
         }
         if (!$to_entry['top_level']) {
-            return array('success' => false, 'reason' => "Target block '{$to}' is nested — move only works on top-level blocks.");
+            return array('success' => false, 'code' => 'block_not_top_level', 'reason' => "Target block '{$to}' is nested — move only works on top-level blocks.");
         }
 
         $from_idx = $from_entry['local_idx'];
         $to_idx   = $to_entry['local_idx'];
 
         if ($from_idx === $to_idx) {
-            return array('success' => false, 'reason' => 'Source and target blocks are the same — nothing to move.');
+            return array('success' => false, 'code' => 'move_same_block', 'reason' => 'Source and target blocks are the same — nothing to move.');
         }
 
         $moved = $gb_blocks[$from_idx];
@@ -4727,23 +6129,27 @@ class WP2AI_REST_API
      *
      * @param string $post_content Current post_content.
      * @param int    $index        Flat block index from the GET /blocks enumeration.
-     * @param string $new_content  Replacement innerHTML.
-     * @return array ['success' => bool, 'content' => string, 'reason' => string]
+     * @param string $new_content  Replacement content, written as gb_block_replacement() decides.
+     * @return array ['success' => bool, 'content' => string, 'reason' => string, 'code' => string on a refusal]
      */
     private function gb_replace_by_index($post_content, $index, $new_content)
     {
         if (!function_exists('parse_blocks') || !function_exists('serialize_blocks')) {
-            return array('success' => false, 'reason' => 'parse_blocks not available.');
+            return array('success' => false, 'code' => 'parser_unavailable', 'reason' => 'parse_blocks not available.');
         }
 
         $blocks        = parse_blocks($post_content);
         $current_index = 0;
         $found         = false;
+        $error         = null;
 
-        $this->gb_replace_recursive_by_index($blocks, $index, $new_content, $current_index, $found);
+        $this->gb_replace_recursive_by_index($blocks, $index, $new_content, $current_index, $found, $error);
 
+        if ($error !== null) {
+            return array('success' => false) + $error;
+        }
         if (!$found) {
-            return array('success' => false, 'reason' => "Block at index {$index} not found.");
+            return array('success' => false, 'code' => 'block_not_found', 'reason' => "Block at index {$index} not found.");
         }
         return array('success' => true, 'content' => serialize_blocks($blocks));
     }
@@ -4753,11 +6159,12 @@ class WP2AI_REST_API
      *
      * @param array  &$blocks       Blocks array (passed by reference).
      * @param int     $target       Target flat index.
-     * @param string  $new_content  Replacement innerHTML.
+     * @param string  $new_content  Replacement content.
      * @param int    &$current      Running flat index counter.
-     * @param bool   &$found        Set to true when target is replaced.
+     * @param bool   &$found        Set to true when target is reached.
+     * @param array|null &$error    Set to the refusal of gb_block_replacement(), nothing written.
      */
-    private function gb_replace_recursive_by_index(&$blocks, $target, $new_content, &$current, &$found)
+    private function gb_replace_recursive_by_index(&$blocks, $target, $new_content, &$current, &$found, &$error = null)
     {
         $structural = array('core/columns','core/column','core/group','core/cover','core/media-text','core/details','core/template-part');
 
@@ -4769,9 +6176,17 @@ class WP2AI_REST_API
 
             if (!$is_structural) {
                 if ($current === $target) {
-                    $block['innerHTML']    = $new_content;
-                    if (!empty($block['innerContent'])) {
-                        $block['innerContent'][0] = $new_content;
+                    $replacement = $this->gb_block_replacement($block, $new_content, 'gb-' . $target);
+                    if (isset($replacement['code'])) {
+                        $error = $replacement;
+                    } elseif (isset($replacement['block'])) {
+                        $block = $replacement['block'];
+                    } else {
+                        $block['innerHTML'] = $replacement['html'];
+                        $block['attrs']     = $replacement['attrs'];
+                        if (!empty($block['innerContent'])) {
+                            $block['innerContent'][0] = $replacement['html'];
+                        }
                     }
                     $found = true;
                     return;
@@ -4780,7 +6195,7 @@ class WP2AI_REST_API
             }
 
             if (!empty($block['innerBlocks'])) {
-                $this->gb_replace_recursive_by_index($block['innerBlocks'], $target, $new_content, $current, $found);
+                $this->gb_replace_recursive_by_index($block['innerBlocks'], $target, $new_content, $current, $found, $error);
             }
         }
         unset($block);
@@ -5239,19 +6654,19 @@ class WP2AI_REST_API
 
         $map = $this->el_atomic_write_fields();
         if (!isset($map[$type])) {
-            return array('error' => "Widget '{$widget_id}' is an Elementor V4 atomic widget ('{$type}') with no writable text field supported yet: edit it in the Elementor editor.");
+            return array('code' => 'atomic_widget_not_writable', 'error' => "Widget '{$widget_id}' is an Elementor V4 atomic widget ('{$type}') with no writable text field supported yet: it is editable in the Elementor editor only.");
         }
 
         if ($field === null || $field === '') {
             $field = (string) array_search('text', $map[$type], true);
         }
         if (!isset($map[$type][$field])) {
-            return array('error' => "Field '{$field}' of atomic widget '{$widget_id}' ('{$type}') is not writable. Writable fields: " . implode(', ', array_keys($map[$type])) . '.');
+            return array('code' => 'atomic_field_not_writable', 'error' => "Field '{$field}' of atomic widget '{$widget_id}' ('{$type}') is not writable. Writable fields: " . implode(', ', array_keys($map[$type])) . '.');
         }
 
         $existing = (isset($widget['settings'][$field]) && is_array($widget['settings'][$field])) ? $widget['settings'][$field] : null;
         if ($existing !== null && isset($existing['$$type']) && in_array($existing['$$type'], array('dynamic', 'overridable'), true)) {
-            return array('error' => "Field '{$field}' of atomic widget '{$widget_id}' is bound to a " . ($existing['$$type'] === 'dynamic' ? 'dynamic tag' : 'component override') . ': edit it in the Elementor editor.');
+            return array('code' => 'atomic_field_bound', 'error' => "Field '{$field}' of atomic widget '{$widget_id}' is bound to a " . ($existing['$$type'] === 'dynamic' ? 'dynamic tag' : 'component override') . ': it is editable in the Elementor editor only.');
         }
 
         $raw        = (string) $raw;
@@ -5271,7 +6686,7 @@ class WP2AI_REST_API
                 // does not leave their code behind as visible text.
                 $clean = trim(wp_kses($this->sanitize_written_markup($raw), $kses));
                 if (trim(wp_strip_all_tags($clean)) === '') {
-                    return array('error' => "Refusing to write an empty text to atomic widget '{$widget_id}'.");
+                    return array('code' => 'atomic_empty_text', 'error' => "Refusing to write an empty text to atomic widget '{$widget_id}'.");
                 }
                 foreach (array('escaped-html', 'html', 'string') as $text_type) {
                     $candidates[] = array('$$type' => $text_type, 'value' => $clean);
@@ -5281,7 +6696,7 @@ class WP2AI_REST_API
             case 'heading_tag':
                 $tag = strtolower(trim(wp_strip_all_tags($raw)));
                 if (!preg_match('/^h[1-6]$/', $tag)) {
-                    return array('error' => "Heading tag '{$tag}' is not one of h1-h6.");
+                    return array('code' => 'atomic_invalid_heading_tag', 'error' => "Heading tag '{$tag}' is not one of h1-h6.");
                 }
                 $candidates[] = array('$$type' => 'string', 'value' => $tag);
                 break;
@@ -5290,7 +6705,7 @@ class WP2AI_REST_API
                 $url   = trim(wp_strip_all_tags($raw));
                 $probe = strtolower((string) preg_replace('#[\s\x00-\x1f]+#', '', html_entity_decode($url, ENT_QUOTES | ENT_HTML5, 'UTF-8')));
                 if ($url === '' || preg_match('#^(?:javascript|vbscript|data):#', $probe)) {
-                    return array('error' => "Refusing link '{$url}' for atomic widget '{$widget_id}': empty or script-bearing URL.");
+                    return array('code' => 'atomic_unsafe_link', 'error' => "Refusing link '{$url}' for atomic widget '{$widget_id}': empty or script-bearing URL.");
                 }
                 $kept = ($existing !== null && ($existing['$$type'] ?? '') === 'link' && isset($existing['value']) && is_array($existing['value']))
                     ? $existing['value']
@@ -5319,7 +6734,7 @@ class WP2AI_REST_API
             }
         }
 
-        return array('error' => "Elementor's own validation did not accept the value for '{$field}' of atomic widget '{$widget_id}' ('{$type}'), or its widget schema is not available in this request: nothing was written.");
+        return array('code' => 'atomic_value_rejected', 'error' => "Elementor's own validation did not accept the value for '{$field}' of atomic widget '{$widget_id}' ('{$type}'), or its widget schema is not available in this request: nothing was written.");
     }
 
     /**
@@ -5482,7 +6897,7 @@ class WP2AI_REST_API
     {
         preg_match_all('/(<h[1-6][^>]*>.*?<\/h[1-6]>|<p[^>]*>.*?<\/p>)/is', $post_content, $matches, PREG_OFFSET_CAPTURE);
         if (!isset($matches[0][$index])) {
-            return array('success' => false, 'reason' => "Classic block at index {$index} not found.");
+            return array('success' => false, 'code' => 'block_not_found', 'reason' => "Classic block at index {$index} not found.");
         }
         $offset = $matches[0][$index][1];
         $length = strlen($matches[0][$index][0]);
@@ -5502,7 +6917,7 @@ class WP2AI_REST_API
     {
         preg_match_all('/(<h[1-6][^>]*>.*?<\/h[1-6]>|<p[^>]*>.*?<\/p>)/is', $post_content, $matches, PREG_OFFSET_CAPTURE);
         if (!isset($matches[0][$index])) {
-            return array('success' => false, 'reason' => "Classic block at index {$index} not found.");
+            return array('success' => false, 'code' => 'block_not_found', 'reason' => "Classic block at index {$index} not found.");
         }
         $match  = $matches[0][$index];
         $offset = $before ? $match[1] : $match[1] + strlen($match[0]);
@@ -5520,7 +6935,7 @@ class WP2AI_REST_API
     {
         preg_match_all('/(<h[1-6][^>]*>.*?<\/h[1-6]>|<p[^>]*>.*?<\/p>)/is', $post_content, $matches, PREG_OFFSET_CAPTURE);
         if (!isset($matches[0][$index])) {
-            return array('success' => false, 'reason' => "Classic block at index {$index} not found.");
+            return array('success' => false, 'code' => 'block_not_found', 'reason' => "Classic block at index {$index} not found.");
         }
         $offset = $matches[0][$index][1];
         $length = strlen($matches[0][$index][0]);
@@ -5977,7 +7392,7 @@ class WP2AI_REST_API
         $fields  = isset($body['fields']) && is_array($body['fields']) ? $body['fields'] : array();
 
         if (empty($fields)) {
-            return $this->error_response('missing_fields', 'fields object is required and must not be empty.', 400);
+            return $this->error_response('missing_fields', 'fields object is missing or empty.', 400);
         }
 
         // Reuse the existing execute_update_post() logic — same field support,
@@ -6040,14 +7455,14 @@ class WP2AI_REST_API
         $status   = isset($body['status']) ? sanitize_key((string) $body['status']) : '';
 
         if (empty($post_ids)) {
-            return $this->error_response('missing_post_ids', 'post_ids array is required and must not be empty.', 400);
+            return $this->error_response('missing_post_ids', 'post_ids array is missing or empty.', 400);
         }
 
         $allowed_statuses = array('publish', 'draft', 'private', 'trash');
         if (! in_array($status, $allowed_statuses, true)) {
             return $this->error_response(
                 'invalid_status',
-                'status must be one of: ' . implode(', ', $allowed_statuses) . '.',
+                'Accepted status values: ' . implode(', ', $allowed_statuses) . '.',
                 400
             );
         }
@@ -6073,7 +7488,7 @@ class WP2AI_REST_API
         $post_ids = array_values(array_filter($post_ids));
 
         if (empty($post_ids)) {
-            return $this->error_response('invalid_post_ids', 'post_ids must contain valid positive integers.', 400);
+            return $this->error_response('invalid_post_ids', 'post_ids holds a value that is not a positive integer.', 400);
         }
 
         $results   = array();
@@ -6099,6 +7514,7 @@ class WP2AI_REST_API
                     'wp_post_id' => $post_id,
                     'success'    => false,
                     'error'      => $result->get_error_message(),
+                    'code'       => $result->get_error_code(),
                 );
                 $failed++;
             } else {
@@ -6112,6 +7528,7 @@ class WP2AI_REST_API
 
         return new WP_REST_Response(array(
             'success'   => $failed === 0,
+            'code'      => $failed === 0 ? null : 'posts_failed',
             'processed' => $succeeded,
             'failed'    => $failed,
             'results'   => $results,
@@ -6191,7 +7608,7 @@ class WP2AI_REST_API
     {
         $invalid = new WP_Error(
             'invalid_date',
-            'date must be "Y-m-d H:i:s" in the site\'s local time (e.g. "2026-01-31 09:00:00"), or an ISO 8601 date with an explicit offset (e.g. "2026-01-31T08:00:00Z" or "2026-01-31T09:00:00+01:00"), and a real calendar date and time.'
+            'Accepted date: "Y-m-d H:i:s" in the site\'s local time (e.g. "2026-01-31 09:00:00"), or an ISO 8601 date with an explicit offset (e.g. "2026-01-31T08:00:00Z" or "2026-01-31T09:00:00+01:00"), and a real calendar date and time.'
         );
         if (!is_string($value)) {
             return $invalid;
@@ -6371,8 +7788,13 @@ class WP2AI_REST_API
         }
 
         // Featured image: set_post_thumbnail expects an attachment ID
+        $featured_before = null;
         if (isset($fields['featured_image_id'])) {
-            $attachment_id = (int) $fields['featured_image_id'];
+            // Read on the site before the write, 0 for none: the undo puts it
+            // back (snapshot_before), as long as the image is still the one
+            // this write left (featured_image_set, read after it).
+            $featured_before = (int) get_post_thumbnail_id($wp_post_id);
+            $attachment_id   = (int) $fields['featured_image_id'];
             if ($attachment_id > 0) {
                 set_post_thumbnail($wp_post_id, $attachment_id);
                 $updated[] = 'featured_image_id';
@@ -6381,6 +7803,8 @@ class WP2AI_REST_API
                 delete_post_thumbnail($wp_post_id);
                 $updated[] = 'featured_image_id_removed';
             }
+            $snapshot_before['featured_image_id']  = $featured_before;
+            $snapshot_before['featured_image_set'] = (int) get_post_thumbnail_id($wp_post_id);
         }
 
         // Featured image alt text — stored as _wp_attachment_image_alt on the attachment post.
@@ -6418,6 +7842,9 @@ class WP2AI_REST_API
             // SEO meta). Stored by MCP in action_logs.snapshot_before for rollback.
             'snapshot_before' => ! empty($snapshot_before) ? $snapshot_before : null,
         );
+        if (null !== $featured_before) {
+            $result['before'] = array('featured_image_id' => $featured_before);
+        }
         if (isset($seo_targets)) {
             $result['seo_plugins'] = $seo_targets;
         }
@@ -6448,7 +7875,7 @@ class WP2AI_REST_API
         $posts = isset($body['posts']) && is_array($body['posts']) ? $body['posts'] : array();
 
         if (empty($posts)) {
-            return $this->error_response('missing_posts', 'posts array is required and must not be empty.', 400);
+            return $this->error_response('missing_posts', 'posts array is missing or empty.', 400);
         }
 
         $results  = array();
@@ -6468,6 +7895,7 @@ class WP2AI_REST_API
                     'success'    => false,
                     'error'      => $result->get_error_message(),
                     'error_code' => $result->get_error_code(),
+                    'code'       => $result->get_error_code(),
                 ) + $this->error_element($result);
                 $failures++;
             } else {
@@ -6478,6 +7906,7 @@ class WP2AI_REST_API
 
         return new WP_REST_Response($this->with_removed_elements(array(
             'success'  => $failures === 0,
+            'code'     => $failures === 0 ? null : 'posts_failed',
             'synced'   => $success,
             'failed'   => $failures,
             'results'  => $results,
@@ -7037,7 +8466,7 @@ class WP2AI_REST_API
      */
     private function read_post_processing_queue()
     {
-        $raw = get_option(self::POST_PROCESSING_QUEUE_OPTION, array());
+        $raw = $this->read_connection_queue(self::POST_PROCESSING_QUEUE_OPTION);
         if (!is_array($raw) || (isset($raw['items']) && !is_array($raw['items']))) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
             error_log(sprintf('wp2ai: the local post-processing queue was unreadable (%s) and is started afresh.', is_array($raw) ? 'items of type ' . gettype($raw['items']) : gettype($raw)));
@@ -7092,7 +8521,7 @@ class WP2AI_REST_API
             delete_option(self::POST_PROCESSING_QUEUE_OPTION);
             return;
         }
-        update_option(self::POST_PROCESSING_QUEUE_OPTION, array('items' => $items, 'next_at' => (int) $next_at), false);
+        $this->write_connection_queue(self::POST_PROCESSING_QUEUE_OPTION, array('items' => $items, 'next_at' => (int) $next_at));
     }
 
     /**
@@ -7244,7 +8673,7 @@ class WP2AI_REST_API
             array_shift($reports);
             $dropped++;
         }
-        update_option(self::POST_PROCESSING_ABANDONS_OPTION, array('reports' => $reports, 'dropped' => $dropped, 'next_at' => $state['next_at']), false);
+        $this->write_connection_queue(self::POST_PROCESSING_ABANDONS_OPTION, array('reports' => $reports, 'dropped' => $dropped, 'next_at' => $state['next_at']));
         if ('local_queue_full' === $cause) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
             error_log(sprintf('wp2ai: post %d not queued for wp2ai processing — the local queue already holds %d posts. Given up, reported to wp2ai.', (int) $post_id, self::POST_PROCESSING_QUEUE_MAX));
@@ -7258,7 +8687,7 @@ class WP2AI_REST_API
      */
     private function read_post_processing_abandons()
     {
-        $raw = get_option(self::POST_PROCESSING_ABANDONS_OPTION, array());
+        $raw = $this->read_connection_queue(self::POST_PROCESSING_ABANDONS_OPTION);
         if (!is_array($raw) || (isset($raw['reports']) && !is_array($raw['reports']))) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
             error_log('wp2ai: the given-up post-processing requests waiting to be reported were unreadable and are started afresh.');
@@ -7323,11 +8752,11 @@ class WP2AI_REST_API
             }
             return;
         }
-        update_option(self::POST_PROCESSING_ABANDONS_OPTION, array(
+        $this->write_connection_queue(self::POST_PROCESSING_ABANDONS_OPTION, array(
             'reports' => $state['reports'],
             'dropped' => $state['dropped'],
             'next_at' => time() + self::API_RETRY_MAX_DELAY,
-        ), false);
+        ));
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
         error_log(sprintf(
             'wp2ai: %d given-up post-processing requests not reported to wp2ai — %s%s. Kept, next try in %ds.',
@@ -7724,7 +9153,7 @@ class WP2AI_REST_API
     private function read_template_changes()
     {
         $empty_overflow = array('count' => 0, 'first_changed_at' => 0, 'last_changed_at' => 0);
-        $raw = get_option(self::TEMPLATE_CHANGES_OPTION, array());
+        $raw = $this->read_connection_queue(self::TEMPLATE_CHANGES_OPTION);
         if (!is_array($raw) || (isset($raw['items']) && !is_array($raw['items']))) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
             error_log('wp2ai: the local queue of template changes was unreadable and is started afresh.');
@@ -7789,7 +9218,7 @@ class WP2AI_REST_API
             delete_option(self::TEMPLATE_CHANGES_OPTION);
             return;
         }
-        update_option(self::TEMPLATE_CHANGES_OPTION, $state, false);
+        $this->write_connection_queue(self::TEMPLATE_CHANGES_OPTION, $state);
     }
 
     /**
@@ -8016,7 +9445,7 @@ class WP2AI_REST_API
      */
     private function keep_failed_post_pushes(array $post_ids)
     {
-        $state = (array) get_option(self::POST_PUSH_RETRY_OPTION, array());
+        $state = (array) $this->read_connection_queue(self::POST_PUSH_RETRY_OPTION);
         $ids   = isset($state['ids']) ? (array) $state['ids'] : array();
         foreach ($post_ids as $id) {
             if (!isset($ids[(int) $id])) {
@@ -8027,7 +9456,7 @@ class WP2AI_REST_API
         if (!isset($state['next_at'])) {
             $state['next_at'] = 0;
         }
-        update_option(self::POST_PUSH_RETRY_OPTION, $state, false);
+        $this->write_connection_queue(self::POST_PUSH_RETRY_OPTION, $state);
     }
 
     /**
@@ -8048,7 +9477,7 @@ class WP2AI_REST_API
      */
     private function retry_failed_post_pushes($connector_id, $connector_secret)
     {
-        $state = (array) get_option(self::POST_PUSH_RETRY_OPTION, array());
+        $state = (array) $this->read_connection_queue(self::POST_PUSH_RETRY_OPTION);
         if (empty($state['ids']) || (!empty($state['next_at']) && time() < (int) $state['next_at'])) {
             return;
         }
@@ -8116,7 +9545,7 @@ class WP2AI_REST_API
             delete_option(self::POST_PUSH_RETRY_OPTION);
             return;
         }
-        update_option(self::POST_PUSH_RETRY_OPTION, array('ids' => $ids, 'next_at' => (int) $next_at), false);
+        $this->write_connection_queue(self::POST_PUSH_RETRY_OPTION, array('ids' => $ids, 'next_at' => (int) $next_at));
     }
 
     /**
@@ -8233,16 +9662,16 @@ class WP2AI_REST_API
      */
     private function queue_post_change_notification($post_id, $event_type)
     {
-        $queue = (array) get_option(self::POST_CHANGE_QUEUE_OPTION, array());
+        $queue = (array) $this->read_connection_queue(self::POST_CHANGE_QUEUE_OPTION);
         $items = isset($queue['items']) ? (array) $queue['items'] : array();
         $key   = (int) $post_id . ':' . $event_type;
         if (!isset($items[$key])) {
             $items[$key] = array('post_id' => (int) $post_id, 'event_type' => $event_type, 'attempts' => 0);
         }
-        update_option(self::POST_CHANGE_QUEUE_OPTION, array(
+        $this->write_connection_queue(self::POST_CHANGE_QUEUE_OPTION, array(
             'items'   => $items,
             'next_at' => isset($queue['next_at']) ? (int) $queue['next_at'] : 0,
-        ), false);
+        ));
 
         if (!self::$post_change_shutdown_hooked) {
             self::$post_change_shutdown_hooked = true;
@@ -8284,7 +9713,7 @@ class WP2AI_REST_API
      */
     private function flush_post_change_notifications($connector_id, $connector_secret)
     {
-        $queue = (array) get_option(self::POST_CHANGE_QUEUE_OPTION, array());
+        $queue = (array) $this->read_connection_queue(self::POST_CHANGE_QUEUE_OPTION);
         $items = isset($queue['items']) ? (array) $queue['items'] : array();
         if (empty($items) || (!empty($queue['next_at']) && time() < (int) $queue['next_at'])) {
             return;
@@ -8345,7 +9774,7 @@ class WP2AI_REST_API
             delete_option(self::POST_CHANGE_QUEUE_OPTION);
             return;
         }
-        update_option(self::POST_CHANGE_QUEUE_OPTION, array('items' => $items, 'next_at' => $next_at), false);
+        $this->write_connection_queue(self::POST_CHANGE_QUEUE_OPTION, array('items' => $items, 'next_at' => $next_at));
     }
 
     // ─── WP Cron: poll pending events ────────────────────────────────────────
@@ -8560,9 +9989,11 @@ class WP2AI_REST_API
         // Store SEO fields on the revision post itself, under wp2ai's own keys,
         // whatever the SEO plugin: handle_apply_revision() writes them to the
         // active one(s) at validation time.
+        // Each revision meta that does not land is reported in not_written.
+        $not_written = array();
         foreach (self::REVISION_SEO_META_KEYS as $field => $meta_key) {
             if (!empty($proposed_fields[$field])) {
-                update_metadata('post', $revision_id, $meta_key, wp_slash(sanitize_text_field((string) $proposed_fields[$field])));
+                $this->put_revision_meta($revision_id, $meta_key, sanitize_text_field((string) $proposed_fields[$field]), $not_written);
             }
         }
 
@@ -8594,8 +10025,13 @@ class WP2AI_REST_API
                 $projected_el_data = $el_decoded;
                 $el_encoded = wp_json_encode($el_decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                 if ($el_encoded !== false) {
-                    update_metadata('post', $revision_id, '_elementor_data', wp_slash($el_encoded));
+                    $this->put_revision_meta($revision_id, '_elementor_data', $el_encoded, $not_written);
+                } else {
+                    $not_written[] = array('meta' => '_elementor_data', 'code' => 'elementor_data_invalid');
                 }
+            } else {
+                // Not a JSON tree: nothing is stored.
+                $not_written[] = array('meta' => '_elementor_data', 'code' => 'elementor_data_invalid');
             }
         } elseif (!empty($revision_data)) {
             // No patched Elementor data provided: snapshot current live data on the revision
@@ -8603,7 +10039,7 @@ class WP2AI_REST_API
             // Copied verbatim (no re-encoding) — only the slashing is corrected.
             $current_el = get_post_meta($post_id, '_elementor_data', true);
             if (!empty($current_el)) {
-                update_metadata('post', $revision_id, '_elementor_data', wp_slash($current_el));
+                $this->put_revision_meta($revision_id, '_elementor_data', $current_el, $not_written);
             }
         }
 
@@ -8625,7 +10061,7 @@ class WP2AI_REST_API
         } elseif (!empty($revision_data)) {
             $current_bricks = get_post_meta($post_id, '_bricks_page_content_2', true);
             if (!empty($current_bricks)) {
-                update_metadata('post', $revision_id, '_bricks_page_content_2', wp_slash($current_bricks));
+                $this->put_revision_meta($revision_id, '_bricks_page_content_2', $current_bricks, $not_written);
             }
         }
 
@@ -8639,18 +10075,22 @@ class WP2AI_REST_API
         // delete_post_meta at validation time. Merged into _wp2ai_fields_changed so
         // the targeted update path is triggered even when only deletions are requested.
         if (!empty($fields_to_delete)) {
-            update_metadata('post', $revision_id, '_wp2ai_fields_to_delete', implode(',', $fields_to_delete));
+            $delete_raw = implode(',', $fields_to_delete);
+            $this->note_revision_meta(update_metadata('post', $revision_id, '_wp2ai_fields_to_delete', $delete_raw), $revision_id, '_wp2ai_fields_to_delete', wp_unslash($delete_raw), $not_written);
             $changed_keys = array_values(array_unique(array_merge($changed_keys, $fields_to_delete)));
         }
 
         if (!empty($changed_keys)) {
-            update_metadata('post', $revision_id, '_wp2ai_fields_changed', implode(',', $changed_keys));
+            $fields_raw = implode(',', $changed_keys);
+            $this->note_revision_meta(update_metadata('post', $revision_id, '_wp2ai_fields_changed', $fields_raw), $revision_id, '_wp2ai_fields_changed', wp_unslash($fields_raw), $not_written);
         }
 
         // Fingerprint the live state this proposal was computed from. The live post
         // is untouched by _wp_put_post_revision(), so reading it here still yields
         // the base state. handle_apply_revision() compares it before writing.
-        $this->store_revision_base_fingerprint($revision_id, $post_id, $changed_keys);
+        if (!$this->store_revision_base_fingerprint($revision_id, $post_id, $changed_keys)) {
+            $not_written[] = array('meta' => '_wp2ai_base_fingerprint', 'code' => 'revision_meta_not_written');
+        }
 
         // projected_content_raw — sanitized proposed content, returned only when
         // content was part of the proposal. Used by MCP for EF dry_run simulation.
@@ -8665,6 +10105,12 @@ class WP2AI_REST_API
             // fields a revision will actually write.
             'fields_changed'  => $changed_keys,
         );
+        // The revision exists but lacks what its preview or apply reads.
+        if (!empty($not_written)) {
+            $create_revision_response['success']     = false;
+            $create_revision_response['code']        = 'revision_incomplete';
+            $create_revision_response['not_written'] = $not_written;
+        }
         if (!empty($proposed_fields['content'])) {
             $create_revision_response['projected_content_raw'] = $revision_data['post_content'];
         } elseif ($projected_el_data !== null || $projected_bricks_data !== null) {
@@ -8792,27 +10238,28 @@ class WP2AI_REST_API
      * @param int   $revision_id  Revision post ID.
      * @param int   $post_id      Live post ID.
      * @param array $changed_keys Field keys the revision changes.
-     * @return void
+     * @return bool False when a fingerprint was due and is not stored.
      */
     private function store_revision_base_fingerprint($revision_id, $post_id, array $changed_keys)
     {
         if (empty($changed_keys)) {
-            return;
+            return true;
         }
 
         $fingerprint = $this->build_revision_base_fingerprint($post_id, $changed_keys);
         if (empty($fingerprint)) {
-            return;
+            return true;
         }
 
         $encoded = wp_json_encode($fingerprint);
         if ($encoded === false) {
-            return;
+            return false;
         }
 
         // wp_slash() compensates the wp_unslash() update_metadata() applies internally,
         // same convention as every other meta write in this class.
-        update_metadata('post', (int) $revision_id, '_wp2ai_base_fingerprint', wp_slash($encoded));
+        $result = update_metadata('post', (int) $revision_id, '_wp2ai_base_fingerprint', wp_slash($encoded));
+        return $this->meta_write_landed($result, 'post', $revision_id, '_wp2ai_base_fingerprint', $encoded);
     }
 
     // ─── Endpoint: apply-revision ────────────────────────────────────────────
@@ -8880,8 +10327,8 @@ class WP2AI_REST_API
                     'revision_stale',
                     "Revision {$revision_id} was computed from an earlier version of post {$parent_id}: "
                         . "the live value of {$stale_list} has changed since the revision was created. "
-                        . 'Applying it would overwrite that change. Re-run the correction against the '
-                        . 'current content and submit a new revision.',
+                        . 'Applying it would overwrite that change; a correction computed from the '
+                        . 'current content is accepted as a new revision.',
                     409,
                     array(
                         'wp_revision_id' => $revision_id,
@@ -8937,7 +10384,9 @@ class WP2AI_REST_API
         // Capture the current live state as a WP revision BEFORE applying the
         // proposed revision. The MCP stores this ID in action_logs so the
         // apply action can be rolled back via wp_restore_post_revision().
-        $pre_apply_revision_id = $this->save_rollback_revision($parent_id);
+        $rollback_not_written  = array();
+        $pre_apply_revision_id = $this->save_rollback_revision($parent_id, $rollback_not_written);
+        self::$unmarked_write_revisions = array();
 
         // Read SEO values from the revision BEFORE restoring: wp2ai's own keys,
         // or, on a revision created before 0.6.140, the Yoast and Rank Math keys
@@ -8962,6 +10411,9 @@ class WP2AI_REST_API
             ? array_filter(array_map('trim', explode(',', $fields_raw)))
             : [];
 
+        // Each write below that does not land: {field, code}.
+        $not_applied = array();
+
         // Build a targeted update — only touch fields that were actually proposed.
         // Falls back to wp_restore_post_revision() for legacy revisions that
         // pre-date the _wp2ai_fields_changed meta (fields_changed will be empty).
@@ -8977,7 +10429,7 @@ class WP2AI_REST_API
             if (in_array('content', $fields_changed, true)) {
                 // Normalize Gutenberg block separators: the JS editor requires \n\n between
                 // blocks. Patched content stored in revisions may be minified (--><!--)
-                // because patch_classic_anchor concatenates strings directly. Normalizing
+                // because older plugins concatenated strings directly. Normalizing
                 // here ensures the live post is correctly parsed by the Gutenberg editor.
                 $normalized = preg_replace('/-->(\s*)<!--/', "-->\n\n<!--", $revision->post_content);
                 $update_args['post_content'] = $normalized;
@@ -8997,7 +10449,7 @@ class WP2AI_REST_API
                 add_filter( 'wp_insert_post_data', array( 'WP2AI_REST_API', 'fix_block_json_escapes' ), 99 );
 
                 kses_remove_filters();
-                wp_update_post($update_args);
+                $updated = wp_update_post($update_args);
                 kses_init_filters();
 
                 remove_filter( 'wp_insert_post_data', array( 'WP2AI_REST_API', 'fix_block_json_escapes' ), 99 );
@@ -9008,22 +10460,36 @@ class WP2AI_REST_API
                 // would take it for a human edit and block the undo.
                 self::$wp2ai_saving = true;
                 try {
-                    wp_update_post($update_args);
+                    $updated = wp_update_post($update_args);
                 } finally {
                     self::$wp2ai_saving = false;
                 }
+            }
+            // wp_update_post() returns 0 when nothing was written.
+            if (count($update_args) > 1 && (is_wp_error($updated) || 0 === (int) $updated)) {
+                $not_applied[] = array(
+                    'field'  => 'post_fields',
+                    'code'   => 'post_fields_not_applied',
+                    'fields' => array_values(array_intersect(array('title', 'content', 'excerpt'), $fields_changed)),
+                );
             }
         } else {
             // Legacy path: no _wp2ai_fields_changed meta — fall back to full restore.
             // Restores title + content from the revision to the live post.
             // wp_restore_post_revision() triggers WP revision hooks and preserves existing status.
-            wp_restore_post_revision($revision_id);
+            $restored_post = wp_restore_post_revision($revision_id);
+            if (empty($restored_post) || is_wp_error($restored_post)) {
+                $not_applied[] = array('field' => 'post_fields', 'code' => 'post_fields_not_applied', 'fields' => array('title', 'content', 'excerpt'));
+            }
 
             // Publish the post — the user has explicitly validated the AI correction.
-            wp_update_post(array(
+            $published = wp_update_post(array(
                 'ID'          => $parent_id,
                 'post_status' => 'publish',
             ));
+            if (is_wp_error($published) || 0 === (int) $published) {
+                $not_applied[] = array('field' => 'post_status', 'code' => 'post_status_not_applied');
+            }
         }
 
         // Apply the SEO values to the active SEO plugin(s) — not handled by
@@ -9066,9 +10532,12 @@ class WP2AI_REST_API
                     // as wp2ai's own write (mark_own_write_revision()).
                     self::$wp2ai_saving = true;
                     try {
-                        wp_update_post(array('ID' => $parent_id, 'post_excerpt' => ''));
+                        $cleared = wp_update_post(array('ID' => $parent_id, 'post_excerpt' => ''));
                     } finally {
                         self::$wp2ai_saving = false;
+                    }
+                    if (is_wp_error($cleared) || 0 === (int) $cleared) {
+                        $not_applied[] = array('field' => 'excerpt', 'code' => 'excerpt_not_cleared');
                     }
                     break;
             }
@@ -9142,10 +10611,17 @@ class WP2AI_REST_API
                         'seo_applied'    => !empty($seo_title) || !empty($seo_desc),
                     ) ), 409 );
                 }
-                // If wp_json_encode fails: leave live _elementor_data untouched.
+                // If wp_json_encode fails: leave live _elementor_data untouched,
+                // and say so.
+                if ( $el_outcome === 'encode_failed' ) {
+                    $not_applied[] = array('field' => 'elementor_data', 'code' => 'elementor_encode_failed');
+                }
+            } elseif ( empty( $fields_changed ) || in_array( 'elementor_data', $fields_changed, true ) ) {
+                // Both decode attempts failed: leave live _elementor_data untouched
+                // rather than writing garbage that would silently break the page,
+                // and say so when the revision changes it.
+                $not_applied[] = array('field' => 'elementor_data', 'code' => 'elementor_data_undecodable');
             }
-            // If both decode attempts failed: leave live _elementor_data untouched
-            // rather than writing garbage that would silently break the page.
         }
 
         $bricks_data = get_metadata('post', $revision_id, '_bricks_page_content_2', true);
@@ -9175,7 +10651,7 @@ class WP2AI_REST_API
                         'code'    => 'bricks_data_undecodable',
                         'message' => "The Bricks payload stored on revision {$revision_id} is not valid JSON. "
                                    . 'The live page content was left untouched to avoid writing corrupt data. '
-                                   . 'Re-save the page in the Bricks editor, then retry.',
+                                   . 'Once the page is saved again in the Bricks editor, the write is accepted.',
                     ),
                     'wp_revision_id' => $revision_id,
                     'wp_post_id'     => $parent_id,
@@ -9208,17 +10684,35 @@ class WP2AI_REST_API
             }
         }
 
-        return new WP_REST_Response($this->with_removed_elements(array(
-            'success'              => true,
+        $this->take_unmarked_write_revisions($rollback_not_written);
+        $code = null;
+        if (!empty($not_applied)) {
+            $code = 'apply_incomplete';
+        } elseif (!empty($rollback_not_written)) {
+            $code = 'rollback_state_not_written';
+        } elseif (!empty($seo_failed)) {
+            $code = 'seo_write_failed';
+        }
+        $apply_response = array(
+            'success'              => empty($not_applied) && empty($seo_failed) && empty($rollback_not_written),
             'wp_revision_id'       => $revision_id,
             'wp_post_id'           => $parent_id,
             'post_url'             => get_permalink($parent_id),
             'seo_applied'          => (!empty($seo_title) || !empty($seo_desc)) && empty($seo_failed),
             'seo_failed'           => !empty($seo_failed) ? $seo_failed : null,
+            // What the revision holds that did not reach the live post.
+            'not_applied'          => !empty($not_applied) ? $not_applied : null,
+            'code'                 => $code,
             // Revision ID of the pre-apply live state — stored by MCP in action_logs
             // so this apply action can be rolled back via wp_restore_post_revision().
             'pre_action_revision_id' => $pre_apply_revision_id,
-        )), 200);
+        );
+        // The undo state the rollback revision lacks, or a missing mark: its
+        // undo will not put back the SEO and Bricks state, or will be refused.
+        if (!empty($rollback_not_written)) {
+            $apply_response['not_written'] = $rollback_not_written;
+        }
+        return new WP_REST_Response($this->with_removed_elements($apply_response), 200);
     }
 
     /**
@@ -9314,6 +10808,7 @@ class WP2AI_REST_API
                 'triggered' => false,
                 'count'     => 0,
                 'error'     => 'Site not connected.',
+                'code'      => 'not_configured',
             ), 200);
         }
 
@@ -9338,7 +10833,8 @@ class WP2AI_REST_API
         // sync_site tool, the app's "Refresh" button coming in over wp_relay, and
         // the WP-Cron dispatcher's loopback for a 'sync_started' event, which
         // reaches this endpoint like any other client (see dispatch_loopback_sync).
-        // One guard here therefore covers all three.
+        // One guard here therefore covers all three. The cron walk, refused,
+        // waits the cooldown out instead of ending (run_sync_walk_step()).
         //
         // Continuation batches (offset > 0) and targeted post_ids requests are
         // deliberately exempt: they are not new runs, and refusing them would
@@ -9352,7 +10848,7 @@ class WP2AI_REST_API
                 return $this->error_response(
                     'sync_cooldown_active',
                     sprintf(
-                        'A sync was started less than %d seconds ago. Try again in %d seconds.',
+                        'A sync was started less than %d seconds ago. The next one is accepted in %d seconds.',
                         self::SYNC_COOLDOWN_TTL,
                         $remaining
                     ),
@@ -9387,6 +10883,7 @@ class WP2AI_REST_API
                     'triggered'      => true,
                     'count'          => 0,
                     'error'          => $this->describe_post_query_failure($e),
+                    'code'           => 'post_query_failed',
                     'synced_ids'     => array(),
                     'missing_ids'    => array(),
                     'unreadable_ids' => $requested_ids,
@@ -9423,6 +10920,7 @@ class WP2AI_REST_API
                 'triggered'      => true,
                 'count'          => count($synced),
                 'error'          => is_wp_error($result) ? $result->get_error_message() : null,
+                'code'           => is_wp_error($result) ? $result->get_error_code() : null,
                 'synced_ids'     => $synced,
                 'missing_ids'    => $missing,
                 'unreadable_ids' => $unreadable,
@@ -9433,6 +10931,16 @@ class WP2AI_REST_API
 
         $offset = isset($body['offset']) ? max(0, (int) $body['offset']) : 0;
         $limit  = isset($body['limit'])  ? min(50, max(1, (int) $body['limit'])) : 25;
+
+        // The last page of a walk reports the walk (sync_walk_end) in its
+        // push: that push must happen even when the caller stopped waiting —
+        // the relay's or pluginFetch's timeout, a loopback cut off by its own.
+        // Same posture as WordPress core's wp-cron.php.
+        if (function_exists('ignore_user_abort')) {
+            ignore_user_abort(true);
+        }
+
+        $walk = $this->open_site_walk_page($offset, $limit);
 
         // Fetch the requested page of posts ordered by ID for stable pagination.
         // A query that throws (a WP_Query filter) cannot be walked past: the
@@ -9447,16 +10955,33 @@ class WP2AI_REST_API
                 'order'       => 'ASC',
             ));
         } catch (\Throwable $e) {
+            $this->close_site_walk_page($walk, $offset, $limit, null);
             return new WP_REST_Response(array(
                 'triggered'       => true,
                 'count'           => 0,
                 'error'           => $this->describe_post_query_failure($e),
+                'code'            => 'post_query_failed',
                 'error_transient' => false,
             ), 200);
         }
 
+        // A page shorter than the limit, the empty probe included, is the
+        // walk's last: its push carries the walk's report. The posts it leaves
+        // out are added to unsent_count by push_posts().
+        $walk_end = null;
+        if (count($posts) < $limit) {
+            $walk_end = array(
+                'contiguous'   => true === $walk['contiguous'],
+                'total'        => (int) $walk['total'] + count($posts),
+                'unsent_count' => (int) $walk['unsent_count'],
+            );
+        }
+
         if (empty($posts)) {
-            // No more posts at this offset — Flutter knows sync is complete
+            // No more posts at this offset — Flutter knows sync is complete.
+            // Nothing to upsert: the report goes on its own.
+            $this->push_posts(array(), $connector_id, $connector_secret, 'site', null, true, $walk_end);
+            $this->close_site_walk_page($walk, $offset, $limit, 0);
             $this->note_site_walk_batch($offset, $limit, 0);
 
             return new WP_REST_Response(array(
@@ -9467,10 +10992,12 @@ class WP2AI_REST_API
 
         // Every page of the walk, first and continuation alike, is part of a
         // full-site sync — sync_site, the app's refresh and the cron walk.
-        $result = $this->push_posts($posts, $connector_id, $connector_secret, 'site');
+        $result = $this->push_posts($posts, $connector_id, $connector_secret, 'site', null, true, $walk_end);
         // Left-out posts of the chunks pushed before a failing one stay
         // counted: the walk keeps them even when this batch fails.
         $unsent = $this->unsent_posts;
+
+        $this->close_site_walk_page($walk, $offset, $limit, is_wp_error($result) ? null : count($posts), count($unsent));
 
         if (!is_wp_error($result)) {
             $this->note_site_walk_batch($offset, $limit, count($posts), $unsent);
@@ -9484,6 +11011,7 @@ class WP2AI_REST_API
             // short batch is the last one), and subtracts 'unreadable'.
             'count'           => is_wp_error($result) ? 0 : count($posts),
             'error'           => is_wp_error($result) ? $result->get_error_message() : null,
+            'code'            => is_wp_error($result) ? $result->get_error_code() : null,
             // Posts of this batch left out, with their cause: the cron walk
             // reports its sync as partial with them (finish_sync_walk()).
             'unreadable'      => $this->unsent_posts_list($unsent),
@@ -9571,9 +11099,20 @@ class WP2AI_REST_API
         $raw    = (string) wp_remote_retrieve_body($response);
 
         if ($status < 200 || $status >= 300) {
+            // The sync cooldown refused the batch (another run started less
+            // than SYNC_COOLDOWN_TTL ago): the seconds it still runs, for the
+            // walk to wait it out. See run_sync_walk_step().
+            $refusal = json_decode($raw, true);
+            $data    = array();
+            if (429 === $status && is_array($refusal) && isset($refusal['error']['code']) && 'sync_cooldown_active' === $refusal['error']['code']) {
+                $data['sync_cooldown_retry_after'] = isset($refusal['error']['retry_after_seconds'])
+                    ? min(self::SYNC_COOLDOWN_TTL, max(1, (int) $refusal['error']['retry_after_seconds']))
+                    : self::SYNC_COOLDOWN_TTL;
+            }
             return new WP_Error(
                 'loopback_http_error',
-                sprintf('Loopback to trigger-sync returned HTTP %d: %s', $status, $this->describe_loopback_failure($raw, $loopback_id))
+                sprintf('Loopback to trigger-sync returned HTTP %d: %s', $status, $this->describe_loopback_failure($raw, $loopback_id)),
+                $data
             );
         }
 
@@ -9831,12 +11370,15 @@ class WP2AI_REST_API
         update_option(
             self::SYNC_WALK_OPTION,
             array(
-                'event_id'   => (string) $event_id,
-                'offset'     => 0,
-                'total'      => 0,
-                'batches'    => 0,
-                'started_at' => time(),
-                'updated_at' => time(),
+                'event_id'     => (string) $event_id,
+                // The connection the walk belongs to: a step under another
+                // one drops it (run_sync_walk_step_guarded_body()).
+                'connector_id' => (string) $connector_id,
+                'offset'       => 0,
+                'total'        => 0,
+                'batches'      => 0,
+                'started_at'   => time(),
+                'updated_at'   => time(),
             ),
             false
         );
@@ -9900,9 +11442,13 @@ class WP2AI_REST_API
         $connector_id     = (string) WP2AI_Storage::get('connector_id');
         $connector_secret = (string) WP2AI_Storage::get('connector_secret');
 
-        if (empty($connector_id) || empty($connector_secret)) {
-            // Disconnected mid-walk. There is nobody left to report to — dropping
-            // the state is all that can be done, and it keeps the site clean.
+        // Disconnected mid-walk, or the walk was started under a connection
+        // this site no longer has (an execution still walking when the site
+        // was disconnected saves its state again after clear_sync_state()).
+        // There is nobody left to report to — dropping the state is all that
+        // can be done, and it keeps the site clean.
+        $walk_connector = isset($state['connector_id']) ? (string) $state['connector_id'] : '';
+        if (empty($connector_id) || empty($connector_secret) || ('' !== $walk_connector && $walk_connector !== $connector_id)) {
             delete_option(self::SYNC_WALK_OPTION);
             wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
             return;
@@ -9962,6 +11508,37 @@ class WP2AI_REST_API
             );
 
             $error_data = is_wp_error($page) ? $page->get_error_data() : null;
+
+            // The sync cooldown refused the walk's first batch: another run
+            // (typically the app's refresh, whose own walk failed and queued
+            // this sync_started as its fallback) started less than
+            // SYNC_COOLDOWN_TTL ago. That refusal is the cooldown doing its
+            // job — two runs never overlap — not a reason to drop the sync:
+            // nothing was walked yet, so the walk keeps its position and starts
+            // once the cooldown has lapsed. After SYNC_WALK_COOLDOWN_MAX_WAITS
+            // refusals in a row, other runs keep starting: the walk ends as
+            // any other failure below.
+            $waits = isset($state['cooldown_waits']) ? (int) $state['cooldown_waits'] : 0;
+            if (is_array($error_data) && !empty($error_data['sync_cooldown_retry_after']) && $waits < self::SYNC_WALK_COOLDOWN_MAX_WAITS) {
+                $delay                   = (int) $error_data['sync_cooldown_retry_after'] + 1;
+                $state['cooldown_waits'] = $waits + 1;
+                $state['last_error']     = $page->get_error_message();
+                $state['updated_at']     = time();
+                update_option(self::SYNC_WALK_OPTION, $state, false);
+                wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
+                wp_schedule_single_event(time() + $delay, self::SYNC_WALK_STEP_HOOK);
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf(
+                    'wp2ai: full sync batch at offset %d refused by the sync cooldown — another sync started less than %ds ago. Position kept, wait %d of %d, starting in %ds.',
+                    (int) $state['offset'],
+                    self::SYNC_COOLDOWN_TTL,
+                    $state['cooldown_waits'],
+                    self::SYNC_WALK_COOLDOWN_MAX_WAITS,
+                    $delay
+                ));
+                return;
+            }
+
             $failures   = isset($state['api_failures']) ? (int) $state['api_failures'] : 0;
             if (is_array($error_data) && !empty($error_data['api_transient']) && $failures < self::SYNC_WALK_API_MAX_RETRIES) {
                 // The wp2ai API refused the batch in a way worth retrying (5xx,
@@ -10216,13 +11793,16 @@ class WP2AI_REST_API
         update_option(
             self::LAST_SYNC_WALK_OPTION,
             array(
-                'success'     => (bool) $success,
-                'error'       => (string) $error_message,
-                'total'       => (int) $total,
-                'unsynced'    => max(0, (int) $unsynced),
-                'batches'     => (int) $batches,
-                'started_at'  => (int) $started_at,
-                'finished_at' => time(),
+                // The connection the walk ran under: the admin page shows the
+                // record only while that connection is the site's.
+                'connector_id' => (string) WP2AI_Storage::get('connector_id'),
+                'success'      => (bool) $success,
+                'error'        => (string) $error_message,
+                'total'        => (int) $total,
+                'unsynced'     => max(0, (int) $unsynced),
+                'batches'      => (int) $batches,
+                'started_at'   => (int) $started_at,
+                'finished_at'  => time(),
             ),
             false
         );
@@ -10274,6 +11854,105 @@ class WP2AI_REST_API
     }
 
     /**
+     * Returns the record of the walk the page about to be served belongs to,
+     * as it stood before that page: what its sync_walk_end report is built on.
+     *
+     * The offset-0 page opens a new walk, contiguous. Any other page follows on
+     * only when it is exactly the page the record expects next — same limit,
+     * offset where the previous page ended — and the walk is less than
+     * SYNC_WALK_MAX_AGE old. Otherwise the walk is not contiguous, and stays
+     * so to its end: a walk started elsewhere than at 0, a page skipped,
+     * served again after it succeeded, or out of order, a limit that changed,
+     * a second walk interleaved with this one. A page that failed is expected
+     * again (close_site_walk_page()): its exact retry follows on. Facts only;
+     * upsert_wp_posts decides what they are worth.
+     *
+     * @param int $offset Offset of the page about to be served.
+     * @param int $limit  Limit it was asked with.
+     * @return array {next_offset, limit, total, unsent_count, contiguous, started_at}
+     */
+    private function open_site_walk_page($offset, $limit)
+    {
+        $connector_id = (string) WP2AI_Storage::get('connector_id');
+
+        if (0 === (int) $offset) {
+            return array(
+                'next_offset'  => 0,
+                'limit'        => (int) $limit,
+                'total'        => 0,
+                'unsent_count' => 0,
+                'contiguous'   => true,
+                'started_at'   => time(),
+                'connector_id' => $connector_id,
+            );
+        }
+
+        $walk = get_option(self::SITE_WALK_REPORT_OPTION);
+        if (!is_array($walk) || !isset($walk['next_offset'], $walk['limit'], $walk['total'], $walk['unsent_count'], $walk['contiguous'], $walk['started_at'])) {
+            // No walk on record: this one did not start at 0 here.
+            return array(
+                'next_offset'  => (int) $offset,
+                'limit'        => (int) $limit,
+                'total'        => 0,
+                'unsent_count' => 0,
+                'contiguous'   => false,
+                'started_at'   => time(),
+            );
+        }
+
+        // A walk opened under another connection never follows on: a page
+        // served while the site was being disconnected can write the record
+        // again after clear_sync_state().
+        $follows_on = true === $walk['contiguous']
+            && (!isset($walk['connector_id']) || (string) $walk['connector_id'] === $connector_id)
+            && (int) $walk['next_offset'] === (int) $offset
+            && (int) $walk['limit'] === (int) $limit
+            && time() - (int) $walk['started_at'] <= self::SYNC_WALK_MAX_AGE;
+
+        $walk['contiguous'] = $follows_on;
+
+        return $walk;
+    }
+
+    /**
+     * Records the page just served in the walk's record (see
+     * open_site_walk_page()).
+     *
+     * A failed page — its query threw, or its push did not go through — adds
+     * nothing and leaves the record expecting that same page again: a retry
+     * of it, same offset and same limit within SYNC_WALK_MAX_AGE, follows on
+     * and serves the page in full, its earlier partial push included. Any
+     * other next page, skipped or shifted, breaks the walk
+     * (open_site_walk_page()). The walk's last page, a page shorter than its
+     * limit, clears the record: its push carried the report.
+     *
+     * @param array    $walk   Record returned by open_site_walk_page().
+     * @param int      $offset Offset of the page served.
+     * @param int      $limit  Limit it was asked with.
+     * @param int|null $count  Posts it read, null when the page failed.
+     * @param int      $unsent Posts of it left out.
+     * @return void
+     */
+    private function close_site_walk_page(array $walk, $offset, $limit, $count, $unsent = 0)
+    {
+        if (null !== $count && $count < $limit) {
+            delete_option(self::SITE_WALK_REPORT_OPTION);
+            return;
+        }
+
+        if (null === $count) {
+            $walk['next_offset'] = (int) $offset;
+        } else {
+            $walk['total']        = (int) $walk['total'] + (int) $count;
+            $walk['unsent_count'] = (int) $walk['unsent_count'] + (int) $unsent;
+            $walk['next_offset']  = (int) $offset + (int) $limit;
+        }
+        $walk['limit'] = (int) $limit;
+
+        update_option(self::SITE_WALK_REPORT_OPTION, $walk, false);
+    }
+
+    /**
      * Adds the posts a batch left out to a walk's record: 'unsent'
      * (wp_post_id => cause, the first SYNC_UNSENT_KEEP) and 'unsent_count'
      * (all of them).
@@ -10301,6 +11980,130 @@ class WP2AI_REST_API
             $walk['unsent_count'] = $count;
         }
         return $walk;
+    }
+
+    /**
+     * Drops the sync state of the connection being ended: the walk in
+     * progress and its scheduled step, the last full sync shown on the admin
+     * page, the records of the walk being served, and the sync cooldown.
+     *
+     * Called by WP2AI_Storage::reset_connection(), on every disconnection.
+     *
+     * @return void
+     */
+    public static function clear_sync_state()
+    {
+        delete_option(self::SYNC_WALK_OPTION);
+        wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
+        delete_option(self::LAST_SYNC_WALK_OPTION);
+        delete_option(self::CLIENT_WALK_UNSENT_OPTION);
+        delete_option(self::SITE_WALK_REPORT_OPTION);
+        delete_transient(self::SYNC_COOLDOWN_TRANSIENT);
+    }
+
+    /**
+     * Drops the work queued for the connection being ended, which the poll
+     * would otherwise send under the next one: event outcomes, refused
+     * pushes, post change notifications, post-processing requests and their
+     * given-up reports, template changes, the SEO scrape queue with its
+     * retry and read-failure state, and the one-shot hooks that send them.
+     *
+     * Nothing of it is needed by a later connection: its first full sync
+     * pushes every post again and queues their SEO reads anew.
+     *
+     * Called by WP2AI_Storage::reset_connection(), on every disconnection.
+     *
+     * @return void
+     */
+    public static function clear_connection_queues()
+    {
+        delete_option(self::EVENT_REPORTS_OPTION);
+        delete_option(self::POST_PUSH_RETRY_OPTION);
+        delete_option(self::POST_CHANGE_QUEUE_OPTION);
+        delete_option(self::POST_PROCESSING_QUEUE_OPTION);
+        delete_option(self::POST_PROCESSING_ABANDONS_OPTION);
+        delete_option(self::TEMPLATE_CHANGES_OPTION);
+        delete_option(self::SEO_SCRAPE_QUEUE_OPTION);
+        delete_option(self::SEO_SCRAPE_RETRY_OPTION);
+        delete_option(self::PAGE_READ_FAILURES_OPTION);
+        delete_option(self::SEO_SCRAPE_OWNER_OPTION);
+        wp_clear_scheduled_hook(self::POST_PROCESSING_FLUSH_HOOK);
+        wp_clear_scheduled_hook(self::TEMPLATE_FLUSH_HOOK);
+        wp_clear_scheduled_hook('wp2ai_scrape_seo_immediate');
+    }
+
+    /**
+     * Reads a queue option written by write_connection_queue(), for the
+     * site's current connection only.
+     *
+     * A queue written under another connection — by an execution still
+     * running when the site was disconnected, after clear_connection_queues()
+     * — is deleted unsent, logged, and read as empty. A queue written before
+     * queues carried their connection is read as the current one's.
+     *
+     * @param string $option  Option name.
+     * @param mixed  $default Returned when the option is absent or foreign.
+     * @return mixed The option without its connector_id key.
+     */
+    private function read_connection_queue($option, $default = array())
+    {
+        $raw = get_option($option, $default);
+        if (!is_array($raw) || !array_key_exists('connector_id', $raw)) {
+            return $raw;
+        }
+        if ((string) $raw['connector_id'] !== (string) WP2AI_Storage::get('connector_id')) {
+            delete_option($option);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: %s was queued under another connection (%s); dropped unsent.', $option, '' === (string) $raw['connector_id'] ? 'none' : (string) $raw['connector_id']));
+            return $default;
+        }
+        unset($raw['connector_id']);
+        return $raw;
+    }
+
+    /**
+     * Writes a queue option with the connector it belongs to, in the same
+     * write, so read_connection_queue() never hands it to another connection.
+     *
+     * @param string $option Option name.
+     * @param array  $value  Queue, without connector_id.
+     * @return void
+     */
+    private function write_connection_queue($option, array $value)
+    {
+        $value['connector_id'] = (string) WP2AI_Storage::get('connector_id');
+        update_option($option, $value, false);
+    }
+
+    /**
+     * The last full sync of the site's current connection, as the admin page
+     * shows it, or null when there is none.
+     *
+     * A record written under another connection is not returned: an
+     * execution still walking when the site was disconnected can write it
+     * after clear_sync_state(). A record written before records carried
+     * their connection counts as the current one's when it finished after
+     * that connection was made.
+     *
+     * @return array|null
+     */
+    public static function last_sync_walk()
+    {
+        $connector_id = (string) WP2AI_Storage::get('connector_id');
+        $record       = get_option(self::LAST_SYNC_WALK_OPTION);
+
+        if ('' === $connector_id || ! is_array($record)) {
+            return null;
+        }
+
+        if (isset($record['connector_id'])) {
+            return (string) $record['connector_id'] === $connector_id ? $record : null;
+        }
+
+        $connected_at = strtotime((string) WP2AI_Storage::get('last_connected_at') . ' UTC');
+        $finished_at  = isset($record['finished_at']) ? (int) $record['finished_at'] : 0;
+
+        return false !== $connected_at && $finished_at >= $connected_at ? $record : null;
     }
 
     /**
@@ -12258,8 +14061,12 @@ class WP2AI_REST_API
             return;
         }
 
+        if ( $this->drop_foreign_seo_scrape_queue() ) {
+            return;
+        }
+
         // Read queue — stored as a flat array of wp_post_ids
-        $queue = (array) get_option( 'wp2ai_seo_scrape_queue', array() );
+        $queue = (array) get_option( self::SEO_SCRAPE_QUEUE_OPTION, array() );
         if ( empty( $queue ) ) {
             return;
         }
@@ -12432,8 +14239,8 @@ class WP2AI_REST_API
      */
     private function remove_from_seo_scrape_queue( array $wp_post_ids )
     {
-        $queue = array_map( 'intval', (array) get_option( 'wp2ai_seo_scrape_queue', array() ) );
-        update_option( 'wp2ai_seo_scrape_queue', array_values( array_diff( $queue, array_map( 'intval', $wp_post_ids ) ) ), false );
+        $queue = array_map( 'intval', (array) get_option( self::SEO_SCRAPE_QUEUE_OPTION, array() ) );
+        update_option( self::SEO_SCRAPE_QUEUE_OPTION, array_values( array_diff( $queue, array_map( 'intval', $wp_post_ids ) ) ), false );
     }
 
     /**
@@ -12528,9 +14335,35 @@ class WP2AI_REST_API
         if ( empty( $wp_post_ids ) ) {
             return;
         }
-        $existing = (array) get_option( 'wp2ai_seo_scrape_queue', array() );
+        $this->drop_foreign_seo_scrape_queue();
+        update_option( self::SEO_SCRAPE_OWNER_OPTION, (string) WP2AI_Storage::get( 'connector_id' ), false );
+        $existing = (array) get_option( self::SEO_SCRAPE_QUEUE_OPTION, array() );
         $merged   = array_values( array_unique( array_merge( $existing, $wp_post_ids ) ) );
-        update_option( 'wp2ai_seo_scrape_queue', $merged, false );
+        update_option( self::SEO_SCRAPE_QUEUE_OPTION, $merged, false );
+    }
+
+    /**
+     * Drops the SEO scrape queue, its retry state and its read failures when
+     * they were queued under another connection than the site's current one
+     * (SEO_SCRAPE_OWNER_OPTION): an execution still running when the site was
+     * disconnected can queue pages after clear_connection_queues(). A queue
+     * with no owner recorded, from before owners were, is the current one's.
+     *
+     * @return bool Whether the queue was dropped.
+     */
+    private function drop_foreign_seo_scrape_queue()
+    {
+        $owner = get_option( self::SEO_SCRAPE_OWNER_OPTION, false );
+        if ( false === $owner || (string) $owner === (string) WP2AI_Storage::get( 'connector_id' ) ) {
+            return false;
+        }
+        delete_option( self::SEO_SCRAPE_QUEUE_OPTION );
+        delete_option( self::SEO_SCRAPE_RETRY_OPTION );
+        delete_option( self::PAGE_READ_FAILURES_OPTION );
+        delete_option( self::SEO_SCRAPE_OWNER_OPTION );
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log( sprintf( 'wp2ai: the SEO scrape queue was queued under another connection (%s); dropped unread.', '' === (string) $owner ? 'none' : (string) $owner ) );
+        return true;
     }
 
     private function mark_event_done($event_id, $success, $error_message, $connector_id, $connector_secret)
@@ -12550,8 +14383,10 @@ class WP2AI_REST_API
             // Kept, not lost: the event's outcome is sent again by the next poll
             // (flush_event_reports()). Left unreported, the server would reap it
             // as an error whatever the action did.
+            // Each outcome names the connection its event belongs to:
+            // flush_event_reports() never sends it under another one.
             $pending   = (array) get_option(self::EVENT_REPORTS_OPTION, array());
-            $pending[] = array_merge($report, array('attempts' => 1));
+            $pending[] = array_merge($report, array('attempts' => 1, 'connector_id' => (string) $connector_id));
             update_option(self::EVENT_REPORTS_OPTION, $pending, false);
         }
     }
@@ -12648,6 +14483,15 @@ class WP2AI_REST_API
 
         $kept = array();
         foreach ($pending as $report) {
+            // An outcome kept under another connection — written by an
+            // execution still running when the site was disconnected — is
+            // dropped unsent. One kept before outcomes named their connection
+            // is the current one's.
+            if (isset($report['connector_id']) && (string) $report['connector_id'] !== (string) $connector_id) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: outcome of event %s was kept under another connection; dropped unsent.', $report['event_id']));
+                continue;
+            }
             // By reference: a 'partial' an older server refused is kept, if
             // still unsent, as the 'error' it was sent as.
             if ($this->send_event_report($report, $connector_id, $connector_secret)) {
@@ -12794,7 +14638,7 @@ class WP2AI_REST_API
     {
         $list = array();
         foreach ($unsent as $id => $cause) {
-            $list[] = array('wp_post_id' => (int) $id, 'error' => (string) $cause);
+            $list[] = array('wp_post_id' => (int) $id, 'code' => 'post_unreadable', 'error' => (string) $cause);
         }
         return $list;
     }
@@ -12946,6 +14790,20 @@ class WP2AI_REST_API
     const SEO_SCRAPE_RETRY_OPTION = 'wp2ai_seo_scrape_retry';
 
     /**
+     * Option holding the SEO scrape queue: a flat array of wp_post_ids.
+     */
+    const SEO_SCRAPE_QUEUE_OPTION = 'wp2ai_seo_scrape_queue';
+
+    /**
+     * Option holding the connector the SEO scrape queue, its retry state and
+     * its read failures were queued under. Kept beside them, as the queue
+     * and the failures are flat arrays keyed by post ID: written before the
+     * queue by enqueue_seo_scrape(), checked by run_seo_scrape_batch(). See
+     * drop_foreign_seo_scrape_queue().
+     */
+    const SEO_SCRAPE_OWNER_OPTION = 'wp2ai_seo_scrape_owner';
+
+    /**
      * Failed attempts in a row after which a scrape batch is dropped.
      */
     const SEO_SCRAPE_MAX_ATTEMPTS = 5;
@@ -12990,7 +14848,8 @@ class WP2AI_REST_API
 
     /**
      * Option holding the event outcomes mark_event_done refused, for
-     * flush_event_reports(): a list of event_id, status, error_message, attempts.
+     * flush_event_reports(): a list of event_id, status, error_message, attempts
+     * and connector_id, the connection the event belongs to.
      */
     const EVENT_REPORTS_OPTION = 'wp2ai_pending_event_reports';
 
@@ -14655,21 +16514,31 @@ class WP2AI_REST_API
      *                                    included, which must keep filling the queue.
      *                                    False only for a caller that scrapes the same
      *                                    post itself before its request ends.
+     * @param array|null $walk_end        Only for the last page of a site walk
+     *                                    (handle_trigger_sync()): {contiguous, total,
+     *                                    unsent_count}, the posts this page leaves out
+     *                                    not yet counted. Sent as sync_walk_end with
+     *                                    the last chunk, those posts added, or on its
+     *                                    own when that chunk has nothing to send.
+     *                                    Null everywhere else: a single-post save
+     *                                    never sends it.
      * @return true|WP_Error             true on success, WP_Error on failure.
      */
-    private function push_posts($posts, $connector_id, $connector_secret, $sync_scope, $timeout = null, $enqueue_seo_scrape = true)
+    private function push_posts($posts, $connector_id, $connector_secret, $sync_scope, $timeout = null, $enqueue_seo_scrape = true, $walk_end = null)
     {
-        if (empty($posts)) {
+        $this->unsent_posts = array();
+
+        if (empty($posts) && null === $walk_end) {
             return true;
         }
 
         $secret_hash = hash('sha256', $connector_secret);
-        $this->unsent_posts = array();
 
         // Send posts in chunks of 25 (WP Cron path) or 15 (Flutter trigger path)
-        $chunks = array_chunk($posts, 25);
+        $chunks     = array_chunk($posts, 25);
+        $last_chunk = count($chunks) - 1;
 
-        foreach ($chunks as $chunk) {
+        foreach ($chunks as $chunk_index => $chunk) {
             $posts_data = array();
             $sent_posts = array();
             // SEO read warnings are per upsert_wp_posts request: one per chunk.
@@ -14897,6 +16766,13 @@ class WP2AI_REST_API
                 $body['seo_read_warnings'] = $seo_read_warnings;
             }
 
+            // The walk's report, on the push that serves its last posts. Every
+            // post of the page has been read by now: the ones left out are known.
+            if (null !== $walk_end && $chunk_index === $last_chunk) {
+                $body['sync_walk_end'] = $this->sync_walk_end_payload($walk_end);
+                $walk_end              = null;
+            }
+
             // The HTTP API runs filters of its own (pre_http_request,
             // http_request_args...): a throw there is a transport failure,
             // retried as one, never an exception out of the sync.
@@ -14982,7 +16858,90 @@ class WP2AI_REST_API
             }
         }
 
+        // Still to send: the page was the empty probe past the last post, or
+        // every post of its last chunk was left out. upsert_wp_posts takes a
+        // report with no posts and only records the walk's end. Its failure
+        // is logged there and does not fail the page, which was served.
+        if (null !== $walk_end) {
+            $this->push_sync_walk_end($connector_id, $secret_hash, $walk_end);
+        }
+
         return true;
+    }
+
+    /**
+     * The sync_walk_end field, as upsert_wp_posts reads it
+     * (wp2ai-supabase, upsert_wp_posts/sync_walk_end.ts): contiguous a real
+     * boolean, both counts non-negative integers. The posts left out by the
+     * page being pushed are added here, once they are all known.
+     *
+     * @param array $walk_end {contiguous, total, unsent_count}.
+     * @return array
+     */
+    private function sync_walk_end_payload(array $walk_end)
+    {
+        return array(
+            'contiguous'   => true === $walk_end['contiguous'],
+            'total'        => max(0, (int) $walk_end['total']),
+            'unsent_count' => max(0, (int) $walk_end['unsent_count'] + count($this->unsent_posts)),
+        );
+    }
+
+    /**
+     * Sends a walk's report on its own, with no posts: the last page had
+     * nothing to push. Same request as a chunk of push_posts(); a failure is
+     * logged, the walk's end then simply not recorded by wp2ai.
+     *
+     * @param string $connector_id Connector UUID.
+     * @param string $secret_hash  SHA-256 of the connector secret.
+     * @param array  $walk_end     {contiguous, total, unsent_count}.
+     * @return true|WP_Error
+     */
+    private function push_sync_walk_end($connector_id, $secret_hash, array $walk_end)
+    {
+        $body = array_merge(array(
+            'connector_id'          => $connector_id,
+            'connector_secret_hash' => $secret_hash,
+            'posts'                 => array(),
+            'sync_scope'            => 'site',
+            'sync_walk_end'         => $this->sync_walk_end_payload($walk_end),
+        ), $this->get_version_payload());
+
+        try {
+            $response = wp_remote_post(
+                trailingslashit(WP2AI_API_BASE_URL) . 'upsert_wp_posts',
+                array(
+                    'timeout'  => 25,
+                    'blocking' => true,
+                    'headers'  => array('Content-Type' => 'application/json'),
+                    'body'     => wp_json_encode($body),
+                )
+            );
+        } catch (\Throwable $e) {
+            $response = new WP_Error('http_request_failed', sprintf('The HTTP request to upsert_wp_posts threw %s: %s', get_class($e), $e->getMessage()));
+        }
+
+        if (is_wp_error($response)) {
+            $error = new WP_Error($response->get_error_code(), $response->get_error_message(), array(
+                'api_status'    => 0,
+                'api_transient' => true,
+            ));
+        } else {
+            $status = (int) wp_remote_retrieve_response_code($response);
+            if ($status >= 200 && $status < 300) {
+                return true;
+            }
+            $failure = $this->api_response_failure($response);
+            $error   = new WP_Error('supabase_upsert_error', '' !== $failure['message'] ? $failure['message'] : 'upsert_wp_posts API error', array(
+                'api_status'    => $status,
+                'api_transient' => $failure['transient'],
+            ));
+        }
+
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf('wp2ai: the end of the full sync (%d posts read) could not be reported to wp2ai — %s.', (int) $body['sync_walk_end']['total'], $error->get_error_message()));
+
+        return $error;
     }
 
     // ─── Endpoint: preview-token ─────────────────────────────────────────────
@@ -16502,18 +18461,22 @@ class WP2AI_REST_API
      * @param string $editor_type 'elementor' or 'bricks'.
      * @param array  $data        Page builder tree.
      * @param string $id          Widget / element ID.
+     * @param string $code        Set to the refusal code: stored_in_component
+     *                            or stored_in_other_post.
      * @return string|null
      */
-    private function rendered_elsewhere_hint($editor_type, $data, $id)
+    private function rendered_elsewhere_hint($editor_type, $data, $id, &$code = null)
     {
         $entries = ($editor_type === 'elementor') ? $this->el_rendered_widgets($data) : $this->bricks_rendered_elements($data);
         foreach ($entries as $entry) {
             if ((string) ($entry['element']['id'] ?? '') !== (string) $id || $entry['source'] === 'page') continue;
             if ($entry['source'] === 'component' && $editor_type === 'bricks') {
-                return "'{$id}' is rendered on this page but belongs to Bricks component '{$entry['source_id']}', stored in the site-wide components list: edit it in the Bricks builder.";
+                $code = 'stored_in_component';
+                return "'{$id}' is rendered on this page but belongs to Bricks component '{$entry['source_id']}', stored in the site-wide components list: it is editable in the Bricks builder only.";
             }
+            $code = 'stored_in_other_post';
             return "'{$id}' is rendered on this page but stored in post {$entry['source_id']} (a template, global widget or component shared by other pages): "
-                 . "call edit_blocks on post {$entry['source_id']} instead, knowing the change applies everywhere it is used.";
+                 . "edit_blocks on post {$entry['source_id']} edits it, and the change applies everywhere it is used.";
         }
         return null;
     }
@@ -16686,7 +18649,7 @@ class WP2AI_REST_API
     {
         $tag     = $e->get_tag();
         $message = "The content holds a <{$tag}> element that is never closed (no </{$tag}>). Nothing was written and the page is unchanged. "
-            . "Close the element with </{$tag}> or remove it — a <{$tag}> is never displayed and is removed from written content anyway — then send the write again.";
+            . "The write is accepted once the element is closed with </{$tag}> or removed — a <{$tag}> is never displayed and is removed from written content anyway.";
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
         error_log(sprintf('wp2ai: write refused (%s) — unclosed <%s> element in the content written by the AI. Nothing was written.', $where, $tag));
         return $message;
@@ -19784,7 +21747,8 @@ class WP2AI_REST_API
                 return new WP_REST_Response(array(
                     'success'          => false,
                     'error'            => 'content_changed',
-                    'message'          => 'Post was modified after the last analysis. Re-analyse before applying patches.',
+                    'code'             => 'content_changed',
+                    'message'          => 'Post was modified after the last analysis; patches apply to the content of a new analysis.',
                     'post_modified_at' => gmdate('c', $post_modified),
                 ), 409);
             }
@@ -19812,7 +21776,7 @@ class WP2AI_REST_API
             $delete = !empty($patch['delete']) && $patch['delete'] === true;
 
             if (!isset($patch['location']) || (!isset($patch['new_content']) && !$delete)) {
-                $failed[] = array('patch' => $patch, 'reason' => 'missing location or new_content (set delete:true to remove a section)');
+                $failed[] = array('patch' => $patch, 'code' => 'missing_patch_fields', 'reason' => 'missing location or new_content (delete:true removes a section)');
                 continue;
             }
 
@@ -19838,7 +21802,7 @@ class WP2AI_REST_API
                     'location' => $location,
                     'code'     => 'unsupported_editor',
                     'reason'   => "'{$type}' patches edit post_content, which this page does not render: it is built with '{$editor_type}'. "
-                                . 'Target a builder element instead (element_id for Bricks, widget_id for Elementor).',
+                                . 'Patches on builder elements apply here (element_id for Bricks, widget_id for Elementor).',
                 );
                 continue;
             }
@@ -19853,7 +21817,7 @@ class WP2AI_REST_API
                     'location' => $location,
                     'code'     => 'stored_in_other_post',
                     'reason'   => "This content is stored in post {$location['source_post_id']} (a template, global widget or component shared by other pages), "
-                                . "not in post {$post_id}. Patch post {$location['source_post_id']} instead, knowing the change applies everywhere it is used.",
+                                . "not in post {$post_id}. A patch on post {$location['source_post_id']} edits it, and the change applies everywhere it is used.",
                 );
                 continue;
             }
@@ -19861,7 +21825,7 @@ class WP2AI_REST_API
                 $failed[] = array(
                     'location' => $location,
                     'code'     => 'stored_in_component',
-                    'reason'   => 'This content belongs to a Bricks component, stored in the site-wide components list rather than in a post: edit it in the Bricks builder.',
+                    'reason'   => 'This content belongs to a Bricks component, stored in the site-wide components list rather than in a post: it is editable in the Bricks builder only.',
                 );
                 continue;
             }
@@ -19871,14 +21835,14 @@ class WP2AI_REST_API
                 case 'field':
                     // Field patches are not handled here — they go through proposed_fields
                     // directly in submit_for_review / create-revision.
-                    $failed[] = array('location' => $location, 'reason' => 'field patches use proposed_fields, not patch-content');
+                    $failed[] = array('location' => $location, 'code' => 'field_patch_not_supported', 'reason' => 'field patches use proposed_fields, not patch-content');
                     break;
 
                 case 'block_id':
                     // Gutenberg: replace the content of a specific block by its ID
                     $block_id = isset($location['block_id']) ? (string) $location['block_id'] : '';
                     if (empty($block_id)) {
-                        $failed[] = array('location' => $location, 'reason' => 'block_id missing');
+                        $failed[] = array('location' => $location, 'code' => 'missing_block_id', 'reason' => 'block_id missing');
                         break;
                     }
                     $result = $this->patch_gutenberg_block($post_content, $block_id, $new_content);
@@ -19886,8 +21850,10 @@ class WP2AI_REST_API
                         $post_content    = $result['content'];
                         $patched_content = $post_content;
                         $applied[]       = array('type' => 'block_id', 'block_id' => $block_id);
+                    } elseif (!empty($result['code'])) {
+                        $failed[] = array('location' => $location, 'code' => $result['code'], 'reason' => $result['reason']);
                     } else {
-                        $failed[] = array('location' => $location, 'reason' => $result['reason']);
+                        $failed[] = array('location' => $location, 'code' => isset($result['code']) ? $result['code'] : 'patch_failed', 'reason' => $result['reason']);
                     }
                     break;
 
@@ -19896,12 +21862,12 @@ class WP2AI_REST_API
                     $widget_id = isset($location['widget_id']) ? (string) $location['widget_id'] : '';
                     $field     = isset($location['field'])     ? (string) $location['field']     : 'editor';
                     if (empty($widget_id) || empty($elementor_data)) {
-                        $failed[] = array('location' => $location, 'reason' => 'widget_id missing or not an Elementor post');
+                        $failed[] = array('location' => $location, 'code' => 'missing_widget_id', 'reason' => 'widget_id missing or not an Elementor post');
                         break;
                     }
                     $el_array = json_decode($elementor_data, true);
                     if (!is_array($el_array)) {
-                        $failed[] = array('location' => $location, 'reason' => 'invalid Elementor JSON');
+                        $failed[] = array('location' => $location, 'code' => 'elementor_data_unreadable', 'reason' => 'invalid Elementor JSON');
                         break;
                     }
                     // V4 atomic widget: the typed prop Elementor validated replaces
@@ -19930,14 +21896,14 @@ class WP2AI_REST_API
                         // on the revision below. Same convention as handle_post_blocks.
                         $encoded        = wp_json_encode($el_array, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                         if ($encoded === false) {
-                            $failed[] = array('location' => $location, 'reason' => 'failed to re-encode Elementor JSON');
+                            $failed[] = array('location' => $location, 'code' => 'elementor_encode_failed', 'reason' => 'failed to re-encode Elementor JSON');
                             break;
                         }
                         $elementor_data = $encoded;
                         $patched_el     = $elementor_data;
                         $applied[]      = array('type' => 'widget_id', 'widget_id' => $widget_id, 'field' => $field);
                     } else {
-                        $failed[] = array('location' => $location, 'reason' => "widget_id {$widget_id} not found");
+                        $failed[] = array('location' => $location, 'code' => 'widget_not_found', 'reason' => "widget_id {$widget_id} not found");
                     }
                     break;
 
@@ -19946,7 +21912,7 @@ class WP2AI_REST_API
                     $element_id = isset($location['element_id']) ? (string) $location['element_id'] : '';
                     $field      = isset($location['field'])      ? (string) $location['field']      : 'content';
                     if (empty($element_id) || empty($bricks_array)) {
-                        $failed[] = array('location' => $location, 'reason' => 'element_id missing or not a Bricks post');
+                        $failed[] = array('location' => $location, 'code' => 'missing_element_id', 'reason' => 'element_id missing or not a Bricks post');
                         break;
                     }
                     $patched = $this->patch_bricks_element($bricks_array, $element_id, $field, $new_content);
@@ -19957,30 +21923,24 @@ class WP2AI_REST_API
                         $patched_bricks = $bricks_array;
                         $applied[]      = array('type' => 'element_id', 'element_id' => $element_id, 'field' => $field);
                     } else {
-                        $failed[] = array('location' => $location, 'reason' => "element_id {$element_id} not found");
+                        $failed[] = array('location' => $location, 'code' => 'element_not_found', 'reason' => "element_id {$element_id} not found");
                     }
                     break;
 
                 case 'anchor':
-                    // Locate text by anchor and insert new content before it.
-                    // Routes to a Gutenberg-aware handler when editor_type='gutenberg'
-                    // (uses parse_blocks/serialize_blocks to work at block boundaries),
-                    // falls back to regex-based patch_classic_anchor for Classic Editor.
-                    $anchor      = isset($location['anchor']) ? (string) $location['anchor'] : '';
-                    $loc_editor  = isset($location['editor_type']) ? (string) $location['editor_type'] : $editor_type;
+                    // Inserts new content before the block holding the anchor, or
+                    // with delete:true removes the section the anchor heading opens.
+                    // Both work on the parsed block list (content_units()) and write
+                    // it back with serialize_blocks(); an anchor found in no block,
+                    // or in several, is refused with a code, never applied elsewhere.
+                    $anchor = isset($location['anchor']) ? (string) $location['anchor'] : '';
                     if (empty($anchor)) {
-                        $failed[] = array('location' => $location, 'reason' => 'anchor missing');
+                        $failed[] = array('location' => $location, 'code' => 'missing_anchor', 'reason' => 'anchor missing');
                         break;
                     }
-                    if ($loc_editor === 'gutenberg' && function_exists('parse_blocks')) {
-                        $result = $delete
-                            ? $this->delete_section_by_anchor($post_content, $anchor)
-                            : $this->patch_gutenberg_anchor($post_content, $anchor, $new_content);
-                    } else {
-                        $result = $delete
-                            ? $this->delete_section_by_anchor($post_content, $anchor)
-                            : $this->patch_classic_anchor($post_content, $anchor, $new_content, 'insert');
-                    }
+                    $result = $delete
+                        ? $this->delete_section_by_anchor($post_content, $anchor)
+                        : $this->insert_before_anchor($post_content, $anchor, $new_content);
                     if ($result['success']) {
                         $post_content    = $result['content'];
                         $patched_content = $post_content;
@@ -19991,109 +21951,44 @@ class WP2AI_REST_API
                             'deleted_content' => $delete ? ($result['deleted_content'] ?? null) : null,
                         );
                     } else {
-                        $failed[] = array('location' => $location, 'reason' => $result['reason']);
+                        $failed[] = array('location' => $location, 'code' => $result['code'], 'reason' => $result['reason']);
                     }
                     break;
 
                 case 'structural':
-                    // Structural hints: intro / conclusion.
-                    //
-                    // conclusion (replace-if-exists):
-                    //   If the post already has a heading containing a conclusion keyword,
-                    //   REPLACE that section instead of appending a duplicate.
-                    //   If no conclusion section exists, APPEND at the end.
-                    //
-                    // conclusion (delete:true):
-                    //   Removes the last heading section that does NOT contain a conclusion
-                    //   keyword — typically an orphan conclusion added without proper SEO keyword.
-                    //   The proper keyword-bearing conclusion section is preserved.
+                    // Structural hints, on the parsed block list like anchors:
+                    //   conclusion: replaces the section of the last heading holding a
+                    //     conclusion keyword, or appends when there is none;
+                    //   conclusion with delete:true: removes the orphan conclusion
+                    //     section right before the keyword-bearing one;
+                    //   intro: prepends.
                     $hint = isset($location['hint']) ? (string) $location['hint'] : '';
                     if ($hint === 'conclusion') {
-                        if ($delete) {
-                            // Delete orphan conclusion block using parse_blocks() + serialize_blocks().
-                            // Block-based deletion avoids regex encoding issues (apostrophe variants,
-                            // HTML entities) that caused wrong matches on raw HTML content.
-                            $orphan_info = $this->find_orphan_conclusion_block($post_content);
-                            if ($orphan_info !== null) {
-                                $deleted_text = $orphan_info['deleted_content'];
-                                $anchor_html  = $orphan_info['anchor_html'] ?? '';
-                                // Use strpos() for exact HTML match — avoids all regex/encoding issues.
-                                // anchor_html is the raw heading tag extracted by parse_blocks()
-                                // from the same $post_content, so it matches exactly.
-                                $anchor_pos = !empty($anchor_html) ? strpos($post_content, $anchor_html) : false;
-                                if ($anchor_pos !== false) {
-                                    $before        = substr($post_content, 0, $anchor_pos);
-                                    $after_heading = substr($post_content, $anchor_pos + strlen($anchor_html));
-                                    // Remove the spacer block immediately before the orphan heading.
-                                    // Use strrpos to target the LAST spacer only — preg_replace with $
-                                    // anchor would incorrectly match from the first spacer in the document.
-                                    $last_spacer_start = strrpos( $before, '<!-- wp:spacer' );
-                                    if ( $last_spacer_start !== false ) {
-                                        $spacer_close = strpos( $before, '<!-- /wp:spacer -->', $last_spacer_start );
-                                        if ( $spacer_close !== false ) {
-                                            $before = rtrim( substr( $before, 0, $last_spacer_start ) );
-                                        }
-                                    }
-                                    // Find the start of the next section: spacer or heading block comment first,
-                                    // then bare <hN> as fallback. This preserves the spacer + opening block
-                                    // comment that precede the proper conclusion heading.
-                                    preg_match('/<h([2-6])/', $anchor_html, $lvl_m);
-                                    $lvl = isset($lvl_m[1]) ? (int) $lvl_m[1] : 2;
-                                    $nxt_pat = '/<!-- wp:(?:spacer|heading)[^>]*>|<h[1-' . $lvl . '][^>]*>/i';
-                                    if (preg_match($nxt_pat, $after_heading, $nxt_m, PREG_OFFSET_CAPTURE)) {
-                                        $post_content = $before . substr($after_heading, (int) $nxt_m[0][1]);
-                                    } else {
-                                        $post_content = $before;
-                                    }
-                                    $patched_content = $post_content;
-                                    $applied[]       = array(
-                                        'type'            => 'structural',
-                                        'hint'            => 'conclusion',
-                                        'action'          => 'deleted_orphan',
-                                        'deleted_content' => $deleted_text,
-                                    );
-                                } else {
-                                    $failed[] = array('location' => $location, 'reason' => 'orphan heading not found in post content via strpos');
-                                }
-                            } else {
-                                $failed[] = array('location' => $location, 'reason' => 'no orphan conclusion section found (post may only have the proper keyword-bearing section)');
-                            }
-                        } else {
-                            // Replace existing keyword-bearing conclusion, or append if none found
-                            $existing_anchor = $this->find_conclusion_anchor($post_content);
-                            if ($existing_anchor !== null) {
-                                $result = $this->patch_classic_anchor($post_content, $existing_anchor, $new_content);
-                                if ($result['success']) {
-                                    $post_content    = $result['content'];
-                                    $patched_content = $post_content;
-                                    $applied[]       = array('type' => 'structural', 'hint' => 'conclusion', 'action' => 'replaced');
-                                } else {
-                                    // Fallback to append if the anchor-based replace fails
-                                    $post_content    = $post_content . "\n" . $new_content;
-                                    $patched_content = $post_content;
-                                    $applied[]       = array('type' => 'structural', 'hint' => 'conclusion', 'action' => 'appended_fallback');
-                                }
-                            } else {
-                                $post_content    = $post_content . "\n" . $new_content;
-                                $patched_content = $post_content;
-                                $applied[]       = array('type' => 'structural', 'hint' => 'conclusion', 'action' => 'appended');
-                            }
-                        }
+                        $result = $delete
+                            ? $this->delete_orphan_conclusion($post_content)
+                            : $this->replace_conclusion($post_content, $new_content);
                     } elseif ($hint === 'intro') {
-                        if ($delete) {
-                            $failed[] = array('location' => $location, 'reason' => 'intro deletion via structural hint not yet supported');
-                        } else {
-                            $post_content    = $new_content . "\n\n" . $post_content;
-                            $patched_content = $post_content;
-                            $applied[]       = array('type' => 'structural', 'hint' => 'intro', 'action' => 'prepended');
-                        }
+                        $result = $delete
+                            ? array('success' => false, 'code' => 'intro_delete_not_supported', 'reason' => 'intro deletion via structural hint not yet supported')
+                            : $this->prepend_intro($post_content, $new_content);
                     } else {
-                        $failed[] = array('location' => $location, 'reason' => 'unknown structural hint');
+                        $result = array('success' => false, 'code' => 'unknown_structural_hint', 'reason' => 'unknown structural hint');
+                    }
+                    if ($result['success']) {
+                        $post_content    = $result['content'];
+                        $patched_content = $post_content;
+                        $entry           = array('type' => 'structural', 'hint' => $hint, 'action' => $result['action']);
+                        if (array_key_exists('deleted_content', $result)) {
+                            $entry['deleted_content'] = $result['deleted_content'];
+                        }
+                        $applied[] = $entry;
+                    } else {
+                        $failed[] = array('location' => $location, 'code' => $result['code'], 'reason' => $result['reason']);
                     }
                     break;
 
                 default:
-                    $failed[] = array('location' => $location, 'reason' => "unknown location type: {$type}");
+                    $failed[] = array('location' => $location, 'code' => 'unknown_location_type', 'reason' => "unknown location type: {$type}");
                     break;
             }
         }
@@ -20102,6 +21997,7 @@ class WP2AI_REST_API
             'success'      => count($applied) > 0,
             'applied'      => $applied,
             'failed'       => $failed,
+            'code'         => empty($failed) ? null : 'patches_failed',
             'editor_type'  => $editor_type,
         );
 
@@ -20182,14 +22078,19 @@ class WP2AI_REST_API
             // one backslash level — é becomes literal u00e9 (méthode → mu00e9thode)
             // and an escaped \" becomes a bare " that breaks the JSON structure.
             // Same convention as the handle_post_blocks revision path.
+            //
+            // Each one that does not land is reported in not_written.
+            $not_written = array();
             if ($patched_el !== null) {
                 if (json_decode($patched_el) !== null) {
-                    update_metadata('post', $revision_id, '_elementor_data', wp_slash($patched_el));
+                    $this->put_revision_meta($revision_id, '_elementor_data', $patched_el, $not_written);
+                } else {
+                    $not_written[] = array('meta' => '_elementor_data', 'code' => 'elementor_data_invalid');
                 }
             } else {
                 $current_el = get_post_meta($post_id, '_elementor_data', true);
                 if (!empty($current_el)) {
-                    update_metadata('post', $revision_id, '_elementor_data', wp_slash($current_el));
+                    $this->put_revision_meta($revision_id, '_elementor_data', $current_el, $not_written);
                 }
             }
 
@@ -20204,7 +22105,7 @@ class WP2AI_REST_API
             } else {
                 $current_bricks = get_post_meta($post_id, '_bricks_page_content_2', true);
                 if (!empty($current_bricks)) {
-                    update_metadata('post', $revision_id, '_bricks_page_content_2', wp_slash($current_bricks));
+                    $this->put_revision_meta($revision_id, '_bricks_page_content_2', $current_bricks, $not_written);
                 }
             }
 
@@ -20216,18 +22117,27 @@ class WP2AI_REST_API
             if ($patched_el      !== null) $changed_keys[] = 'elementor_data';
             if ($patched_bricks  !== null) $changed_keys[] = 'bricks_data';
             if (!empty($changed_keys)) {
-                update_metadata('post', $revision_id, '_wp2ai_fields_changed', implode(',', $changed_keys));
+                $fields_raw = implode(',', $changed_keys);
+                $this->note_revision_meta(update_metadata('post', $revision_id, '_wp2ai_fields_changed', $fields_raw), $revision_id, '_wp2ai_fields_changed', wp_unslash($fields_raw), $not_written);
             }
 
             // Fingerprint the live state the patches were computed against. The live
             // post is untouched in this branch, so it still holds the base state.
             // handle_apply_revision() compares it before writing.
-            $this->store_revision_base_fingerprint($revision_id, $post_id, $changed_keys);
+            if (!$this->store_revision_base_fingerprint($revision_id, $post_id, $changed_keys)) {
+                $not_written[] = array('meta' => '_wp2ai_base_fingerprint', 'code' => 'revision_meta_not_written');
+            }
 
             $response['wp_revision_id'] = (int) $revision_id;
             // fields_changed — see handle_create_revision(): the exact set persisted
             // in _wp2ai_fields_changed and replayed on apply.
             $response['fields_changed'] = $changed_keys;
+            // The revision exists but lacks what its preview or apply reads.
+            if (!empty($not_written)) {
+                $response['success']     = false;
+                $response['code']        = 'revision_incomplete';
+                $response['not_written'] = $not_written;
+            }
 
             // ── projected_metrics — content quality signals for MCP rules_check ──
             // Computed from the patched Gutenberg HTML (post_content) so the MCP
@@ -20341,26 +22251,215 @@ class WP2AI_REST_API
         );
     }
 
+    // ─── patch-content: anchor and structural patches on the block list ─────
+
     /**
-     * Finds the raw heading HTML of an existing conclusion section.
+     * post_content as the list of top-level blocks anchor and structural
+     * patches edit: what parse_blocks() returns, with each run of classic HTML
+     * (a block with no name: the whole post on the classic editor, a Classic
+     * block in the block editor) split into its headings and paragraphs, as
+     * GET /blocks enumerates them (enumerate_classic_blocks()), and the HTML
+     * between them. serialize_blocks() gives the same content back, byte for
+     * byte, so only the blocks a patch touches change.
      *
-     * Scans all H2-H6 headings (from last to first) and returns the first heading
-     * whose text contains a conclusion keyword. Returns null if no conclusion
-     * section exists — the post needs one added.
-     *
-     * @param string $post_content Raw post content HTML.
-     * @return string|null Raw heading tag HTML, or null.
+     * @param string $post_content post_content.
+     * @return array[] Blocks.
      */
-    private function find_conclusion_anchor( $post_content ) {
-        if ( ! preg_match_all( '/<h([2-6])[^>]*>(.*?)<\/h\1>/is', $post_content, $matches, PREG_SET_ORDER ) ) {
-            return null;
+    private function content_units($post_content)
+    {
+        $units = array();
+        foreach (parse_blocks((string) $post_content) as $block) {
+            if (null !== $block['blockName']) {
+                $units[] = $block;
+                continue;
+            }
+            $html = (string) $block['innerHTML'];
+            $at   = 0;
+            if (preg_match_all('/<h([1-6])[^>]*>.*?<\/h\1>|<p[^>]*>.*?<\/p>/is', $html, $m, PREG_OFFSET_CAPTURE)) {
+                foreach ($m[0] as $match) {
+                    if ($match[1] > $at) {
+                        $units[] = $this->html_unit(substr($html, $at, $match[1] - $at));
+                    }
+                    $units[] = $this->html_unit($match[0]);
+                    $at      = $match[1] + strlen($match[0]);
+                }
+            }
+            if ($at < strlen($html)) {
+                $units[] = $this->html_unit(substr($html, $at));
+            }
         }
+        return $units;
+    }
+
+    /**
+     * A block with no name holding raw HTML: serialize_block() returns the
+     * HTML as is, with no block comment.
+     *
+     * @param string $html HTML.
+     * @return array Block.
+     */
+    private function html_unit($html)
+    {
+        return array('blockName' => null, 'attrs' => array(), 'innerBlocks' => array(), 'innerHTML' => (string) $html, 'innerContent' => array((string) $html));
+    }
+
+    /**
+     * Whether a unit is only the whitespace between two blocks.
+     *
+     * @param array $unit Block.
+     * @return bool
+     */
+    private function unit_is_blank($unit)
+    {
+        return null === $unit['blockName'] && '' === trim((string) $unit['innerHTML']);
+    }
+
+    /**
+     * A unit's text, as anchors are compared: entities decoded, tags and
+     * block comments removed, whitespace collapsed, lower case.
+     *
+     * @param array $unit Block.
+     * @return string
+     */
+    private function unit_text($unit)
+    {
+        return mb_strtolower($this->normalize_for_matching(serialize_block($unit)), 'UTF-8');
+    }
+
+    /**
+     * The heading level of a unit: a core/heading block or a classic <hN>,
+     * 0 for anything else.
+     *
+     * @param array $unit Block.
+     * @return int
+     */
+    private function unit_heading_level($unit)
+    {
+        $html = (string) $unit['innerHTML'];
+        if ('core/heading' === $unit['blockName']) {
+            if (isset($unit['attrs']['level'])) {
+                return (int) $unit['attrs']['level'];
+            }
+            return preg_match('/<h([1-6])/i', $html, $m) ? (int) $m[1] : 2;
+        }
+        if (null === $unit['blockName'] && preg_match('/^\s*<h([1-6])[^>]*>.*<\/h\1>\s*$/is', $html, $m)) {
+            return (int) $m[1];
+        }
+        return 0;
+    }
+
+    /**
+     * The one unit holding the anchor's text. A unit whose whole text is the
+     * anchor's wins over units that only contain it; otherwise the anchor
+     * must be in exactly one unit. Never a guess: no unit, or several, is a
+     * refusal with a code.
+     *
+     * @param array[] $units      content_units().
+     * @param string  $anchor     Anchor HTML or text.
+     * @param int     $min_length Shortest anchor text accepted.
+     * @return array ['index' => int] or ['code' => string, 'reason' => string].
+     */
+    private function find_anchor_unit(array $units, $anchor, $min_length)
+    {
+        $needle = mb_strtolower($this->normalize_for_matching((string) $anchor), 'UTF-8');
+        if (mb_strlen($needle, 'UTF-8') < $min_length) {
+            return array('code' => 'anchor_too_short', 'reason' => 'anchor text too short — ambiguity risk');
+        }
+        $exact    = array();
+        $contains = array();
+        foreach ($units as $i => $unit) {
+            if ($this->unit_is_blank($unit)) {
+                continue;
+            }
+            $text = $this->unit_text($unit);
+            if ($text === $needle) {
+                $exact[] = $i;
+            }
+            if (false !== strpos($text, $needle)) {
+                $contains[] = $i;
+            }
+        }
+        $found = 1 === count($exact) ? $exact : $contains;
+        if (empty($found)) {
+            return array('code' => 'anchor_not_found', 'reason' => 'anchor not found in post_content');
+        }
+        if (count($found) > 1) {
+            return array('code' => 'anchor_ambiguous', 'reason' => 'anchor appears in ' . count($found) . ' blocks — ambiguous; a more specific anchor matches once');
+        }
+        return array('index' => $found[0]);
+    }
+
+    /**
+     * Index of the unit after the section a heading opens: the next heading
+     * of the same or a higher level, or the end of the content.
+     *
+     * @param array[] $units content_units().
+     * @param int     $index Index of the heading.
+     * @return int
+     */
+    private function section_end(array $units, $index)
+    {
+        $level = $this->unit_heading_level($units[$index]);
+        $count = count($units);
+        for ($i = $index + 1; $i < $count; $i++) {
+            $l = $this->unit_heading_level($units[$i]);
+            if ($l > 0 && $l <= $level) {
+                return $i;
+            }
+        }
+        return $count;
+    }
+
+    /**
+     * Index a section's removal starts at: its heading, or the spacer block
+     * right before it, so no empty gap is left where the section was.
+     *
+     * @param array[] $units content_units().
+     * @param int     $index Index of the heading.
+     * @return int
+     */
+    private function section_start_with_spacer(array $units, $index)
+    {
+        for ($i = $index - 1; $i >= 0; $i--) {
+            if ($this->unit_is_blank($units[$i])) {
+                continue;
+            }
+            return 'core/spacer' === $units[$i]['blockName'] ? $i : $index;
+        }
+        return $index;
+    }
+
+    /**
+     * new_content as blocks to put in the list, followed by a blank line.
+     *
+     * @param string $new_content HTML or serialized blocks.
+     * @return array[]
+     */
+    private function new_content_units($new_content)
+    {
+        $units   = parse_blocks((string) $new_content);
+        $units[] = $this->html_unit("\n\n");
+        return $units;
+    }
+
+    /**
+     * Index of the last heading whose text holds a conclusion keyword
+     * (get_conclusion_keywords()), or null.
+     *
+     * @param array[] $units content_units().
+     * @return int|null
+     */
+    private function conclusion_heading_index(array $units)
+    {
         $keywords = $this->get_conclusion_keywords();
-        foreach ( array_reverse( $matches ) as $match ) {
-            $heading_text = strtolower( wp_strip_all_tags( $match[2] ) );
-            foreach ( $keywords as $kw ) {
-                if ( strpos( $heading_text, strtolower( $kw ) ) !== false ) {
-                    return $match[0]; // Raw heading HTML
+        for ($i = count($units) - 1; $i >= 0; $i--) {
+            if (0 === $this->unit_heading_level($units[$i])) {
+                continue;
+            }
+            $text = $this->unit_text($units[$i]);
+            foreach ($keywords as $kw) {
+                if (false !== strpos($text, mb_strtolower($kw, 'UTF-8'))) {
+                    return $i;
                 }
             }
         }
@@ -20368,135 +22467,136 @@ class WP2AI_REST_API
     }
 
     /**
-     * Finds the raw heading HTML of the last heading that does NOT contain a conclusion keyword.
+     * Anchor patch: inserts new_content before the block holding the anchor.
+     * The anchor is a reference point; it and everything after it are kept.
      *
-     * Used when delete:true is passed for a structural/conclusion patch: removes the
-     * orphan section (added without a proper SEO keyword) while preserving the proper
-     * keyword-bearing conclusion. Returns null when no orphan section exists, or when
-     * the post has no keyword-bearing conclusion (nothing to clean up).
-     *
-     * @param string $post_content Raw post content HTML.
-     * @return string|null Raw heading tag HTML of the orphan, or null.
+     * @param string $post_content post_content.
+     * @param string $anchor       Anchor HTML or text.
+     * @param string $new_content  HTML to insert.
+     * @return array ['success', 'content'] or ['success' => false, 'code', 'reason'].
      */
-    /**
-     * Finds the block index of the orphan (non-keyword) conclusion section.
-     *
-     * Scans ALL headings in document order — both core/heading blocks AND
-     * headings inside core/freeform (Classic) blocks. Returns an array with
-     * the block_index of the orphan block and the deleted_content plain text,
-     * or null when no orphan exists or no proper conclusion is present.
-     *
-     * Using block indices instead of heading HTML avoids encoding mismatches
-     * (apostrophe variants, HTML entities) that caused wrong regex matches.
-     *
-     * @param string $post_content Raw Gutenberg post content.
-     * @return array|null ['block_index' => int, 'deleted_content' => string] or null.
-     */
-    private function find_orphan_conclusion_block( $post_content ) {
-        if ( ! function_exists( 'parse_blocks' ) ) { return null; }
-        $blocks   = parse_blocks( $post_content );
-        $keywords = $this->get_conclusion_keywords();
-        $conclusion_idx = -1;
-        foreach ( $blocks as $idx => $block ) {
-            if ( $block['blockName'] !== 'core/heading' ) { continue; }
-            $text = strtolower( wp_strip_all_tags( $block['innerHTML'] ?? '' ) );
-            foreach ( $keywords as $kw ) {
-                if ( strpos( $text, strtolower( $kw ) ) !== false ) { $conclusion_idx = $idx; break; }
-            }
+    private function insert_before_anchor($post_content, $anchor, $new_content)
+    {
+        $units = $this->content_units($post_content);
+        $found = $this->find_anchor_unit($units, $anchor, 5);
+        if (isset($found['code'])) {
+            return array('success' => false, 'code' => $found['code'], 'reason' => $found['reason']);
         }
-        if ( $conclusion_idx <= 0 ) { return null; }
-        $spacers_between = array();
-        $orphan_idx      = -1;
-        for ( $i = $conclusion_idx - 1; $i >= 0; $i-- ) {
-            if ( $blocks[$i]['blockName'] === 'core/spacer' ) { $spacers_between[] = $i; continue; }
-            if ( $blocks[$i]['blockName'] === 'core/heading' ) {
-                $text = strtolower( wp_strip_all_tags( $blocks[$i]['innerHTML'] ?? '' ) );
-                foreach ( $keywords as $kw ) {
-                    if ( strpos( $text, strtolower( $kw ) ) !== false ) { return null; }
+        array_splice($units, $found['index'], 0, $this->new_content_units($new_content));
+        return array('success' => true, 'content' => serialize_blocks($units));
+    }
+
+    /**
+     * Anchor patch with delete:true: removes the section the anchor heading
+     * opens — the heading and what follows it up to the next heading of the
+     * same or a higher level — and the spacer block right before it.
+     *
+     * @param string $post_content post_content.
+     * @param string $anchor       The section's heading, HTML or text.
+     * @return array ['success', 'content', 'deleted_content'] or ['success' => false, 'code', 'reason'].
+     */
+    private function delete_section_by_anchor($post_content, $anchor)
+    {
+        $units = $this->content_units($post_content);
+        $found = $this->find_anchor_unit($units, $anchor, 3);
+        if (isset($found['code'])) {
+            return array('success' => false, 'code' => $found['code'], 'reason' => $found['reason'], 'deleted_content' => null);
+        }
+        $index = $found['index'];
+        if (0 === $this->unit_heading_level($units[$index])) {
+            return array('success' => false, 'code' => 'heading_bounds_not_found', 'reason' => 'the anchor is not a heading: there is no section to delete', 'deleted_content' => null);
+        }
+        $end     = $this->section_end($units, $index);
+        $deleted = $this->normalize_for_matching(serialize_blocks(array_slice($units, $index, $end - $index)));
+        $from    = $this->section_start_with_spacer($units, $index);
+        array_splice($units, $from, $end - $from);
+        return array('success' => true, 'content' => serialize_blocks($units), 'deleted_content' => $deleted);
+    }
+
+    /**
+     * Structural conclusion patch: replaces the section of the last heading
+     * holding a conclusion keyword, or appends new_content when there is none.
+     *
+     * @param string $post_content post_content.
+     * @param string $new_content  The conclusion, heading included.
+     * @return array ['success', 'content', 'action' => 'replaced'|'appended'].
+     */
+    private function replace_conclusion($post_content, $new_content)
+    {
+        $units = $this->content_units($post_content);
+        $index = $this->conclusion_heading_index($units);
+        if (null === $index) {
+            if (!empty($units) && !$this->unit_is_blank($units[count($units) - 1])) {
+                $units[] = $this->html_unit("\n\n");
+            }
+            $units = array_merge($units, parse_blocks((string) $new_content));
+            return array('success' => true, 'content' => serialize_blocks($units), 'action' => 'appended');
+        }
+        $end = $this->section_end($units, $index);
+        array_splice($units, $index, $end - $index, $this->new_content_units($new_content));
+        return array('success' => true, 'content' => serialize_blocks($units), 'action' => 'replaced');
+    }
+
+    /**
+     * Structural conclusion patch with delete:true: removes the orphan
+     * conclusion, the heading section right before the last keyword-bearing
+     * conclusion when its own heading holds no conclusion keyword (one added
+     * without the SEO keyword). The proper conclusion and the spacer before
+     * it are kept; the orphan's heading, its content and the spacer before it
+     * go.
+     *
+     * @param string $post_content post_content.
+     * @return array ['success', 'content', 'action', 'deleted_content'] or ['success' => false, 'code', 'reason'].
+     */
+    private function delete_orphan_conclusion($post_content)
+    {
+        $units      = $this->content_units($post_content);
+        $conclusion = $this->conclusion_heading_index($units);
+        $orphan     = null;
+        if (null !== $conclusion) {
+            // The section before it at its level: a sub-heading of that
+            // section belongs to it, it does not start it.
+            $level = $this->unit_heading_level($units[$conclusion]);
+            for ($i = $conclusion - 1; $i >= 0; $i--) {
+                $l = $this->unit_heading_level($units[$i]);
+                if ($l > 0 && $l <= $level) {
+                    $orphan = $i;
+                    break;
                 }
             }
-            $orphan_idx = $i;
-            break;
         }
-        if ( $orphan_idx < 0 ) { return null; }
-        $spacer_before = array();
-        if ( $orphan_idx > 0 && $blocks[$orphan_idx - 1]['blockName'] === 'core/spacer' ) {
-            $spacer_before[] = $orphan_idx - 1;
+        if (null === $orphan || null !== $this->conclusion_heading_index(array($units[$orphan]))) {
+            return array('success' => false, 'code' => 'no_orphan_conclusion', 'reason' => 'no orphan conclusion section found (post may only have the proper keyword-bearing section)');
         }
-        $remove_indices  = array_merge( $spacer_before, array( $orphan_idx ), $spacers_between );
-        $orphan_html     = $blocks[$orphan_idx]['innerHTML'] ?? '';
-        $deleted_content = trim( wp_strip_all_tags( $orphan_html ) );
-        if ( strlen( $deleted_content ) > 300 ) { $deleted_content = substr( $deleted_content, 0, 300 ) . '...'; }
-        // Extract just the heading tag from the orphan innerHTML for delete_section_by_anchor().
-        // delete_section_by_anchor() expects a heading tag only, not the full block HTML.
-        $anchor_html = '';
-        if ( preg_match( '/<h([2-6])[^>]*>.*?<\/h\1>/is', $orphan_html, $h_match ) ) {
-            $anchor_html = $h_match[0];
+        // The spacer right before the proper conclusion stays: the removal
+        // ends at the first spacer of the run of spacers and blank lines
+        // before it.
+        $end = $conclusion;
+        for ($i = $conclusion - 1; $i > $orphan && ($this->unit_is_blank($units[$i]) || 'core/spacer' === $units[$i]['blockName']); $i--) {
+            if ('core/spacer' === $units[$i]['blockName']) {
+                $end = $i;
+            }
         }
-        return array( 'remove_indices' => $remove_indices, 'deleted_content' => $deleted_content, 'anchor_html' => $anchor_html );
-    }
-    private function find_non_conclusion_heading( $post_content ) {
-        $orphan = $this->find_orphan_conclusion_block( $post_content );
-        return $orphan ? $orphan['deleted_content'] : null;
+        $deleted = $this->normalize_for_matching(serialize_blocks(array_slice($units, $orphan, $end - $orphan)));
+        if (mb_strlen($deleted, 'UTF-8') > 300) {
+            $deleted = mb_substr($deleted, 0, 300, 'UTF-8') . '...';
+        }
+        $from = $this->section_start_with_spacer($units, $orphan);
+        array_splice($units, $from, $end - $from);
+        return array('success' => true, 'content' => serialize_blocks($units), 'action' => 'deleted_orphan', 'deleted_content' => $deleted);
     }
 
     /**
-     * Removes a section from post_content by its heading anchor.
+     * Structural intro patch: puts new_content before the first block.
      *
-     * Deletes the heading and all content up to the next heading of the same or higher
-     * level. Also removes any immediately preceding wp:spacer block so the content
-     * stays visually clean after deletion.
-     *
-     * @param string $post_content Current post content HTML.
-     * @param string $anchor       Raw heading tag HTML (e.g. '<h2 ...>Title</h2>').
-     * @return array ['success' => bool, 'content' => string, 'reason' => string]
+     * @param string $post_content post_content.
+     * @param string $new_content  The intro.
+     * @return array ['success', 'content', 'action' => 'prepended'].
      */
-    private function delete_section_by_anchor( $post_content, $anchor ) {
-        $anchor_text = wp_strip_all_tags( $anchor );
-        if ( strlen( trim( $anchor_text ) ) < 3 ) {
-            return array( 'success' => false, 'content' => $post_content, 'reason' => 'anchor text too short', 'deleted_content' => null );
-        }
-
-        // Locate the heading in the raw content
-        if ( ! preg_match(
-            '/<h([1-6])[^>]*>' . preg_quote( $anchor_text, '/' ) . '<\/h\1>/is',
-            $post_content, $m, PREG_OFFSET_CAPTURE
-        ) ) {
-            return array( 'success' => false, 'content' => $post_content, 'reason' => 'heading not found in post content', 'deleted_content' => null );
-        }
-
-        $start       = (int) $m[0][1];
-        $level       = $m[1][0];
-        $heading_end = $start + strlen( $m[0][0] );
-        $after       = substr( $post_content, $heading_end );
-
-        // Extend the removal backwards to include any immediately preceding wp:spacer block
-        $before_heading = substr( $post_content, 0, $start );
-        $trim_start     = $start;
-        if ( preg_match(
-            '/(\s*<!-- wp:spacer[^>]*>[\s\S]*?<!-- \/wp:spacer -->\s*)$/i',
-            $before_heading, $spacer_m, PREG_OFFSET_CAPTURE
-        ) ) {
-            $trim_start     = (int) $spacer_m[0][1];
-            $before_heading = substr( $before_heading, 0, $trim_start );
-        }
-
-        // Find the next heading of same or higher level to mark the section end
-        if ( preg_match( '/<h[1-' . $level . '][^>]*>/i', $after, $next_m, PREG_OFFSET_CAPTURE ) ) {
-            $section_end_offset = (int) $next_m[0][1];
-            $patched            = $before_heading . substr( $after, $section_end_offset );
-            // Capture the full deleted section (heading + body) as plain text for the MCP preview
-            $deleted_raw = $m[0][0] . substr( $after, 0, $section_end_offset );
-        } else {
-            // No following heading — remove to end of content
-            $patched     = $before_heading;
-            $deleted_raw = $m[0][0] . $after;
-        }
-
-        // Return the deleted section as stripped plain text (used by MCP for proposed_fields preview)
-        $deleted_content = trim( wp_strip_all_tags( $deleted_raw ) );
-
-        return array( 'success' => true, 'content' => trim( $patched ), 'reason' => '', 'deleted_content' => $deleted_content );
+    private function prepend_intro($post_content, $new_content)
+    {
+        $units = array_merge($this->new_content_units($new_content), $this->content_units($post_content));
+        return array('success' => true, 'content' => serialize_blocks($units), 'action' => 'prepended');
     }
 
     // ─── Endpoint: taxonomies ────────────────────────────────────────────────
@@ -20598,8 +22698,15 @@ class WP2AI_REST_API
             $args['search'] = $search;
         }
 
+        // The total counts the same terms as the page: with a search, only
+        // the matching ones, so has_more stops at the last match.
+        $count_args = array('taxonomy' => $taxonomy, 'hide_empty' => false);
+        if (!empty($search)) {
+            $count_args['search'] = $search;
+        }
+
         $terms = get_terms($args);
-        $total = wp_count_terms(array('taxonomy' => $taxonomy, 'hide_empty' => false));
+        $total = wp_count_terms($count_args);
 
         if (is_wp_error($terms)) {
             return $this->error_response('query_error', $terms->get_error_message(), 500);
@@ -20615,11 +22722,11 @@ class WP2AI_REST_API
             'terms'        => array_map(function($t) {
                 return array(
                     'id'          => (int) $t->term_id,
-                    'name'        => $t->name,
+                    'name'        => $this->term_text($t->name),
                     'slug'        => $t->slug,
                     'count'       => (int) $t->count,
                     'parent_id'   => $t->parent ? (int) $t->parent : null,
-                    'description' => $t->description ?: null,
+                    'description' => $this->term_text($t->description) ?: null,
                 );
             }, $terms),
             'count'        => count($terms),
@@ -20895,7 +23002,23 @@ class WP2AI_REST_API
             'width'     => isset($meta['width'])  ? (int) $meta['width']  : null,
             'height'    => isset($meta['height']) ? (int) $meta['height'] : null,
             'date'      => ($post->post_date_gmt && $post->post_date_gmt !== '0000-00-00 00:00:00') ? gmdate('c', (int) strtotime($post->post_date_gmt)) : null,
+            // 'inherit' for a media in the library, 'trash' once trashed.
+            'post_status' => (string) $post->post_status,
         );
+    }
+
+    /**
+     * Whether deleting a media without force moves it to the trash: true when
+     * MEDIA_TRASH is on and the trash itself is kept (EMPTY_TRASH_DAYS not 0),
+     * the two conditions wp_delete_attachment() checks. False: such a delete
+     * is permanent. Sent as media_trash_enabled in the media responses.
+     *
+     * @return bool
+     */
+    private function media_trash_enabled()
+    {
+        return defined('MEDIA_TRASH') && MEDIA_TRASH
+            && defined('EMPTY_TRASH_DAYS') && EMPTY_TRASH_DAYS;
     }
 
     /**
@@ -20999,6 +23122,7 @@ class WP2AI_REST_API
         $post = get_post($media_id);
 
         if (!$post || $post->post_type !== 'attachment') {
+            header('X-WP2AI-Error-Code: media_not_found');
             status_header(404);
             exit;
         }
@@ -21012,6 +23136,7 @@ class WP2AI_REST_API
                 wp_redirect($url, 302);
                 exit;
             }
+            header('X-WP2AI-Error-Code: media_file_missing');
             status_header(404);
             exit;
         }
@@ -21117,8 +23242,9 @@ class WP2AI_REST_API
         }
 
         return new WP_REST_Response(array(
-            'success' => true,
-            'media'   => $this->format_media_item($post),
+            'success'             => true,
+            'media'               => $this->format_media_item($post),
+            'media_trash_enabled' => $this->media_trash_enabled(),
         ), 200);
     }
 
@@ -21138,143 +23264,6 @@ class WP2AI_REST_API
      * @return WP_REST_Response
      */
     /**
-     * POST /wp2ai/v1/move-section/{post_id}
-     * Moves a block or full section within a Gutenberg post.
-     * Atomic: parse_blocks → extract → reinsert → serialize_blocks → wp_update_post.
-     * Produces a single revision.
-     *
-     * Body params:
-     *   from   string  Heading text of the section to move (partial match accepted)
-     *   to     string  Heading text of the destination block (INSERT BEFORE)
-     *   scope  string  'block' = heading only | 'section' = heading + content until next same-level heading
-     */
-    public function handle_move_section($request)
-    {
-        $post_id = (int) $request->get_param('post_id');
-        $body    = $request->get_json_params() ?? array();
-        $from    = isset($body['from'])  ? sanitize_text_field($body['from'])  : '';
-        $to      = isset($body['to'])    ? sanitize_text_field($body['to'])    : '';
-        $scope   = isset($body['scope']) ? sanitize_text_field($body['scope']) : 'section';
-
-        if (!$from || !$to) {
-            return $this->error_response('missing_params', "'from' and 'to' heading texts are required.", 400);
-        }
-        if (!in_array($scope, array('block', 'section'), true)) {
-            return $this->error_response('invalid_scope', "scope must be 'block' or 'section'.", 400);
-        }
-
-        $post = get_post($post_id);
-        if (!$post) {
-            return $this->error_response('post_not_found', "Post {$post_id} not found.", 404);
-        }
-        if (!function_exists('parse_blocks')) {
-            return $this->error_response('gutenberg_unavailable', 'parse_blocks() not available.', 500);
-        }
-
-        $blocks   = parse_blocks($post->post_content);
-        $n        = count($blocks);
-        $from_idx = null;
-        $to_idx   = null;
-        $from_level = null;
-
-        // ── Find from and to block indices ──────────────────────────────────
-        for ($i = 0; $i < $n; $i++) {
-            $block = $blocks[$i];
-            if ($block['blockName'] !== 'core/heading') continue;
-
-            $text = wp_strip_all_tags(render_block($block));
-
-            if ($from_idx === null && stripos($text, $from) !== false) {
-                $from_idx   = $i;
-                $from_level = isset($block['attrs']['level']) ? (int) $block['attrs']['level'] : 2;
-            }
-            if ($to_idx === null && stripos($text, $to) !== false) {
-                $to_idx = $i;
-            }
-            if ($from_idx !== null && $to_idx !== null) break;
-        }
-
-        if ($from_idx === null) {
-            return $this->error_response('from_not_found', "Could not find heading matching '{$from}'.", 404);
-        }
-        if ($to_idx === null) {
-            return $this->error_response('to_not_found', "Could not find heading matching '{$to}'.", 404);
-        }
-        if ($from_idx === $to_idx) {
-            return $this->error_response('same_block', "'from' and 'to' resolve to the same block.", 400);
-        }
-
-        // ── Determine the range of blocks to move ───────────────────────────
-        $move_end = $from_idx; // inclusive end index of blocks to extract
-
-        if ($scope === 'section') {
-            // Collect all blocks after the heading until next heading of same or higher level
-            for ($i = $from_idx + 1; $i < $n; $i++) {
-                $b = $blocks[$i];
-                if ($b['blockName'] === 'core/heading') {
-                    $lvl = isset($b['attrs']['level']) ? (int) $b['attrs']['level'] : 2;
-                    if ($lvl <= $from_level) break;
-                }
-                $move_end = $i;
-            }
-        }
-
-        // ── Extract blocks to move ───────────────────────────────────────────
-        $moving_blocks = array_slice($blocks, $from_idx, $move_end - $from_idx + 1);
-
-        // ── Rebuild block list without the extracted blocks ──────────────────
-        $remaining = array_values(array_merge(
-            array_slice($blocks, 0, $from_idx),
-            array_slice($blocks, $move_end + 1)
-        ));
-
-        // ── Find to_idx in the remaining array ───────────────────────────────
-        // to_idx may have shifted if from_idx < to_idx
-        $to_text      = strtolower($to);
-        $new_to_idx   = null;
-        foreach ($remaining as $idx => $block) {
-            if ($block['blockName'] !== 'core/heading') continue;
-            $text = strtolower(wp_strip_all_tags(render_block($block)));
-            if (stripos($text, $to_text) !== false) {
-                $new_to_idx = $idx;
-                break;
-            }
-        }
-
-        if ($new_to_idx === null) {
-            return $this->error_response('to_not_found_after_extract', "Could not locate '{$to}' after extracting the source section.", 404);
-        }
-
-        // ── Insert extracted blocks before the to block ──────────────────────
-        $final_blocks = array_values(array_merge(
-            array_slice($remaining, 0, $new_to_idx),
-            $moving_blocks,
-            array_slice($remaining, $new_to_idx)
-        ));
-
-        $new_content = serialize_blocks($final_blocks);
-
-        // ── Save ─────────────────────────────────────────────────────────────
-        self::$wp2ai_saving = true;
-        kses_remove_filters();
-        wp_update_post(array(
-            'ID'           => $post_id,
-            'post_content' => $new_content,
-        ));
-        kses_init_filters();
-        self::$wp2ai_saving = false;
-
-        return new WP_REST_Response(array(
-            'success'       => true,
-            'post_id'       => $post_id,
-            'from'          => $from,
-            'to'            => $to,
-            'scope'         => $scope,
-            'blocks_moved'  => count($moving_blocks),
-        ), 200);
-    }
-
-    /**
      * POST /wp2ai/v1/manage-term
      * Structural taxonomy management: create, rename, or delete a term.
      *
@@ -21289,6 +23278,8 @@ class WP2AI_REST_API
      *
      * Returns for delete: term name + post_count (posts that were using it)
      * Returns for create/rename: created/updated term data
+     * Every operation also returns `before`, what POST /rollback with
+     * action_type manage_term undoes it from (undo_term_operation()).
      */
     public function handle_manage_term($request)
     {
@@ -21297,7 +23288,7 @@ class WP2AI_REST_API
         $taxonomy  = isset($body['taxonomy'])  ? sanitize_key($body['taxonomy'])         : '';
 
         if (!in_array($operation, array('create', 'rename', 'delete'), true)) {
-            return $this->error_response('invalid_operation', "operation must be 'create', 'rename', or 'delete'.", 400);
+            return $this->error_response('invalid_operation', "Accepted operation values: 'create', 'rename', 'delete'.", 400);
         }
         if (empty($taxonomy)) {
             return $this->error_response('missing_taxonomy', 'taxonomy is required.', 400);
@@ -21332,11 +23323,19 @@ class WP2AI_REST_API
                 'taxonomy'  => $taxonomy,
                 'term'      => array(
                     'id'          => (int) $term->term_id,
-                    'name'        => $term->name,
+                    'name'        => $this->term_text($term->name),
                     'slug'        => $term->slug,
-                    'description' => $term->description,
+                    'description' => $this->term_text($term->description),
                     'parent'      => (int) $term->parent,
                     'count'       => (int) $term->count,
+                ),
+                // What POST /rollback (action_type manage_term) undoes from.
+                'before'    => array(
+                    'operation' => 'create',
+                    'taxonomy'  => $taxonomy,
+                    'term_id'   => (int) $term->term_id,
+                    'name'      => $this->term_text($term->name),
+                    'slug'      => $term->slug,
                 ),
             ), 200);
         }
@@ -21359,13 +23358,15 @@ class WP2AI_REST_API
                 return $this->error_response('term_not_found', "Term {$term_id} not found in taxonomy '{$taxonomy}'.", 404);
             }
 
-            $old_name = $term->name;
+            $old_name = $this->term_text($term->name);
+            $old_slug = $term->slug;
             $result   = wp_update_term($term_id, $taxonomy, array('name' => $new_name));
 
             if (is_wp_error($result)) {
                 return $this->error_response('term_error', $result->get_error_message(), 400);
             }
 
+            $renamed = get_term($term_id, $taxonomy);
             return new WP_REST_Response(array(
                 'success'   => true,
                 'operation' => 'rename',
@@ -21374,8 +23375,18 @@ class WP2AI_REST_API
                     'id'       => $term_id,
                     'old_name' => $old_name,
                     'new_name' => $new_name,
-                    'slug'     => get_term($term_id, $taxonomy)->slug,
+                    'slug'     => $renamed->slug,
                     'count'    => (int) $term->count,
+                ),
+                // What POST /rollback (action_type manage_term) undoes from:
+                // the name and slug before, and the term as the rename left it.
+                'before'    => array(
+                    'operation'  => 'rename',
+                    'taxonomy'   => $taxonomy,
+                    'term_id'    => $term_id,
+                    'name'       => $old_name,
+                    'slug'       => $old_slug,
+                    'renamed_to' => array('name' => $this->term_text($renamed->name), 'slug' => $renamed->slug),
                 ),
             ), 200);
         }
@@ -21393,13 +23404,18 @@ class WP2AI_REST_API
                 return $this->error_response('term_not_found', "Term {$term_id} not found in taxonomy '{$taxonomy}'.", 404);
             }
 
-            $term_name  = $term->name;
+            $term_name  = $this->term_text($term->name);
             $post_count = (int) $term->count;
+            $before     = $this->term_delete_before($term);
 
             $result = wp_delete_term($term_id, $taxonomy);
 
             if (is_wp_error($result)) {
                 return $this->error_response('term_error', $result->get_error_message(), 400);
+            }
+            // false: the taxonomy's default term, which WordPress never deletes.
+            if (true !== $result) {
+                return $this->error_response('term_not_deleted', "Term {$term_id} was not deleted: it is the default term of taxonomy '{$taxonomy}'.", 409);
             }
 
             return new WP_REST_Response(array(
@@ -21411,6 +23427,8 @@ class WP2AI_REST_API
                     'name'       => $term_name,
                     'post_count' => $post_count,
                 ),
+                // What POST /rollback (action_type manage_term) undoes from.
+                'before'     => $this->term_delete_after($before),
             ), 200);
         }
 
@@ -21464,6 +23482,7 @@ class WP2AI_REST_API
             'per_page'    => $per_page,
             'total_pages' => $total_pages,
             'has_more'    => $page < $total_pages,
+            'media_trash_enabled' => $this->media_trash_enabled(),
         ), 200);
     }
 
@@ -21485,7 +23504,7 @@ class WP2AI_REST_API
         $description = isset($body['description']) ? $this->kses_written_content((string) $body['description'])        : null;
 
         if ($alt_text === null && $title === null && $caption === null && $description === null) {
-            return $this->error_response('nothing_to_update', 'Provide at least one of: alt_text, title, caption, description.', 400);
+            return $this->error_response('nothing_to_update', 'The request holds none of: alt_text, title, caption, description.', 400);
         }
 
         // Capture current media field values before modification — used by MCP
@@ -21533,6 +23552,9 @@ class WP2AI_REST_API
                 'description' => $updated_post->post_content,
                 'url'         => wp_get_attachment_url($media_id),
             ),
+            // The media item and trash flag every other media response carries.
+            'media'               => $this->format_media_item($updated_post),
+            'media_trash_enabled' => $this->media_trash_enabled(),
         )), 200);
     }
 
@@ -21551,7 +23573,7 @@ class WP2AI_REST_API
         $format_terms = function($terms) {
             if (!is_array($terms)) return array();
             return array_map(function($t) {
-                return array('id' => (int) $t->term_id, 'name' => $t->name, 'slug' => $t->slug, 'count' => (int) $t->count);
+                return array('id' => (int) $t->term_id, 'name' => $this->term_text($t->name), 'slug' => $t->slug, 'count' => (int) $t->count);
             }, $terms);
         };
 
@@ -21618,7 +23640,7 @@ class WP2AI_REST_API
         $replace    = !empty($body['replace']) && $body['replace'] === true;
 
         if ($categories === null && $tags === null && ($taxonomy === null || $terms === null)) {
-            return $this->error_response('no_taxonomies', 'Provide categories, tags, or a taxonomy + terms pair.', 400);
+            return $this->error_response('no_taxonomies', 'The request holds no categories, tags, or taxonomy + terms pair.', 400);
         }
 
         $result = array('success' => true, 'wp_post_id' => $post_id, 'mode' => $replace ? 'replace' : 'add', 'applied' => array());
@@ -21635,27 +23657,44 @@ class WP2AI_REST_API
             $snapshot_before[$tax_slug] = is_array($current) ? array_map('intval', $current) : array();
         }
 
+        // What was asked and not applied, one entry per term or taxonomy, each
+        // with a code — the response's success is false when it is not empty,
+        // as set-status reports a post it could not change.
+        $not_applied = array();
+        // Terms this change creates, as the undo checks them before deleting
+        // them: {taxonomy, id, name, slug}.
+        $created_terms = array();
+
         // Resolve term input → array of ['id', 'name', 'created'] objects.
         // Accepts int IDs or string names — creates new terms if a string name is not found.
-        $resolve_terms = function($terms, $taxonomy) {
+        $resolve_terms = function($terms, $taxonomy) use (&$not_applied, &$created_terms) {
             $resolved = array();
             foreach ($terms as $term) {
                 if (is_int($term) || (is_string($term) && ctype_digit($term))) {
                     $t = get_term((int) $term, $taxonomy);
                     if ($t && !is_wp_error($t)) {
-                        $resolved[] = array('id' => (int) $t->term_id, 'name' => $t->name, 'created' => false);
+                        $resolved[] = array('id' => (int) $t->term_id, 'name' => $this->term_text($t->name), 'created' => false);
+                    } else {
+                        $not_applied[] = array('taxonomy' => $taxonomy, 'term' => $term, 'code' => 'term_not_found', 'error' => 'No term ' . (int) $term . " in taxonomy '{$taxonomy}'.");
                     }
                 } elseif (is_string($term) && !empty(trim($term))) {
                     $existing = get_term_by('name', trim($term), $taxonomy);
                     if ($existing && !is_wp_error($existing)) {
-                        $resolved[] = array('id' => (int) $existing->term_id, 'name' => $existing->name, 'created' => false);
+                        $resolved[] = array('id' => (int) $existing->term_id, 'name' => $this->term_text($existing->name), 'created' => false);
                     } else {
                         $created = wp_insert_term(sanitize_text_field(trim($term)), $taxonomy);
                         if (!is_wp_error($created)) {
                             $new_term   = get_term((int) $created['term_id'], $taxonomy);
-                            $resolved[] = array('id' => (int) $created['term_id'], 'name' => $new_term ? $new_term->name : trim($term), 'created' => true);
+                            $resolved[] = array('id' => (int) $created['term_id'], 'name' => $new_term ? $this->term_text($new_term->name) : trim($term), 'created' => true);
+                            if ($new_term && !is_wp_error($new_term)) {
+                                $created_terms[] = array('taxonomy' => $taxonomy, 'id' => (int) $new_term->term_id, 'name' => $this->term_text($new_term->name), 'slug' => $new_term->slug);
+                            }
+                        } else {
+                            $not_applied[] = array('taxonomy' => $taxonomy, 'term' => $term, 'code' => 'term_create_failed', 'error' => $created->get_error_message());
                         }
                     }
+                } else {
+                    $not_applied[] = array('taxonomy' => $taxonomy, 'term' => is_scalar($term) ? $term : null, 'code' => 'term_invalid', 'error' => 'A term is a term ID or a non-empty name.');
                 }
             }
             return $resolved;
@@ -21665,11 +23704,11 @@ class WP2AI_REST_API
         // In ADD mode: merges incoming terms with existing ones (safe default).
         // In REPLACE mode: overwrites completely.
         // Returns a delta array: { added, kept, removed } for audit visibility.
-        $apply_taxonomy = function($new_input, $tax_slug, $is_category = false) use ($replace, $resolve_terms, $post_id) {
+        $apply_taxonomy = function($new_input, $tax_slug, $is_category = false) use ($replace, $resolve_terms, $post_id, &$not_applied) {
             // Read current state
             $current_terms   = wp_get_post_terms($post_id, $tax_slug, array('fields' => 'all'));
             $current_ids     = is_array($current_terms) ? array_map(function($t) { return (int) $t->term_id; }, $current_terms) : array();
-            $current_names   = is_array($current_terms) ? array_column(array_map(function($t) { return array('id' => (int)$t->term_id, 'name' => $t->name); }, $current_terms), 'name', 'id') : array();
+            $current_names   = is_array($current_terms) ? array_column(array_map(function($t) { return array('id' => (int)$t->term_id, 'name' => $this->term_text($t->name)); }, $current_terms), 'name', 'id') : array();
 
             // Resolve incoming input to IDs
             $resolved       = $resolve_terms($new_input, $tax_slug);
@@ -21686,9 +23725,20 @@ class WP2AI_REST_API
 
             // Apply
             if ($is_category) {
-                wp_set_post_categories($post_id, $final_ids);
+                $written = wp_set_post_categories($post_id, $final_ids);
             } else {
-                wp_set_post_terms($post_id, $final_ids, $tax_slug);
+                $written = wp_set_post_terms($post_id, $final_ids, $tax_slug);
+            }
+            if (false === $written || is_wp_error($written)) {
+                $not_applied[] = array(
+                    'taxonomy' => $tax_slug,
+                    'code'     => 'terms_not_written',
+                    'error'    => is_wp_error($written) ? $written->get_error_message() : "WordPress did not write the terms of taxonomy '{$tax_slug}' on post {$post_id}.",
+                );
+                clean_object_term_cache($post_id, get_post_type($post_id));
+                $current_ids  = (array) $this->object_term_ids($post_id, $tax_slug);
+                $final_ids    = $current_ids;
+                $incoming_ids = array_values(array_intersect($incoming_ids, $current_ids));
             }
 
             // Build delta for response
@@ -21700,7 +23750,7 @@ class WP2AI_REST_API
                 if (isset($current_names[$id])) return array('id' => $id, 'name' => $current_names[$id]);
                 foreach ($resolved as $r) { if ($r['id'] === $id) return array('id' => $id, 'name' => $r['name']); }
                 $t = get_term($id, $tax_slug);
-                return array('id' => $id, 'name' => ($t && !is_wp_error($t)) ? $t->name : "term_{$id}");
+                return array('id' => $id, 'name' => ($t && !is_wp_error($t)) ? $this->term_text($t->name) : "term_{$id}");
             };
 
             return array(
@@ -21730,7 +23780,18 @@ class WP2AI_REST_API
         }
 
         // Attach snapshot_before so the MCP can persist it in action_logs.
+        // created_terms rides along: the snapshot undo deletes those terms
+        // again when nothing else uses them (remove_created_terms()).
+        if (!empty($created_terms)) {
+            $snapshot_before['created_terms'] = $created_terms;
+        }
         $result['snapshot_before'] = ! empty($snapshot_before) ? $snapshot_before : null;
+
+        $result['not_applied'] = $not_applied;
+        $result['failed']      = count($not_applied);
+        if (!empty($not_applied)) {
+            $result['success'] = false;
+        }
 
         return new WP_REST_Response($result, 200);
     }
@@ -21778,9 +23839,14 @@ class WP2AI_REST_API
             // evaluate_content slug_not_optimized rule to fire a false positive alert.
             $new_post['post_name']    = sanitize_title($new_post['post_title']);
             $new_post['post_type']    = $source->post_type;
-            // Minimal Gutenberg placeholder so get_blocks detects editor_type=gutenberg
-            // on the new empty post. Without this WordPress has no block markers and
-            // reports Classic Editor, causing the AI to use replace_all.
+            // Deliberate: on a block-editor site the draft holds a single empty
+            // paragraph, so get_blocks detects editor_type=gutenberg on the new
+            // post; without block markers it would read as a Classic Editor post.
+            // That exact content is the blank draft is_blank_gutenberg_draft()
+            // recognises: the one block-editor post on which edit_blocks accepts
+            // replace_all, which writes the draft's full content in one call.
+            // Once the draft has content, replace_all is refused there. Keep the
+            // placeholder and that test in step.
             // Only injected when Gutenberg is the active editor for this post type —
             // use_block_editor_for_post_type() returns false when the Classic Editor
             // plugin is installed and forces Classic mode.
@@ -21794,6 +23860,7 @@ class WP2AI_REST_API
             $new_post['post_title']   = !empty($title) ? $title : 'Nouveau brouillon';
             // Set post_name immediately — same rationale as the source branch above.
             $new_post['post_name']    = sanitize_title($new_post['post_title']);
+            // Same deliberate empty-paragraph placeholder as the source branch above.
             $use_gutenberg       = function_exists('use_block_editor_for_post_type')
                 && use_block_editor_for_post_type($post_type);
             $new_post['post_content'] = $use_gutenberg
@@ -21815,79 +23882,6 @@ class WP2AI_REST_API
             'source_post_id' => $source_post_id ?: null,
             'preview_url'    => get_preview_post_link($new_post_id),
         )), 201);
-    }
-
-    // ─── Endpoint: write-section ─────────────────────────────────────────────
-
-    /**
-     * Appends or inserts an HTML section into a draft post.
-     *
-     * Designed for progressive long-form writing: the AI calls this multiple times
-     * to build a full article section by section. Only operates on draft posts
-     * to prevent accidental modification of live content.
-     *
-     * @param WP_REST_Request $request
-     * @return WP_REST_Response
-     */
-    public function handle_write_section($request)
-    {
-        $post_id = (int) $request->get_param('post_id');
-        $post    = get_post($post_id);
-
-        if (!$post) {
-            return $this->error_response('post_not_found', "Post {$post_id} not found.", 404);
-        }
-
-        // Safety: only allow writes to draft posts
-        if ($post->post_status !== 'draft') {
-            return $this->error_response(
-                'not_a_draft',
-                "Post {$post_id} is not a draft (status: {$post->post_status}). Use create-draft first.",
-                400
-            );
-        }
-
-        $body     = $request->get_json_params() ?? array();
-        $html     = isset($body['html']) ? $this->kses_written_content((string) $body['html']) : '';
-        $position = isset($body['position']) ? $body['position'] : 'append';
-
-        if (empty($html)) {
-            return $this->error_response('no_content', 'html field is required.', 400);
-        }
-
-        $current_content = (string) $post->post_content;
-
-        // Determine where to insert the section
-        if ($position === 'prepend') {
-            $new_content = $html . "\n\n" . $current_content;
-        } elseif (is_int($position) && $position > 0) {
-            // Insert after the Nth heading (1-indexed)
-            $new_content = $this->insert_after_nth_heading($current_content, $html, (int) $position);
-        } else {
-            // Default: append
-            $new_content = $current_content . "\n\n" . $html;
-        }
-
-        $update_result = wp_update_post(array(
-            'ID'           => $post_id,
-            'post_content' => $new_content,
-        ), true);
-
-        if (is_wp_error($update_result)) {
-            return $this->error_response('write_failed', $update_result->get_error_message(), 500);
-        }
-
-        // Count sections (H2 headings) for progress feedback
-        $section_count = substr_count($new_content, '<h2');
-
-        return new WP_REST_Response($this->with_removed_elements(array(
-            'success'       => true,
-            'wp_post_id'    => $post_id,
-            'sections'      => $section_count,
-            'word_count'    => str_word_count(wp_strip_all_tags($new_content)),
-            'position'      => $position,
-            'preview_url'   => get_preview_post_link($post_id),
-        )), 200);
     }
 
     // ─── Location map builders ────────────────────────────────────────────────
@@ -22330,21 +24324,25 @@ class WP2AI_REST_API
      *
      * @param string $post_content Current post_content.
      * @param string $block_id     Target block anchor/id attribute value.
-     * @param string $new_content  Replacement HTML content.
-     * @return array ['success' => bool, 'content' => string, 'reason' => string]
+     * @param string $new_content  Replacement content: HTML, or block markup (see gb_block_replacement()).
+     * @return array ['success' => bool, 'content' => string, 'reason' => string, 'code' => string on a refusal]
      */
     private function patch_gutenberg_block($post_content, $block_id, $new_content)
     {
         if (!function_exists('parse_blocks')) {
-            return array('success' => false, 'reason' => 'parse_blocks not available');
+            return array('success' => false, 'code' => 'parser_unavailable', 'reason' => 'parse_blocks not available');
         }
 
         $blocks = parse_blocks($post_content);
         $found  = false;
-        $this->replace_gutenberg_block($blocks, $block_id, $new_content, $found);
+        $error  = null;
+        $this->replace_gutenberg_block($blocks, $block_id, $new_content, $found, $error);
 
+        if ($error !== null) {
+            return array('success' => false) + $error;
+        }
         if (!$found) {
-            return array('success' => false, 'reason' => "block_id '{$block_id}' not found in post_content");
+            return array('success' => false, 'code' => 'block_not_found', 'reason' => "block_id '{$block_id}' not found in post_content");
         }
 
         // Serialize blocks back to post_content HTML
@@ -22357,9 +24355,13 @@ class WP2AI_REST_API
      *
      * Handles two cases:
      *   1. Block-level ID: block['attrs']['anchor'] or block['attrs']['id'] matches block_id
-     *      → replaces block['innerHTML'] with new_content
+     *      → writes new_content as gb_block_replacement() decides: the whole block
+     *        for block markup holding one block, block['innerHTML'] for matching
+     *        HTML, or a refusal in $error
      *   2. Array-item ID: block['attrs']['questions'][i]['id'] (or similar) matches block_id
-     *      → updates ONLY the item's content field in attrs JSON
+     *      → updates ONLY the item's content field in attrs JSON, with the HTML
+     *        gb_item_replacement() gives (block markup holding several blocks is
+     *        refused in $error)
      *      → innerHTML is intentionally left untouched: WordPress/RankMath re-serialize it
      *        on the next save_post hook, which is more reliable than manual HTML patching
      *        and avoids artefacts from concurrent wp_update_post calls.
@@ -22369,8 +24371,10 @@ class WP2AI_REST_API
      * @param string  $block_id    Target block ID/anchor or item ID.
      * @param string  $new_content Replacement content.
      * @param bool   &$found       Set to true when a match is found.
+     * @param array|null &$error   Set to the refusal ['code', 'reason'] when the match
+     *                             cannot take new_content; nothing is written then.
      */
-    private function replace_gutenberg_block(&$blocks, $block_id, $new_content, &$found)
+    private function replace_gutenberg_block(&$blocks, $block_id, $new_content, &$found, &$error = null)
     {
         // Shared constants for array-item support
         $item_attr_keys  = array('questions', 'items', 'faqs', 'slides', 'tabs', 'panels');
@@ -22385,10 +24389,18 @@ class WP2AI_REST_API
             $id     = isset($block['attrs']['id'])     ? (string) $block['attrs']['id']     : '';
 
             if ($anchor === $block_id || $id === $block_id) {
-                $block['innerHTML'] = $new_content;
-                // Also update innerContent (first text node carries the HTML in WP parser)
-                if (!empty($block['innerContent'])) {
-                    $block['innerContent'][0] = $new_content;
+                $replacement = $this->gb_block_replacement($block, $new_content, $block_id);
+                if (isset($replacement['code'])) {
+                    $error = $replacement;
+                } elseif (isset($replacement['block'])) {
+                    $block = $replacement['block'];
+                } else {
+                    $block['innerHTML'] = $replacement['html'];
+                    $block['attrs']     = $replacement['attrs'];
+                    // Also update innerContent (first text node carries the HTML in WP parser)
+                    if (!empty($block['innerContent'])) {
+                        $block['innerContent'][0] = $replacement['html'];
+                    }
                 }
                 $found = true;
                 return;
@@ -22418,6 +24430,16 @@ class WP2AI_REST_API
                             }
                         }
                         if ($item_id !== $block_id) continue;
+
+                        // The item takes HTML: block markup gives its single
+                        // block's HTML, several blocks are refused.
+                        $item_replacement = $this->gb_item_replacement($new_content, $block_id);
+                        if (isset($item_replacement['code'])) {
+                            $error = $item_replacement;
+                            $found = true;
+                            return;
+                        }
+                        $new_content = $item_replacement['html'];
 
                         // Normalise new_content format to match sibling items in this array.
                         // If sibling items store plain text (no block-level HTML like <p>/<div>),
@@ -22693,151 +24715,6 @@ class WP2AI_REST_API
     }
 
     /**
-     * Replaces a content block in Classic Editor post_content using a raw anchor.
-     *
-     * Normalizes both the anchor and the raw content before matching to handle
-     * entity encoding and whitespace differences. Refuses to apply if multiple
-     * matches are found (ambiguity guard).
-     *
-     * Matching strategy: find the anchor text in the raw content, then replace
-     * the containing block (heading + following content up to next heading).
-     *
-     * @param string $post_content Current post_content.
-     * @param string $anchor       Raw HTML anchor string to locate.
-     * @param string $new_content  Replacement HTML.
-     * @return array ['success' => bool, 'content' => string, 'reason' => string]
-     */
-    /**
-     * Gutenberg-aware anchor INSERT: inserts new_content before the block
-     * containing the anchor heading, using parse_blocks() / serialize_blocks()
-     * so block comment boundaries are never broken.
-     *
-     * The anchor is a GPS reference point — the anchor block and all content
-     * after it are preserved intact. new_content is inserted before the first
-     * top-level block whose serialized HTML contains the anchor text.
-     *
-     * @param string $post_content Gutenberg post_content.
-     * @param string $anchor       Raw heading HTML to locate (e.g. <h2 class="wp-block-heading">…</h2>).
-     * @param string $new_content  HTML to insert before the anchor block.
-     * @return array ['success' => bool, 'content' => string, 'reason' => string]
-     */
-    private function patch_gutenberg_anchor($post_content, $anchor, $new_content)
-    {
-        $anchor_text = wp_strip_all_tags($anchor);
-        if (strlen(trim($anchor_text)) < 5) {
-            return array('success' => false, 'reason' => 'anchor text too short');
-        }
-
-        $blocks       = parse_blocks($post_content);
-        $insert_index = null;
-
-        foreach ($blocks as $i => $block) {
-            // Check if this block's serialized HTML contains the anchor heading text.
-            $serialized = serialize_block($block);
-            $block_text = wp_strip_all_tags($serialized);
-            if (false !== strpos(strtolower($block_text), strtolower($anchor_text))) {
-                $insert_index = $i;
-                break;
-            }
-        }
-
-        if ($insert_index === null) {
-            return array('success' => false, 'reason' => 'anchor block not found in Gutenberg block tree');
-        }
-
-        // Parse new_content as blocks so it serializes cleanly with proper separators.
-        $new_blocks = parse_blocks($new_content);
-
-        // Build the new block list: blocks before anchor, new blocks, anchor + rest.
-        $before   = array_slice($blocks, 0, $insert_index);
-        $after    = array_slice($blocks, $insert_index);
-        $combined = array_merge($before, $new_blocks, $after);
-
-        // serialize_blocks() adds \n\n between blocks — Gutenberg editor requirement.
-        $patched = serialize_blocks($combined);
-
-        return array('success' => true, 'content' => $patched);
-    }
-
-    private function patch_classic_anchor($post_content, $anchor, $new_content, $mode = 'replace')
-    {
-        // Normalize both sides for robust matching
-        $norm_anchor  = $this->normalize_for_matching($anchor);
-        $norm_content = $this->normalize_for_matching($post_content);
-
-        if (strlen($norm_anchor) < 8) {
-            return array('success' => false, 'reason' => 'anchor too short — ambiguity risk');
-        }
-
-        $count = substr_count($norm_content, $norm_anchor);
-        if ($count === 0) {
-            return array('success' => false, 'reason' => 'anchor not found in post_content');
-        }
-        if ($count > 1) {
-            return array('success' => false, 'reason' => "anchor appears {$count} times — ambiguous, use a more specific anchor");
-        }
-
-        // Find the anchor position in the original (non-normalized) content.
-        // Use a loose search: strip_tags the anchor and search for the plain text.
-        $anchor_text = wp_strip_all_tags($anchor);
-        $pos         = strpos($post_content, $anchor_text);
-
-        if ($pos === false) {
-            return array('success' => false, 'reason' => 'anchor text not found in raw content');
-        }
-
-        // Find the heading tag matching the anchor text
-        if (preg_match('/<h([1-6])[^>]*>' . preg_quote($anchor_text, '/') . '<\/h\1>/is', $post_content, $m, PREG_OFFSET_CAPTURE)) {
-            $start   = $m[0][1];
-            $heading = $m[0][0];
-            $level   = $m[1][0];
-
-            // Find the Gutenberg block opening comment immediately before the <h> tag.
-            // Used in both INSERT and REPLACE modes to cleanly handle block boundaries.
-            $prefix_before_heading = substr($post_content, 0, $start);
-            $block_comment_start   = $start;
-            if (preg_match('/<!--\s+wp:[^\-]*?-->\s*$/s', $prefix_before_heading, $bm, PREG_OFFSET_CAPTURE)) {
-                $block_comment_start = $bm[0][1];
-            }
-
-            if ($mode === 'insert') {
-                // INSERT mode — GPS anchor: new_content is inserted BEFORE the anchor
-                // block comment. The anchor heading and all content after it are
-                // preserved intact. The anchor is a reference point, not a target.
-                $patched = substr($post_content, 0, $block_comment_start)
-                         . $new_content . "\n\n"
-                         . substr($post_content, $block_comment_start);
-                return array('success' => true, 'content' => $patched);
-            }
-
-            // REPLACE mode — structural conclusion: replace from the block comment
-            // through the anchor section content up to the next same-level heading.
-            $start = $block_comment_start;
-
-            // $after starts after the actual heading tag end.
-            $heading_tag_end = $m[0][1] + strlen($m[0][0]);
-            $after   = substr($post_content, $heading_tag_end);
-            if (preg_match('/<h[1-' . $level . '][^>]*>/i', $after, $next_m, PREG_OFFSET_CAPTURE)) {
-                $end_offset = $next_m[0][1];
-                // Step back to preserve the next heading's block opening comment.
-                $after_prefix = substr($after, 0, $end_offset);
-                if (preg_match('/<!--\s+wp:[^\-]*?-->\s*$/s', $after_prefix, $bc, PREG_OFFSET_CAPTURE)) {
-                    $end_offset = $bc[0][1];
-                }
-                $patched = substr($post_content, 0, $start)
-                         . $new_content
-                         . substr($after, $end_offset);
-            } else {
-                // No following heading — replace to end of content
-                $patched = substr($post_content, 0, $start) . $new_content;
-            }
-            return array('success' => true, 'content' => $patched);
-        }
-
-        return array('success' => false, 'reason' => 'could not locate heading boundaries in post_content');
-    }
-
-    /**
      * Normalizes an HTML string for anchor matching.
      *
      * Decodes HTML entities, strips tags, collapses whitespace.
@@ -22851,37 +24728,6 @@ class WP2AI_REST_API
         $text = html_entity_decode($html, ENT_QUOTES | ENT_HTML5, 'UTF-8');
         $text = wp_strip_all_tags($text);
         return (string) preg_replace('/\s+/', ' ', trim($text));
-    }
-
-    /**
-     * Inserts HTML content after the Nth H2 heading in post_content.
-     *
-     * Used by handle_write_section when position is a positive integer.
-     * Falls back to appending if fewer than N headings exist.
-     *
-     * @param string $content   Current post_content.
-     * @param string $html      HTML to insert.
-     * @param int    $after_nth Insert after the Nth H2 (1-indexed).
-     * @return string Modified content.
-     */
-    private function insert_after_nth_heading($content, $html, $after_nth)
-    {
-        $count  = 0;
-        $offset = 0;
-        $result = $content;
-
-        while (preg_match('/<\/h2>/i', $result, $m, PREG_OFFSET_CAPTURE, $offset)) {
-            $count++;
-            $end_pos = $m[0][1] + strlen($m[0][0]);
-            if ($count === $after_nth) {
-                $result = substr($result, 0, $end_pos) . "\n\n" . $html . substr($result, $end_pos);
-                return $result;
-            }
-            $offset = $end_pos;
-        }
-
-        // Fewer than N headings — append
-        return $result . "\n\n" . $html;
     }
 
     // ─── Content hash ────────────────────────────────────────────────────────
@@ -23356,7 +25202,7 @@ class WP2AI_REST_API
             $parent_id = wp_is_post_revision($post_id); // returns parent post ID when true
             return new WP_Error(
                 'revision_not_syncable',
-                "Post {$post_id} is a WP revision (parent: {$parent_id}). Sync the parent post instead.",
+                "Post {$post_id} is a WP revision (parent: {$parent_id}). Its parent post is the one that syncs.",
                 array('status' => 400)
             );
         }
@@ -23406,6 +25252,7 @@ class WP2AI_REST_API
                 return new WP_REST_Response(array(
                     'synced'  => true,
                     'scraped' => false,
+                    'code'    => 'draft_no_seo_meta',
                     'reason'  => 'draft_no_seo_meta',
                 ), 200);
             }
@@ -23436,6 +25283,7 @@ class WP2AI_REST_API
             return new WP_REST_Response(array(
                 'synced'    => true,
                 'scraped'   => false,
+                'code'      => 'scrape_failed',
                 'reason'    => 'scrape_failed',
                 'page_read' => array(
                     'cause'       => $failure['cause'],
@@ -23485,6 +25333,7 @@ class WP2AI_REST_API
             return new WP_REST_Response(array(
                 'synced'  => true,
                 'scraped' => false,
+                'code'    => 'seo_push_failed',
                 'reason'  => 'seo_push_failed',
             ), 200);
         }
@@ -23517,7 +25366,7 @@ class WP2AI_REST_API
 
         $url = sanitize_url( trim( $request->get_param( 'url' ) ?? '' ) );
         if ( empty( $url ) || ! filter_var( $url, FILTER_VALIDATE_URL ) ) {
-            return $this->error_response( 'missing_url', 'url parameter is required and must be a valid URL.' );
+            return $this->error_response( 'missing_url', 'url parameter is missing or not a valid URL.' );
         }
 
         // Optional metadata fields.
@@ -23569,6 +25418,7 @@ class WP2AI_REST_API
             'success'       => true,
             'attachment_id' => $attachment_id,
             'media'         => $this->format_media_item( $post ),
+            'media_trash_enabled' => $this->media_trash_enabled(),
         ), 200 );
     }
 
@@ -23720,6 +25570,7 @@ class WP2AI_REST_API
             'success'       => true,
             'attachment_id' => $attachment_id,
             'media'         => $this->format_media_item( $post ),
+            'media_trash_enabled' => $this->media_trash_enabled(),
         ), 200 );
     }
 
@@ -23727,7 +25578,10 @@ class WP2AI_REST_API
 
     /**
      * Deletes a media attachment from the WordPress media library.
-     * force=false (default): moves to trash. force=true: permanent delete.
+     * force=false (default): moves it to the trash when the media trash is
+     * active (media_trash_enabled()), deletes it permanently otherwise — and
+     * permanently too when it is already in the trash (wp_delete_attachment()).
+     * force=true: permanent delete.
      * Captures a snapshot of the item before deletion for MCP logAction.
      * Called by MCP delete_media tool.
      */
@@ -23746,106 +25600,10 @@ class WP2AI_REST_API
         // Returns usage details so the AI can inform the user before re-calling
         // with confirm_if_used=true.
         if ( ! $confirm_if_used ) {
-            // Posts using this attachment as featured image (_thumbnail_id meta).
-            $featured_ids = get_posts( array(
-                'meta_key'    => '_thumbnail_id',
-                'meta_value'  => $media_id,
-                'post_status' => 'any',
-                'post_type'   => 'any',
-                'fields'      => 'ids',
-                'numberposts' => -1,
-            ) );
-            $featured_ids = is_array( $featured_ids ) ? $featured_ids : array();
-
-            global $wpdb;
-
-            // Posts referencing the attachment URL directly in post_content.
-            $attachment_url  = wp_get_attachment_url( $media_id );
-            $content_ids     = array();
-            if ( $attachment_url ) {
-                $like    = '%' . $wpdb->esc_like( $attachment_url ) . '%';
-                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- safety gate read before a permanent media deletion, run at most once per delete call; caching it would let a stale result report a referenced attachment as unused and delete it, which is a correctness risk traded for no real performance gain.
-                $raw_ids = $wpdb->get_col(
-                    $wpdb->prepare(
-                        "SELECT ID FROM {$wpdb->posts}
-                         WHERE post_content LIKE %s
-                           AND post_status != 'trash'
-                         LIMIT 50",
-                        $like
-                    )
-                );
-                $content_ids = array_map( 'intval', $raw_ids ?: array() );
-            }
-
-            // ── Builder pages — Elementor / Bricks ────────────────────────────
-            // These builders never reference their images from post_content: the
-            // whole page lives in a JSON post meta, so the post_content scan above
-            // is blind to them and would report the attachment as unused.
-            //
-            // Format assumption for Elementor (the one documented in elementor_has_media()):
-            // an image is a JSON object {"id":123,"url":"…"} (Bricks: see below)
-            // inside the element settings. The id property is therefore the primary
-            // match. In serialised JSON the id value is always followed by ',' or
-            // '}', and both variants are matched explicitly — a bare '"id":123'
-            // prefix would also match "id":1234 and flag unrelated attachments.
-            // The quoted form "id":"123" is matched too: the id is typed as an int
-            // by Elementor's image control but some elements store it as a string.
-            //
-            // The attachment URL is matched as a fallback, for elements that carry
-            // only a url and for pages saved before JSON_UNESCAPED_SLASHES was
-            // applied, where slashes are stored escaped as \/.
-            //
-            // This check is intentionally over-inclusive: "id":123 can also match an
-            // unrelated numeric id in some other setting, which blocks a deletion
-            // that would have been safe. Erring toward refusing to delete is the
-            // right direction — the caller can still pass confirm_if_used=true.
-            //
-            // Revisions are excluded: their post_id is the revision's own ID, which
-            // is not a page the user can act on. Only live content is reported.
-            $meta_likes = array(
-                '%' . $wpdb->esc_like( '"id":' . $media_id . ',' ) . '%',
-                '%' . $wpdb->esc_like( '"id":' . $media_id . '}' ) . '%',
-                '%' . $wpdb->esc_like( '"id":"' . $media_id . '"' ) . '%',
-            );
-            // Bricks does not store JSON: its element list is a serialised PHP
-            // array (Ajax::save_post, Bricks 2.4.1 ajax.php:3165), where an image
-            // id reads s:2:"id";i:123; — or s:2:"id";s:3:"123"; when stored as a
-            // string — and never matches the JSON forms above. The ';' closing a
-            // serialised value bounds the id as ',' and '}' do in JSON. Header
-            // and footer templates keep theirs under their own area keys, which
-            // the query below covers too. The URL fallback needs no Bricks
-            // variant: a serialised string is stored verbatim.
-            $meta_likes[] = '%' . $wpdb->esc_like( 's:2:"id";i:' . $media_id . ';' ) . '%';
-            $meta_likes[] = '%' . $wpdb->esc_like( 's:2:"id";s:' . strlen( (string) $media_id ) . ':"' . $media_id . '";' ) . '%';
-            if ( $attachment_url ) {
-                $meta_likes[] = '%' . $wpdb->esc_like( $attachment_url ) . '%';
-                $meta_likes[] = '%' . $wpdb->esc_like( str_replace( '/', '\\/', $attachment_url ) ) . '%';
-            }
-
-            // Placeholder list built from a fixed count — no caller data reaches the
-            // SQL string itself, every value goes through prepare().
-            $like_sql = implode(
-                ' OR ',
-                array_fill( 0, count( $meta_likes ), 'pm.meta_value LIKE %s' )
-            );
-
-            // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $like_sql is a placeholder list built by array_fill() from a count, never from caller data; every value is passed through prepare() as the second argument.
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- same pre-deletion safety gate as the post_content scan above, run at most once per delete call; caching it would let a stale result delete an image a builder page still references, rather than buy any real performance.
-            $raw_builder_ids = $wpdb->get_col(
-                $wpdb->prepare(
-                    "SELECT DISTINCT pm.post_id
-                       FROM {$wpdb->postmeta} pm
-                       INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
-                      WHERE pm.meta_key IN ('_elementor_data', '_bricks_page_content_2', '_bricks_page_header_2', '_bricks_page_footer_2')
-                        AND ( {$like_sql} )
-                        AND p.post_type != 'revision'
-                        AND p.post_status != 'trash'
-                      LIMIT 50",
-                    $meta_likes
-                )
-            );
-            // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
-            $builder_ids = array_map( 'intval', $raw_builder_ids ?: array() );
+            $usage        = $this->find_media_usage( $media_id, self::MEDIA_USAGE_LIMIT );
+            $featured_ids = $usage['featured_image'];
+            $content_ids  = $usage['post_content'];
+            $builder_ids  = array_values( array_unique( array_merge( $usage['elementor_data'], $usage['bricks_data'] ) ) );
 
             $all_post_ids = array_values( array_unique(
                 array_merge( $featured_ids, $content_ids, $builder_ids )
@@ -23853,16 +25611,18 @@ class WP2AI_REST_API
 
             if ( ! empty( $all_post_ids ) ) {
                 return new WP_REST_Response( array(
-                    'success'          => false,
-                    'in_use'           => true,
-                    'media_id'         => $media_id,
-                    'used_as_featured' => count( $featured_ids ),
-                    'used_in_content'  => count( $content_ids ),
-                    'used_in_builder'  => count( $builder_ids ),
-                    'post_ids'         => $all_post_ids,
-                    'title'            => $post->post_title,
-                    'message'          => sprintf(
-                        'Media #%d ("%s") is used in %d post(s). Pass confirm_if_used=true to force deletion.',
+                    'success'             => false,
+                    'in_use'              => true,
+                    'code'                => 'media_in_use',
+                    'media_id'            => $media_id,
+                    'used_as_featured'    => count( $featured_ids ),
+                    'used_in_content'     => count( $content_ids ),
+                    'used_in_builder'     => count( $builder_ids ),
+                    'post_ids'            => $all_post_ids,
+                    'title'               => $post->post_title,
+                    'media_trash_enabled' => $this->media_trash_enabled(),
+                    'message'             => sprintf(
+                        'Media #%d ("%s") is used in %d post(s). confirm_if_used=true deletes it anyway.',
                         $media_id,
                         $post->post_title,
                         count( $all_post_ids )
@@ -23876,23 +25636,359 @@ class WP2AI_REST_API
         // Capture a snapshot before deletion — used by MCP logAction display.
         $snapshot = $this->format_media_item( $post );
 
-        $result = wp_delete_attachment( $media_id, $force );
+        $previous_status = (string) $post->post_status;
+        $result          = wp_delete_attachment( $media_id, $force );
 
         if ( $result === false || $result === null ) {
             return $this->error_response( 'delete_failed', "Could not delete media attachment {$media_id}." );
         }
 
+        // What actually happened, read back rather than inferred from force:
+        // 'trashed' when the attachment is now in the trash, 'deleted' when it
+        // is gone — the case of a media already in the trash, even without force.
+        clean_post_cache( $media_id );
+        $after   = get_post( $media_id );
+        $outcome = ( $after && $after->post_status === 'trash' ) ? 'trashed' : 'deleted';
+
         return new WP_REST_Response( array(
-            'success'  => true,
-            'in_use'   => false,
-            'media_id' => $media_id,
-            'force'    => $force,
-            'deleted'  => array(
+            'success'             => true,
+            'in_use'              => false,
+            'media_id'            => $media_id,
+            'force'               => $force,
+            'outcome'             => $outcome,
+            'previous_status'     => $previous_status,
+            'media_trash_enabled' => $this->media_trash_enabled(),
+            'deleted'             => array(
                 'url'       => $snapshot['url'],
                 'mime_type' => $snapshot['mime_type'],
                 'title'     => $snapshot['title'],
             ),
         ), 200 );
+    }
+
+    // ─── Endpoint: media usage ────────────────────────────────────────────────
+
+    /**
+     * Lists the contents that display a media attachment, and how: as their
+     * featured image, in post_content, in Elementor data, in Bricks data.
+     * Read-only. Runs the scan that guards handle_delete_media()
+     * (find_media_usage()), so both report the same usage.
+     *
+     * Response: the media item (format_media_item(), post_status included),
+     * media_trash_enabled, in_use, usage — one entry per content: post_id,
+     * title, post_type, post_status, used_as (featured_image, post_content,
+     * elementor_data, bricks_data) — and, per source, the count found and
+     * whether the source hit the limit (truncated).
+     */
+    public function handle_get_media_usage( $request ) {
+        $media_id = (int) $request->get_param( 'media_id' );
+        $post     = get_post( $media_id );
+
+        if ( ! $post || $post->post_type !== 'attachment' ) {
+            return $this->error_response( 'media_not_found', "Media attachment {$media_id} not found.", 404 );
+        }
+
+        $usage   = $this->find_media_usage( $media_id, self::MEDIA_USAGE_LIMIT );
+        $sources = array( 'featured_image', 'post_content', 'elementor_data', 'bricks_data' );
+
+        $used_as = array();
+        foreach ( $sources as $source ) {
+            foreach ( $usage[ $source ] as $post_id ) {
+                $used_as[ $post_id ][] = $source;
+            }
+        }
+
+        // Title, type and status of every content found, in one query.
+        $rows = array();
+        if ( ! empty( $used_as ) ) {
+            global $wpdb;
+            $ids          = array_map( 'intval', array_keys( $used_as ) );
+            $placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+            // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $placeholders is a %d list built by array_fill() from a count, never from caller data; every ID goes through prepare().
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- one read of at most four times MEDIA_USAGE_LIMIT rows, fetched once per call; get_posts() would load whole post objects for title, type and status only.
+            $found = $wpdb->get_results(
+                $wpdb->prepare(
+                    "SELECT ID, post_title, post_type, post_status FROM {$wpdb->posts} WHERE ID IN ($placeholders)",
+                    $ids
+                )
+            );
+            // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+            foreach ( (array) $found as $row ) {
+                $rows[ (int) $row->ID ] = $row;
+            }
+        }
+
+        $items = array();
+        foreach ( $used_as as $post_id => $how ) {
+            $row     = isset( $rows[ $post_id ] ) ? $rows[ $post_id ] : null;
+            $items[] = array(
+                'post_id'     => (int) $post_id,
+                'title'       => $row ? (string) $row->post_title : null,
+                'post_type'   => $row ? (string) $row->post_type : null,
+                'post_status' => $row ? (string) $row->post_status : null,
+                'used_as'     => $how,
+            );
+        }
+
+        $counts    = array();
+        $truncated = array();
+        foreach ( $sources as $source ) {
+            $counts[ $source ]    = count( $usage[ $source ] );
+            $truncated[ $source ] = in_array( $source, $usage['truncated'], true );
+        }
+
+        return new WP_REST_Response( array(
+            'success'             => true,
+            'media_id'            => $media_id,
+            'media'               => $this->format_media_item( $post ),
+            'media_trash_enabled' => $this->media_trash_enabled(),
+            'in_use'              => ! empty( $items ),
+            'usage'               => $items,
+            'counts'              => $counts,
+            'truncated'           => $truncated,
+            'limit'               => self::MEDIA_USAGE_LIMIT,
+        ), 200 );
+    }
+
+    /**
+     * Whether a classic gallery shortcode of a content shows a media: its
+     * ids (or include) attribute, read as the list of attachment IDs
+     * gallery_shortcode() reads, so media 12 is never taken for 123.
+     *
+     * @param string $content  post_content.
+     * @param int    $media_id Attachment ID.
+     * @return bool
+     */
+    private function media_in_gallery_shortcode( $content, $media_id ) {
+        if ( false === stripos( $content, '[gallery' ) || ! preg_match_all( '/\[gallery\b([^\]]*)\]/i', $content, $galleries ) ) {
+            return false;
+        }
+        foreach ( $galleries[1] as $attributes ) {
+            $atts = shortcode_parse_atts( $attributes );
+            if ( ! is_array( $atts ) ) {
+                continue;
+            }
+            foreach ( array( 'ids', 'include' ) as $key ) {
+                if ( isset( $atts[ $key ] ) && in_array( (int) $media_id, array_map( 'intval', wp_parse_id_list( (string) $atts[ $key ] ) ), true ) ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Finds the contents that display a media attachment, per source:
+     * featured_image (_thumbnail_id), post_content (the attachment URL),
+     * elementor_data and bricks_data (the builder metas). Shared by
+     * handle_delete_media(), as its safety gate, and handle_get_media_usage().
+     *
+     * Bounded on any site size: three queries, each stopping at $limit + 1
+     * rows of IDs only; a source that reaches it is listed in 'truncated' and
+     * keeps $limit IDs. The two LIKE '%…%' scans cannot use an index, so on a
+     * media used nowhere they read the whole posts and builder-meta rows once —
+     * the cost of one SQL scan, never of loading posts into PHP.
+     *
+     * Trashed contents and revisions are left out of every source: a revision
+     * displays nothing and its ID is not a content anyone can act on — only
+     * live content is reported.
+     *
+     * @param int $media_id Attachment ID.
+     * @param int $limit    Maximum IDs kept per source.
+     * @return array{featured_image: int[], post_content: int[], elementor_data: int[], bricks_data: int[], truncated: string[]}
+     */
+    private function find_media_usage( $media_id, $limit ) {
+        global $wpdb;
+
+        $usage = array(
+            'featured_image' => array(),
+            'post_content'   => array(),
+            'elementor_data' => array(),
+            'bricks_data'    => array(),
+            'truncated'      => array(),
+        );
+
+        // Posts using this attachment as featured image (_thumbnail_id meta).
+        $featured_ids = get_posts( array(
+            'meta_key'    => '_thumbnail_id',
+            'meta_value'  => $media_id,
+            'post_status' => 'any',
+            'post_type'   => 'any',
+            'fields'      => 'ids',
+            'numberposts' => $limit + 1,
+        ) );
+        $usage['featured_image'] = array_map( 'intval', is_array( $featured_ids ) ? $featured_ids : array() );
+
+        // Posts displaying the attachment in post_content. The URL of the
+        // original file is only one way: an image inserted at another size
+        // (photo-300x200.jpg) carries a resized URL, but the editor marks it
+        // with the class wp-image-{id} (block and classic editors alike) and
+        // the image block records {"id":{id}} first in its delimiter. Each
+        // pattern ends the id with the character that follows it there — a
+        // quote or a space in the class, ',' or '}' in the JSON — so media 12
+        // never matches wp-image-123 or "id":123. A classic gallery
+        // ([gallery ids="12,34"]) holds neither URL nor class: a post holding
+        // "[gallery" and the id's digits is a candidate, and its galleries'
+        // id lists are read in PHP (media_in_gallery_shortcode()), never
+        // matched as text.
+        //
+        // Each LIKE '%...%' reads the whole content of every post it does not
+        // match, so the id patterns sit behind one LIKE on the bare id: a post
+        // without those digits is read twice (that LIKE and the URL's), not
+        // seven times. Measured on 20,000 posts (67 MB of content): the URL
+        // alone 0.33 s, the six patterns side by side 1.88 s, this form 0.61 s
+        // (0.68 s for a two-digit id, whose digits most posts hold; 0.83 s
+        // when 1,120 of those posts also hold a gallery read in PHP).
+        //
+        // Read in batches by ID, so that gallery candidates which turn out not
+        // to hold the media never take the place of real matches under the
+        // limit.
+        $attachment_url = wp_get_attachment_url( $media_id );
+        $exact_likes    = array(
+            '%' . $wpdb->esc_like( 'wp-image-' . $media_id . '"' ) . '%',
+            '%' . $wpdb->esc_like( 'wp-image-' . $media_id . ' ' ) . '%',
+            '%' . $wpdb->esc_like( 'wp-image-' . $media_id . "'" ) . '%',
+            '%' . $wpdb->esc_like( '<!-- wp:image {"id":' . $media_id . ',' ) . '%',
+            '%' . $wpdb->esc_like( '<!-- wp:image {"id":' . $media_id . '}' ) . '%',
+        );
+        $exact_sql   = implode( ' OR ', array_fill( 0, count( $exact_likes ), 'post_content LIKE %s' ) );
+        $where_sql   = 'post_content LIKE %s AND ( ' . $exact_sql . ' OR post_content LIKE %s )';
+        $where_likes = array_merge(
+            array( '%' . $wpdb->esc_like( (string) $media_id ) . '%' ),
+            $exact_likes,
+            array( '%' . $wpdb->esc_like( '[gallery' ) . '%' )
+        );
+        if ( $attachment_url ) {
+            $url_like      = '%' . $wpdb->esc_like( $attachment_url ) . '%';
+            $exact_sql    .= ' OR post_content LIKE %s';
+            $exact_likes[] = $url_like;
+            $where_sql     = '( ' . $where_sql . ' ) OR post_content LIKE %s';
+            $where_likes[] = $url_like;
+        }
+        $batch      = 200;
+        $last_id    = 0;
+        $in_content = array();
+        do {
+            // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- $exact_sql and $where_sql are fixed placeholder lists built by array_fill() from a count, never from caller data; every value is passed through prepare(), as one array whose size matches the placeholders.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- safety gate read before a permanent media deletion, run at most once per delete call; caching it would let a stale result report a referenced attachment as unused and delete it, which is a correctness risk traded for no real performance gain.
+            $rows = $wpdb->get_results(
+                $wpdb->prepare(
+                    "SELECT ID, ( {$exact_sql} ) AS exact_match FROM {$wpdb->posts}
+                     WHERE ( {$where_sql} )
+                       AND post_type != 'revision'
+                       AND post_status != 'trash'
+                       AND ID > %d
+                     ORDER BY ID
+                     LIMIT %d",
+                    array_merge( $exact_likes, $where_likes, array( $last_id, $batch ) )
+                )
+            );
+            // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter
+            $rows = is_array( $rows ) ? $rows : array();
+            foreach ( $rows as $row ) {
+                $last_id = (int) $row->ID;
+                if ( (int) $row->exact_match || $this->media_in_gallery_shortcode( (string) get_post_field( 'post_content', $last_id, 'raw' ), $media_id ) ) {
+                    $in_content[] = $last_id;
+                    if ( count( $in_content ) > $limit ) {
+                        break 2;
+                    }
+                }
+            }
+        } while ( count( $rows ) === $batch );
+        $usage['post_content'] = $in_content;
+
+        // ── Builder pages — Elementor / Bricks ────────────────────────────────
+        // These builders never reference their images from post_content: the
+        // whole page lives in a JSON post meta, so the post_content scan above
+        // is blind to them and would report the attachment as unused.
+        //
+        // Format assumption for Elementor (the one documented in elementor_has_media()):
+        // an image is a JSON object {"id":123,"url":"…"} (Bricks: see below)
+        // inside the element settings. The id property is therefore the primary
+        // match. In serialised JSON the id value is always followed by ',' or
+        // '}', and both variants are matched explicitly — a bare '"id":123'
+        // prefix would also match "id":1234 and flag unrelated attachments.
+        // The quoted form "id":"123" is matched too: the id is typed as an int
+        // by Elementor's image control but some elements store it as a string.
+        //
+        // The attachment URL is matched as a fallback, for elements that carry
+        // only a url and for pages saved before JSON_UNESCAPED_SLASHES was
+        // applied, where slashes are stored escaped as \/.
+        //
+        // This check is intentionally over-inclusive: "id":123 can also match an
+        // unrelated numeric id in some other setting, which blocks a deletion
+        // that would have been safe. Erring toward refusing to delete is the
+        // right direction — the caller can still pass confirm_if_used=true.
+        //
+        // Revisions are excluded: their post_id is the revision's own ID, which
+        // is not a page the user can act on. Only live content is reported.
+        $meta_likes = array(
+            '%' . $wpdb->esc_like( '"id":' . $media_id . ',' ) . '%',
+            '%' . $wpdb->esc_like( '"id":' . $media_id . '}' ) . '%',
+            '%' . $wpdb->esc_like( '"id":"' . $media_id . '"' ) . '%',
+        );
+        // Bricks does not store JSON: its element list is a serialised PHP
+        // array (Ajax::save_post, Bricks 2.4.1 ajax.php:3165), where an image
+        // id reads s:2:"id";i:123; — or s:2:"id";s:3:"123"; when stored as a
+        // string — and never matches the JSON forms above. The ';' closing a
+        // serialised value bounds the id as ',' and '}' do in JSON. Header
+        // and footer templates keep theirs under their own area keys, which
+        // the query below covers too. The URL fallback needs no Bricks
+        // variant: a serialised string is stored verbatim.
+        $meta_likes[] = '%' . $wpdb->esc_like( 's:2:"id";i:' . $media_id . ';' ) . '%';
+        $meta_likes[] = '%' . $wpdb->esc_like( 's:2:"id";s:' . strlen( (string) $media_id ) . ':"' . $media_id . '";' ) . '%';
+        if ( $attachment_url ) {
+            $meta_likes[] = '%' . $wpdb->esc_like( $attachment_url ) . '%';
+            $meta_likes[] = '%' . $wpdb->esc_like( str_replace( '/', '\\/', $attachment_url ) ) . '%';
+        }
+
+        // Placeholder list built from a fixed count — no caller data reaches the
+        // SQL string itself, every value goes through prepare().
+        $like_sql = implode(
+            ' OR ',
+            array_fill( 0, count( $meta_likes ), 'pm.meta_value LIKE %s' )
+        );
+
+        // One row per post and builder: the meta key tells which builder
+        // displays the media.
+        $builder_limit = 2 * ( $limit + 1 );
+        // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $like_sql is a placeholder list built by array_fill() from a count, never from caller data; every value is passed through prepare() as the second argument.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- same pre-deletion safety gate as the post_content scan above, run at most once per delete call; caching it would let a stale result delete an image a builder page still references, rather than buy any real performance.
+        $builder_rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT DISTINCT pm.post_id,
+                        CASE WHEN pm.meta_key = '_elementor_data' THEN 'elementor_data' ELSE 'bricks_data' END AS source
+                   FROM {$wpdb->postmeta} pm
+                   INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+                  WHERE pm.meta_key IN ('_elementor_data', '_bricks_page_content_2', '_bricks_page_header_2', '_bricks_page_footer_2')
+                    AND ( {$like_sql} )
+                    AND p.post_type != 'revision'
+                    AND p.post_status != 'trash'
+                  LIMIT %d",
+                array_merge( $meta_likes, array( $builder_limit ) )
+            )
+        );
+        // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+        foreach ( (array) $builder_rows as $row ) {
+            $usage[ $row->source ][] = (int) $row->post_id;
+        }
+        if ( count( (array) $builder_rows ) >= $builder_limit ) {
+            // The query stopped before reading every builder match.
+            $usage['truncated'][] = 'elementor_data';
+            $usage['truncated'][] = 'bricks_data';
+        }
+
+        foreach ( array( 'featured_image', 'post_content', 'elementor_data', 'bricks_data' ) as $source ) {
+            $ids = array_values( array_unique( $usage[ $source ] ) );
+            if ( count( $ids ) > $limit ) {
+                $ids = array_slice( $ids, 0, $limit );
+                $usage['truncated'][] = $source;
+            }
+            $usage[ $source ] = $ids;
+        }
+        $usage['truncated'] = array_values( array_unique( $usage['truncated'] ) );
+
+        return $usage;
     }
 
     // ─── Endpoint: count media ────────────────────────────────────────────────

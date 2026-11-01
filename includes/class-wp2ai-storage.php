@@ -304,10 +304,20 @@ class WP2AI_Storage
     /**
      * Resets connection and pairing state.
      *
+     * Every disconnection goes through here — from the plugin page and from
+     * wp2ai alike — so the sync state and the queued work of the connection
+     * being ended are dropped here too: a later connection starts with none
+     * of it.
+     *
      * @return void
      */
     public static function reset_connection()
     {
+        if ( class_exists( 'WP2AI_REST_API' ) ) {
+            WP2AI_REST_API::clear_sync_state();
+            WP2AI_REST_API::clear_connection_queues();
+        }
+
         $options                      = self::get_all();
         $options['connection_status']  = 'disconnected';
         $options['pairing_code']       = '';

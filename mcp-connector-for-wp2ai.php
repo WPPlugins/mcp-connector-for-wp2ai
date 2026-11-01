@@ -2,8 +2,8 @@
 /**
  * Plugin Name: MCP Connector for wp2ai
  * Plugin URI: https://wp2ai.io
- * Description: The WordPress control center for AI. Connect your sites via MCP, track all AI actions, and control what gets published. Works with ChatGPT, Claude, Gemini and any MCP tool.
- * Version: 0.6.140
+ * Description: The WordPress MCP server that protects your sites from AI mistakes. Nothing is published without your approval. Undo anything in one click.
+ * Version: 0.6.141
  * Author: webNdev
  * Author URI: https://webndev.io
  * License: GPLv2 or later
@@ -19,7 +19,7 @@ if (! defined('ABSPATH')) {
 }
 
 if (! defined('WP2AI_CONNECTOR_VERSION')) {
-    define('WP2AI_CONNECTOR_VERSION', '0.6.140');
+    define('WP2AI_CONNECTOR_VERSION', '0.6.141');
 }
 
 if (! defined('WP2AI_CONNECTOR_PATH')) {
