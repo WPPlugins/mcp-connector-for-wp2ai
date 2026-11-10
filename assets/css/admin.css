@@ -15,6 +15,15 @@
 .wp2ai-wrap .wp2ai-status-chip.is-partial { background: #fcf9e8; color: #8a6116; }
 .wp2ai-wrap .wp2ai-actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .wp2ai-wrap .wp2ai-button-link { text-decoration: none; }
+.wp2ai-wrap .wp2ai-card-secondary { background: #f8f9fa; box-shadow: none; padding: 18px 24px; }
+.wp2ai-wrap .wp2ai-card-secondary h2 { margin: 0 0 6px; font-size: 15px; }
+.wp2ai-wrap .wp2ai-assistants .wp2ai-actions { margin-top: 12px; }
+.wp2ai-wrap .wp2ai-assistant-link { text-decoration: none; }
+/* The MCP address, selected whole on a single click or a double click (no script). */
+.wp2ai-wrap .wp2ai-mcp-url { user-select: all; -webkit-user-select: all; cursor: text; white-space: nowrap; }
+.wp2ai-wrap .wp2ai-mcp-address { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+/* .button sets display, which would beat the hidden attribute: the Copy button stays hidden until admin.js shows it. */
+.wp2ai-wrap .wp2ai-copy[hidden] { display: none; }
 .wp2ai-wrap .wp2ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
 .wp2ai-wrap .wp2ai-step { background: #f8f9fa; border-radius: 12px; padding: 18px; }
 .wp2ai-wrap .wp2ai-step h3 { margin-top: 0; margin-bottom: 8px; font-size: 17px; }

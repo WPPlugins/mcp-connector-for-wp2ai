@@ -128,6 +128,15 @@ class WP2AI_Admin
             WP2AI_CONNECTOR_VERSION
         );
 
+        // The "Copy" button next to the MCP address.
+        wp_enqueue_script(
+            'wp2ai-admin',
+            WP2AI_CONNECTOR_URL . 'assets/js/admin.js',
+            array(),
+            WP2AI_CONNECTOR_VERSION,
+            true
+        );
+
         $this->enqueue_pairing_failure_report();
     }
 
@@ -461,7 +470,7 @@ class WP2AI_Admin
                         <div class="wp2ai-hero-title"><?php echo esc_html__('Edit, audit and publish safely with your AI', 'mcp-connector-for-wp2ai'); ?></div>
                         <p class="wp2ai-muted wp2ai-subheadline"><?php echo esc_html__('The WordPress MCP server that protects your sites from AI mistakes. Nothing is published without your approval. Undo anything in one click.', 'mcp-connector-for-wp2ai'); ?></p>
                         <p class="wp2ai-muted"><?php echo esc_html__('Up to 30 checks on every piece of content: incomplete pages, missing SEO, broken links, poorly structured posts. wp2ai flags, your AI fixes, you approve.', 'mcp-connector-for-wp2ai'); ?></p>
-                        <p class="wp2ai-muted wp2ai-microcopy"><?php echo esc_html__('Works with ChatGPT, Claude, Gemini and any MCP-compatible assistant. Up and running in 2 minutes, no technical setup.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <p class="wp2ai-muted wp2ai-microcopy"><?php echo esc_html__('Works with ChatGPT, Claude and any MCP-compatible assistant. Up and running in 2 minutes, no technical setup.', 'mcp-connector-for-wp2ai'); ?></p>
                     </div>
                 </div>
 
@@ -501,6 +510,35 @@ class WP2AI_Admin
                 </div>
 
                 <?php if ($is_connected) : ?>
+                    <?php
+                    // Shown on every visit once connected: the plugin cannot tell
+                    // whether an assistant is already connected, so the block stays,
+                    // lighter than the connection card.
+                    ?>
+                    <div class="wp2ai-card wp2ai-card-secondary wp2ai-assistants">
+                        <h2><?php echo esc_html__('Connect your AI assistant', 'mcp-connector-for-wp2ai'); ?></h2>
+                        <p class="wp2ai-muted"><?php echo esc_html__('Connect ChatGPT or Claude in one click, then allow access to your wp2ai account.', 'mcp-connector-for-wp2ai'); ?></p>
+                        <div class="wp2ai-actions">
+                            <a class="button button-secondary wp2ai-assistant-link" href="<?php echo esc_url('https://chatgpt.com/plugins/plugin_asdk_app_6adf212ad99c81918565435d6cdb8684'); ?>" target="_blank" rel="noopener noreferrer">
+                                <?php echo esc_html__('Connect ChatGPT', 'mcp-connector-for-wp2ai'); ?>
+                            </a>
+                            <a class="button button-secondary wp2ai-assistant-link" href="<?php echo esc_url('https://claude.ai/directory/wp2ai'); ?>" target="_blank" rel="noopener noreferrer">
+                                <?php echo esc_html__('Connect Claude', 'mcp-connector-for-wp2ai'); ?>
+                            </a>
+                        </div>
+                        <p class="wp2ai-help">
+                            <?php echo esc_html__('Using another assistant? Add this address to its MCP configuration:', 'mcp-connector-for-wp2ai'); ?>
+                            <span class="wp2ai-mcp-address">
+                                <code class="wp2ai-mcp-url">https://mcp.wp2ai.io/mcp</code>
+                                <?php
+                                // Hidden until assets/js/admin.js shows it: without the
+                                // script, the address stays selectable in one click.
+                                ?>
+                                <button type="button" class="button button-small wp2ai-copy" data-copy="https://mcp.wp2ai.io/mcp" data-copied-label="<?php echo esc_attr__('Copied', 'mcp-connector-for-wp2ai'); ?>" aria-live="polite" hidden><?php echo esc_html__('Copy', 'mcp-connector-for-wp2ai'); ?></button>
+                            </span>
+                        </p>
+                    </div>
+
                     <div class="wp2ai-card">
                         <h2 style="margin:0 0 10px;"><?php echo esc_html__('Last full sync', 'mcp-connector-for-wp2ai'); ?></h2>
                         <?php if (! is_array($last_sync) || empty($last_sync['finished_at'])) : ?>
