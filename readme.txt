@@ -1,10 +1,10 @@
 === MCP Connector for wp2ai – Edit, Audit and Publish Safely with ChatGPT & Claude ===
 Contributors: webndev
-Tags: ai, mcp, content, automation, seo
+Tags: ai, mcp, content, woocommerce, seo
 Requires at least: 6.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.6.142
+Stable tag: 0.6.143
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -20,6 +20,7 @@ Unlike MCP plugins that only connect your AI to WordPress, wp2ai checks every ch
 
 * Read your posts and pages, and edit them in place, block by block, without touching the rest of the page (Gutenberg, Classic Editor, Elementor including the Atomic Editor, Bricks).
 * Create drafts, update titles, slugs, excerpts, categories, tags and featured images, and manage your media library.
+* Manage your WooCommerce products: descriptions, prices, stock, variations, gallery and attributes.
 * Read and write SEO titles and meta descriptions in Yoast SEO, Rank Math, SEOPress, All in One SEO and Squirrly SEO.
 * Audit existing content with up to 30 checks: incomplete pages, missing SEO, broken links, poorly structured posts, orphan and outdated content, internal linking suggestions.
 * Simulate a publication against these checks before publishing it.
@@ -27,7 +28,7 @@ Unlike MCP plugins that only connect your AI to WordPress, wp2ai checks every ch
 = Safeguards =
 
 * Changes to published content wait for your approval in the wp2ai app, with a detailed analysis. Automatic mode can be turned on site by site.
-* A WordPress revision is created before each change, and every action can be undone in one click.
+* A WordPress revision, or a full product backup for WooCommerce, is created before each change, and every action can be undone in one click.
 * Per-site protection rules: a daily action limit and control over media deletion.
 * Editorial instructions (tone, structure, length) are sent to your AI at the start of every session.
 * All your sites in one multi-site view, with rights per user and per site for teams.
@@ -84,6 +85,15 @@ The connection credentials and plugin settings are removed from your site. Data 
 2. Once connected, with the plugin page confirming the link.
 
 == Changelog ==
+
+= 0.6.143 =
+* New: WooCommerce compatibility
+* New: your AI assistant can create, edit and publish your products
+* New: product changes made by your AI assistant can be undone
+* Improved: even lighter and faster plugin
+* Improved: every site connection now goes through a two-step confirmation
+* Improved: a change is applied only once, even on an unstable connection
+* Improved: more accurate content checks
 
 = 0.6.142 =
 * New: connect ChatGPT or Claude in one click from the plugin page

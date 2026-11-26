@@ -302,6 +302,17 @@ class WP2AI_Storage
     const REVOCATION_MAX_ATTEMPTS = 8;
 
     /**
+     * Option holding a pairing exchange wp2ai answered with pending_ack and
+     * this site has not acknowledged yet: exchange_id, connector_id, the new
+     * connector_secret (encrypted), ack_deadline (timestamp), attempts,
+     * last_error, user_id. The new credentials become the connection only
+     * once the acknowledgement is answered 200
+     * (WP2AI_API::settle_pending_pairing()); until then the current
+     * connection, if any, stays as it is.
+     */
+    const PENDING_PAIRING_OPTION = 'wp2ai_pending_pairing';
+
+    /**
      * Resets connection and pairing state.
      *
      * Every disconnection goes through here — from the plugin page and from

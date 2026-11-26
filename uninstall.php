@@ -84,6 +84,43 @@ delete_option('wp2ai_revocation_unconfirmed');
 delete_transient('wp2ai_admin_notice');
 delete_transient('wp2ai_sync_cooldown');
 
+// The write ids remembered for a replay (wp2ai_wid_<md5>), one option each.
+global $wpdb;
+// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall: names of wp2ai's own options, by prefix.
+$wp2ai_write_ids = $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like('wp2ai_wid_') . '%'));
+foreach ((array) $wp2ai_write_ids as $wp2ai_option) {
+    delete_option($wp2ai_option);
+}
+delete_transient('wp2ai_write_ids_pruned');
+
+// A pairing exchange still waiting for its acknowledgement, and, per admin,
+// the pending pairing token and the failure report still to send.
+delete_option('wp2ai_pending_pairing');
+delete_option('wp2ai_blocking_diagnostic');
+// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall: names of wp2ai's own options, by prefix.
+$wp2ai_pairing_options = $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like('wp2ai_pairing_token_') . '%', $wpdb->esc_like('wp2ai_pairing_failure_') . '%'));
+foreach ((array) $wp2ai_pairing_options as $wp2ai_option) {
+    delete_option($wp2ai_option);
+}
+
+// The product backups, kept on each product under _wp2ai_pbk_<id> and listed
+// by _wp2ai_pbk_index.
+$wp2ai_backed_up = get_posts(array(
+    'post_type'        => 'product',
+    'post_status'      => 'any',
+    'numberposts'      => -1,
+    'fields'           => 'ids',
+    'meta_key'         => '_wp2ai_pbk_index', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Uninstall, once.
+));
+foreach ($wp2ai_backed_up as $wp2ai_product_id) {
+    foreach ((array) get_post_meta($wp2ai_product_id, '_wp2ai_pbk_index', true) as $wp2ai_backup_id) {
+        if (is_string($wp2ai_backup_id)) {
+            delete_post_meta($wp2ai_product_id, '_wp2ai_pbk_' . $wp2ai_backup_id);
+        }
+    }
+    delete_post_meta($wp2ai_product_id, '_wp2ai_pbk_index');
+}
+
 // The one-shot hooks can be scheduled when the plugin is removed — a walk in
 // progress owns a step, a finished walk queues a scrape, a post saved under
 // mod_php queues a post-processing flush, and a template change its report.

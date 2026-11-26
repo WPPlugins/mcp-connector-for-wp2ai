@@ -116,6 +116,137 @@ class WP2AI_API
     }
 
     /**
+     * Acknowledges a pairing exchange (ack_wp_pairing_exchange): wp2ai
+     * activates the connection only on this call. The same body can be sent
+     * again after a lost answer; wp2ai then answers replay: true and does
+     * nothing twice.
+     *
+     * @param string $exchange_id           Exchange id from exchange_wp_pairing_code.
+     * @param string $connector_id          New connector id.
+     * @param string $connector_secret_hash SHA-256 of the new connector secret.
+     *
+     * @return array<string, mixed>|WP_Error
+     */
+    public function ack_pairing_exchange($exchange_id, $connector_id, $connector_secret_hash)
+    {
+        return $this->post('ack_wp_pairing_exchange', array(
+            'exchange_id'           => (string) $exchange_id,
+            'connector_id'          => (string) $connector_id,
+            'connector_secret_hash' => (string) $connector_secret_hash,
+        ), 10);
+    }
+
+    /**
+     * Whether a failed acknowledgement is sent again: no answer at all, a
+     * 2xx that is not JSON, 409 ack_in_progress, 500 activation_failed,
+     * 503 ack_unavailable, and the gateway errors 502 / 504, which mean the
+     * answer was lost on the way. Everything else (400, 401, 403, 410...)
+     * is final.
+     *
+     * @param WP_Error $error What ack_pairing_exchange() returned.
+     *
+     * @return bool
+     */
+    public static function is_retryable_ack_error($error)
+    {
+        $code = (string) $error->get_error_code();
+        if ('wp2ai_not_configured' === $code) {
+            return false;
+        }
+        if ('wp2ai_api_error' !== $code) {
+            return true;
+        }
+        $data   = $error->get_error_data();
+        $status = is_array($data) && isset($data['status_code']) ? (int) $data['status_code'] : 0;
+        return in_array($status, array(409, 500, 502, 503, 504), true);
+    }
+
+    /**
+     * Sends the acknowledgement of the pending pairing exchange
+     * (WP2AI_Storage::PENDING_PAIRING_OPTION), if there is one, once.
+     *
+     * - 200: the new credentials become the connection, the pending
+     *   exchange is deleted; outcome 'connected', with the handoff token
+     *   when wp2ai gave one.
+     * - A retryable failure before ack_deadline: kept for the next attempt;
+     *   outcome 'pending'.
+     * - A final failure, or ack_deadline passed: the pending exchange is
+     *   deleted and the error stored; outcome 'failed'. The connection the
+     *   site had before, if any, is left as it was: wp2ai kept it active too.
+     *
+     * @return array{outcome: string, handoff_token: string, error: WP_Error|null}
+     */
+    public function settle_pending_pairing()
+    {
+        $result  = array('outcome' => 'none', 'handoff_token' => '', 'error' => null);
+        $pending = get_option(WP2AI_Storage::PENDING_PAIRING_OPTION);
+        if (! is_array($pending) || empty($pending['exchange_id']) || empty($pending['connector_id']) || empty($pending['connector_secret'])) {
+            return $result;
+        }
+        $secret = WP2AI_Storage::decrypt((string) $pending['connector_secret']);
+
+        if ('' === $secret || time() > (int) $pending['ack_deadline']) {
+            delete_option(WP2AI_Storage::PENDING_PAIRING_OPTION);
+            $error = new WP_Error(
+                'wp2ai_api_error',
+                __('The connection to wp2ai could not be confirmed in time. Please connect again.', 'mcp-connector-for-wp2ai'),
+                array('status_code' => 410, 'api_error_code' => 'pairing_exchange_expired')
+            );
+            WP2AI_Storage::set_error($error->get_error_message());
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: pairing exchange %s was not acknowledged before its deadline (%d attempts, last: %s); the site has to be connected again.', (string) $pending['exchange_id'], (int) ($pending['attempts'] ?? 0), (string) ($pending['last_error'] ?? 'none')));
+            $result['outcome'] = 'failed';
+            $result['error']   = $error;
+            return $result;
+        }
+
+        $response = $this->ack_pairing_exchange((string) $pending['exchange_id'], (string) $pending['connector_id'], hash('sha256', $secret));
+
+        if (! is_wp_error($response) && ! empty($response['connection_id'])) {
+            delete_option(WP2AI_Storage::PENDING_PAIRING_OPTION);
+            // A new connection: a revocation given up earlier is no longer the
+            // state of this site (a pending one keeps being retried).
+            delete_option(WP2AI_Storage::UNCONFIRMED_REVOCATION_OPTION);
+            WP2AI_Storage::save_connection(array(
+                'connection_id'    => (string) $response['connection_id'],
+                'connector_id'     => (string) $pending['connector_id'],
+                'connector_secret' => $secret,
+                'status'           => 'active',
+            ));
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: pairing exchange %s acknowledged at attempt %d%s; connector %s is now the connection.', (string) $pending['exchange_id'], (int) ($pending['attempts'] ?? 0) + 1, ! empty($response['replay']) ? ' (replay)' : '', (string) $pending['connector_id']));
+            $result['outcome']       = 'connected';
+            $result['handoff_token'] = isset($response['pairing_handoff_token']) ? (string) $response['pairing_handoff_token'] : '';
+            return $result;
+        }
+
+        if (! is_wp_error($response)) {
+            // A 2xx without connection_id: not what the contract answers.
+            $response = new WP_Error('wp2ai_invalid_response', __('Invalid JSON response from wp2ai.', 'mcp-connector-for-wp2ai'));
+        }
+
+        $pending['attempts']   = (int) ($pending['attempts'] ?? 0) + 1;
+        $pending['last_error'] = $response->get_error_code() . ': ' . $response->get_error_message();
+
+        if (self::is_retryable_ack_error($response)) {
+            update_option(WP2AI_Storage::PENDING_PAIRING_OPTION, $pending, false);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: acknowledgement of pairing exchange %s not answered (attempt %d: %s); it is sent again until %s.', (string) $pending['exchange_id'], $pending['attempts'], $pending['last_error'], gmdate('c', (int) $pending['ack_deadline'])));
+            $result['outcome'] = 'pending';
+            $result['error']   = $response;
+            return $result;
+        }
+
+        delete_option(WP2AI_Storage::PENDING_PAIRING_OPTION);
+        WP2AI_Storage::set_error($response->get_error_message());
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf('wp2ai: acknowledgement of pairing exchange %s refused (%s); the site has to be connected again.', (string) $pending['exchange_id'], $pending['last_error']));
+        $result['outcome'] = 'failed';
+        $result['error']   = $response;
+        return $result;
+    }
+
+    /**
      * URL of the endpoint a failed pairing is reported to, from the admin's
      * browser (WP2AI_Admin::enqueue_pairing_failure_report()).
      *
@@ -172,10 +303,11 @@ class WP2AI_API
      *
      * @param string               $function_name Edge function name.
      * @param array<string, mixed> $payload Request payload.
+     * @param int                  $timeout       Seconds to wait for the answer.
      *
      * @return array<string, mixed>|WP_Error
      */
-    private function post($function_name, $payload)
+    private function post($function_name, $payload, $timeout = 20)
     {
         if (! $this->is_configured()) {
             return new WP_Error('wp2ai_not_configured', __('wp2ai API is not configured yet.', 'mcp-connector-for-wp2ai'));
@@ -194,7 +326,7 @@ class WP2AI_API
         $response = wp_remote_post(
             trailingslashit($this->get_base_url()) . ltrim($function_name, '/'),
             array(
-                'timeout' => 20,
+                'timeout' => (int) $timeout,
                 'headers' => $headers,
                 'body'    => wp_json_encode($payload),
             )

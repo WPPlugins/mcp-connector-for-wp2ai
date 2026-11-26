@@ -16,12 +16,15 @@ class WP2AI_Admin
     const PAIRING_TOKEN_PARAM = 'wp2ai_pairing_token';
 
     /**
-     * Prefix of the transient holding the pending pairing token.
+     * Prefix of the option holding the pending pairing token, with its expiry
+     * ({token, expires_at}). An option, not a transient: a transient can be
+     * evicted early by an external object cache, and the callback was then
+     * refused on every attempt.
      *
      * The current user's ID is appended, so two admins pairing at the same time
      * each get their own slot and cannot consume each other's token.
      */
-    const PAIRING_TOKEN_TRANSIENT_PREFIX = 'wp2ai_pairing_token_';
+    const PAIRING_TOKEN_OPTION_PREFIX = 'wp2ai_pairing_token_';
 
     /**
      * Lifetime of the pairing token, in seconds.
@@ -33,17 +36,24 @@ class WP2AI_Admin
     const PAIRING_TOKEN_TTL = 900; // 15 minutes
 
     /**
-     * Prefix of the transient holding the report of a failed pairing exchange,
-     * until the plugin page that shows the error sends it from the admin's
-     * browser. The current user's ID is appended, as for the pairing token.
+     * Prefix of the option holding the report of a failed pairing, with its
+     * expiry ({report, expires_at}), until the plugin page that shows the
+     * error sends it from the admin's browser. The current user's ID is
+     * appended, as for the pairing token. An option for the same reason.
      */
-    const PAIRING_FAILURE_TRANSIENT_PREFIX = 'wp2ai_pairing_failure_';
+    const PAIRING_FAILURE_OPTION_PREFIX = 'wp2ai_pairing_failure_';
 
     /**
      * Seconds a failure report waits for the plugin page to be shown: the
      * redirect that follows the failure loads it straight away.
      */
     const PAIRING_FAILURE_TTL = 300;
+
+    /**
+     * Acknowledgements of a pending pairing exchange sent within the
+     * callback request, 1 then 2 s apart, before the poll takes over.
+     */
+    const ACK_ATTEMPTS_IN_REQUEST = 3;
 
     /**
      * API client.
@@ -255,10 +265,17 @@ class WP2AI_Admin
             ? sanitize_text_field(wp_unslash($_GET[self::PAIRING_TOKEN_PARAM]))
             : '';
 
-        if (! $this->consume_pairing_token($provided_token)) {
+        $token_check = $this->consume_pairing_token($provided_token);
+        if (true !== $token_check) {
             // Same handling as the missing-data case below: a notice and back to
             // the plugin page. Nothing is persisted to last_error, so a stream of
-            // forged callbacks cannot keep rewriting the stored options.
+            // forged callbacks cannot keep rewriting the stored options. The
+            // refusal is reported to wp2ai (token_rejected) with its reason and
+            // the state the request carried: never the token itself. The state is
+            // not authenticated here; the report only describes the attempt.
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read for the failure report only; nothing is stored or acted on from it.
+            $rejected_state = isset($_GET['state']) ? sanitize_text_field(wp_unslash($_GET['state'])) : '';
+            $this->queue_pairing_failure_report(array('category' => 'token_rejected', 'reason' => $token_check), $rejected_state);
             $this->set_notice('error', __('This connection request is invalid or has expired. Please start again from the “Connect my site” button.', 'mcp-connector-for-wp2ai'));
             $this->redirect_to_page();
         }
@@ -278,6 +295,13 @@ class WP2AI_Admin
         $remote_error = isset($_GET['error']) ? sanitize_text_field(wp_unslash($_GET['error'])) : '';
 
         if (! empty($remote_error)) {
+            // Reported to wp2ai (return_error): its reason is the error the app
+            // put in the URL when it is a code (^[a-z0-9_]{1,48}$), null when it
+            // is free text, which is never sent.
+            $this->queue_pairing_failure_report(array(
+                'category' => 'return_error',
+                'reason'   => preg_match('/^[a-z0-9_]{1,48}\z/', $remote_error) ? $remote_error : null,
+            ), $state);
             WP2AI_Storage::set_error($remote_error);
             $this->set_notice(
                 'error',
@@ -292,6 +316,7 @@ class WP2AI_Admin
 
         if (empty($pairing_code) || empty($state)) {
             $this->set_notice('error', __('The connection could not be completed because the required data is missing.', 'mcp-connector-for-wp2ai'));
+            $this->queue_pairing_failure_report(array('category' => 'return_error', 'reason' => empty($pairing_code) ? 'pairing_code_missing' : 'state_missing'), $state);
             $this->redirect_to_page();
         }
 
@@ -300,22 +325,7 @@ class WP2AI_Admin
         $response = $this->api->exchange_pairing_code($pairing_code, $state);
 
         if (is_wp_error($response)) {
-            $error_data = $response->get_error_data();
-            $api_error_code = is_array($error_data) && isset($error_data['api_error_code'])
-                ? (string) $error_data['api_error_code']
-                : '';
-
-            if ('sites_limit_reached' === $api_error_code) {
-                // Plan site limit exceeded: show a clear, action-oriented message
-                // instead of the generic API error text.
-                $message = __('You have reached the site limit of your current plan. To connect this site, please <a href="https://wp2ai.io/#pricing" target="_blank" rel="noopener">upgrade to a higher plan</a>.', 'mcp-connector-for-wp2ai');
-            } elseif ('site_already_connected_elsewhere' === $api_error_code) {
-                // Site already paired with a different wp2ai account: show a clear
-                // message instead of the raw API text.
-                $message = __('This site is already connected to another wp2ai account. Please disconnect it from that account first before connecting it here.', 'mcp-connector-for-wp2ai');
-            } else {
-                $message = $response->get_error_message();
-            }
+            $message = $this->pairing_error_message($response);
 
             WP2AI_Storage::set_error($message);
             $this->set_notice('error', $message);
@@ -331,28 +341,41 @@ class WP2AI_Admin
             $this->redirect_to_page();
         }
 
-        $connection_id = isset($response['connection_id']) ? (string) $response['connection_id'] : '';
+        // Post-pairing handoff token. Cross-repo contract: 'pairing_handoff_token'
+        // is the exact key wp2ai answers with (its HANDOFF_TOKEN_FIELD constant).
+        // It is a single-use, 5-minute bearer value that stands in for the
+        // connection_id in the dashboard redirect; the app trades it back through
+        // redeem_pairing_handoff. It is deliberately never persisted here — it is
+        // read once, put in the redirect, and forgotten. wp2ai mints it
+        // best-effort, so the field can legitimately be absent; the redirect then
+        // simply falls back to the plain dashboard URL.
+        if (! empty($response['pending_ack'])) {
+            // Plugin >= 0.6.143: wp2ai activates the connection only once this
+            // site acknowledges the exchange. The new credentials are kept as
+            // pending, the acknowledgement is sent (and sent again on an error
+            // worth retrying), and they become the connection only on its 200.
+            // Until then the connection the site had, if any, stays in use: wp2ai
+            // keeps it active too.
+            $handoff_token = '';
+            if (! $this->acknowledge_pairing_exchange($response, $state, $handoff_token)) {
+                $this->redirect_to_page();
+            }
+        } else {
+            // A wp2ai that activates the connection at the exchange: the answer
+            // carries the connection.
+            $handoff_token = isset($response['pairing_handoff_token']) ? (string) $response['pairing_handoff_token'] : '';
 
-        // Post-pairing handoff token, minted by exchange_wp_pairing_code. Cross-repo
-        // contract: 'pairing_handoff_token' is the exact key the Edge Function answers
-        // with (its HANDOFF_TOKEN_FIELD constant). It is a single-use, 5-minute bearer
-        // value that stands in for the connection_id in the dashboard redirect; the app
-        // trades it back through redeem_pairing_handoff. It is deliberately never
-        // persisted here — it is read once, put in the redirect, and forgotten.
-        // The Edge Function mints it best-effort, so the field can legitimately be
-        // absent; the redirect then simply falls back to the plain dashboard URL.
-        $handoff_token = isset($response['pairing_handoff_token']) ? (string) $response['pairing_handoff_token'] : '';
+            // A new connection: a revocation given up earlier is no longer the
+            // state of this site (a pending one keeps being retried).
+            delete_option(WP2AI_Storage::UNCONFIRMED_REVOCATION_OPTION);
 
-        // A new connection: a revocation given up earlier is no longer the
-        // state of this site (a pending one keeps being retried).
-        delete_option(WP2AI_Storage::UNCONFIRMED_REVOCATION_OPTION);
-
-        WP2AI_Storage::save_connection(array(
-            'connection_id'    => $connection_id,
-            'connector_id'     => (string) $response['connector_id'],
-            'connector_secret' => (string) $response['connector_secret'],
-            'status'           => isset($response['status']) ? (string) $response['status'] : 'active',
-        ));
+            WP2AI_Storage::save_connection(array(
+                'connection_id'    => isset($response['connection_id']) ? (string) $response['connection_id'] : '',
+                'connector_id'     => (string) $response['connector_id'],
+                'connector_secret' => (string) $response['connector_secret'],
+                'status'           => isset($response['status']) ? (string) $response['status'] : 'active',
+            ));
+        }
 
         $this->set_notice('success', __('Your site is now connected to wp2ai.', 'mcp-connector-for-wp2ai'));
 
@@ -363,6 +386,105 @@ class WP2AI_Admin
         }
 
         $this->redirect_to_page();
+    }
+
+    /**
+     * The message shown to the admin for a failed exchange or acknowledgement.
+     *
+     * @param WP_Error $error What the API call returned.
+     *
+     * @return string
+     */
+    private function pairing_error_message($error)
+    {
+        $error_data     = $error->get_error_data();
+        $api_error_code = is_array($error_data) && isset($error_data['api_error_code'])
+            ? (string) $error_data['api_error_code']
+            : '';
+
+        if ('sites_limit_reached' === $api_error_code) {
+            // Plan site limit exceeded: show a clear, action-oriented message
+            // instead of the generic API error text.
+            return __('You have reached the site limit of your current plan. To connect this site, please <a href="https://wp2ai.io/#pricing" target="_blank" rel="noopener">upgrade to a higher plan</a>.', 'mcp-connector-for-wp2ai');
+        }
+        if ('site_already_connected_elsewhere' === $api_error_code) {
+            // Site already paired with a different wp2ai account: show a clear
+            // message instead of the raw API text.
+            return __('This site is already connected to another wp2ai account. Please disconnect it from that account first before connecting it here.', 'mcp-connector-for-wp2ai');
+        }
+        if ('pairing_exchange_expired' === $api_error_code) {
+            return __('The connection to wp2ai could not be confirmed in time. Please connect again.', 'mcp-connector-for-wp2ai');
+        }
+        return $error->get_error_message();
+    }
+
+    /**
+     * Acknowledges an exchange wp2ai answered with pending_ack, from the
+     * callback: the new credentials are kept as pending
+     * (WP2AI_Storage::PENDING_PAIRING_OPTION, the secret encrypted), then
+     * the acknowledgement is sent, up to ACK_ATTEMPTS_IN_REQUEST times while
+     * its error is worth retrying. Still unanswered, it is left to the poll
+     * (WP2AI_REST_API::retry_pending_pairing_ack()) until ack_deadline, and
+     * the admin is told the connection is being confirmed.
+     *
+     * @param array<string, mixed> $response      Answer of exchange_wp_pairing_code.
+     * @param string               $state         Pairing state, for a failure report.
+     * @param string               $handoff_token Set to the handoff token on success.
+     *
+     * @return bool True when the site is now connected.
+     */
+    private function acknowledge_pairing_exchange(array $response, $state, &$handoff_token)
+    {
+        $exchange_id = isset($response['exchange_id']) && is_string($response['exchange_id']) ? $response['exchange_id'] : '';
+        if ('' === $exchange_id) {
+            $message = __('wp2ai did not return valid connector credentials.', 'mcp-connector-for-wp2ai');
+            WP2AI_Storage::set_error($message);
+            $this->set_notice('error', $message);
+            $this->queue_pairing_failure_report(array('category' => 'missing_credentials', 'reason' => 'exchange_id_missing'), $state);
+            return false;
+        }
+
+        // ack_deadline is wp2ai's (ISO 8601). Unreadable: the 15 minutes the
+        // contract gives; an acknowledgement sent after the real deadline is
+        // answered 410 and ends the attempt all the same.
+        $deadline = isset($response['ack_deadline']) && is_string($response['ack_deadline']) ? strtotime($response['ack_deadline']) : false;
+        if (false === $deadline || $deadline <= 0) {
+            $deadline = time() + self::PAIRING_TOKEN_TTL;
+        }
+
+        update_option(WP2AI_Storage::PENDING_PAIRING_OPTION, array(
+            'exchange_id'      => $exchange_id,
+            'connector_id'     => (string) $response['connector_id'],
+            'connector_secret' => WP2AI_Storage::encrypt((string) $response['connector_secret']),
+            'ack_deadline'     => (int) $deadline,
+            'attempts'         => 0,
+            'last_error'       => '',
+            'user_id'          => get_current_user_id(),
+        ), false);
+
+        for ($attempt = 1; $attempt <= self::ACK_ATTEMPTS_IN_REQUEST; $attempt++) {
+            $result = $this->api->settle_pending_pairing();
+            if ('connected' === $result['outcome']) {
+                $handoff_token = $result['handoff_token'];
+                return true;
+            }
+            if ('failed' === $result['outcome']) {
+                $this->set_notice('error', $this->pairing_error_message($result['error']));
+                $this->queue_pairing_failure_report(array_merge($this->describe_pairing_failure($result['error']), array('reason' => 'ack_refused')), $state);
+                return false;
+            }
+            if ('none' === $result['outcome']) {
+                // Settled meanwhile by another request (the poll): connected
+                // when the pending credentials are now the connection's.
+                return (string) WP2AI_Storage::get('connector_id') === (string) $response['connector_id'];
+            }
+            if ($attempt < self::ACK_ATTEMPTS_IN_REQUEST) {
+                sleep($attempt);
+            }
+        }
+
+        $this->set_notice('warning', __('wp2ai has not confirmed the connection yet. It is retried automatically for a few minutes: reload this page to see the result.', 'mcp-connector-for-wp2ai'));
+        return false;
     }
 
     /**
@@ -450,6 +572,8 @@ class WP2AI_Admin
         if (! current_user_can('manage_options')) {
             return;
         }
+
+        $this->render_pending_pairing_state();
 
         $options = WP2AI_Storage::get_all();
         $is_connected = ! empty($options['connector_id']);
@@ -620,6 +744,29 @@ class WP2AI_Admin
      * @return void
      */
     /**
+     * While a pairing exchange waits for its acknowledgement, sends it once
+     * more and tells the admin where it stands: connected, still being
+     * confirmed, or refused.
+     *
+     * @return void
+     */
+    public function render_pending_pairing_state()
+    {
+        if (false === get_option(WP2AI_Storage::PENDING_PAIRING_OPTION)) {
+            return;
+        }
+        // One more acknowledgement, the admin has just come back to the page.
+        $result = $this->api->settle_pending_pairing();
+        if ('connected' === $result['outcome']) {
+            echo '<div class="notice notice-success"><p>' . esc_html__('Your site is now connected to wp2ai.', 'mcp-connector-for-wp2ai') . '</p></div>';
+        } elseif ('pending' === $result['outcome']) {
+            echo '<div class="notice notice-warning"><p>' . esc_html__('wp2ai has not confirmed the connection yet. It is retried automatically for a few minutes: reload this page to see the result.', 'mcp-connector-for-wp2ai') . '</p></div>';
+        } elseif ('failed' === $result['outcome']) {
+            echo '<div class="notice notice-error"><p>' . wp_kses($this->pairing_error_message($result['error']), array('a' => array('href' => array(), 'target' => array(), 'rel' => array()))) . '</p></div>';
+        }
+    }
+
+    /**
      * Tells the admin where the end of the connection stands on the wp2ai side,
      * while it is not confirmed: being finalized, or given up.
      *
@@ -763,13 +910,13 @@ class WP2AI_Admin
      * Hex-encoded because the value has to survive a URL round trip through a
      * third party untouched.
      *
-     * Stored in a transient keyed by the current user so two admins can be mid-
+     * Stored in an option keyed by the current user so two admins can be mid-
      * pairing at the same time without overwriting each other. The same admin
      * starting twice does overwrite their own slot — the older attempt is then
      * refused on return, which is the intended read of "one pending pairing per
-     * admin". A transient can also be lost early on a site with an external
-     * object cache that evicts it; the callback is then refused and the admin
-     * simply clicks Connect again.
+     * admin". An option rather than a transient: an external object cache can
+     * evict a transient early, and the callback was then refused on every
+     * attempt. The expiry is kept with the token and checked on return.
      *
      * @return string Token to embed in the return URL.
      */
@@ -777,10 +924,10 @@ class WP2AI_Admin
     {
         $token = bin2hex(random_bytes(32));
 
-        set_transient(
-            self::PAIRING_TOKEN_TRANSIENT_PREFIX . get_current_user_id(),
-            $token,
-            self::PAIRING_TOKEN_TTL
+        update_option(
+            self::PAIRING_TOKEN_OPTION_PREFIX . get_current_user_id(),
+            array('token' => $token, 'expires_at' => time() + self::PAIRING_TOKEN_TTL),
+            false
         );
 
         return $token;
@@ -798,24 +945,34 @@ class WP2AI_Admin
      * hash_equals() rather than ===: the comparison runs on a value supplied by
      * the request, so it is done in constant time. The empty checks are not
      * cosmetic — hash_equals('', '') is true, so a missing token facing an
-     * expired, already-consumed or evicted transient would otherwise validate.
+     * expired, already-consumed or lost one would otherwise validate.
      *
      * @param string $provided Token read from the incoming request.
      *
-     * @return bool True when the token matches a token this site issued.
+     * @return true|string True when the token matches a live token this site
+     *                     issued; otherwise why not, without any secret:
+     *                     token_absent_from_request, token_missing (none
+     *                     stored), token_expired or token_mismatch.
      */
     private function consume_pairing_token($provided)
     {
-        $transient_key = self::PAIRING_TOKEN_TRANSIENT_PREFIX . get_current_user_id();
-        $expected      = (string) get_transient($transient_key);
+        $option = self::PAIRING_TOKEN_OPTION_PREFIX . get_current_user_id();
+        $stored = get_option($option);
 
-        delete_transient($transient_key);
+        delete_option($option);
 
-        if ('' === $provided || '' === $expected) {
-            return false;
+        if ('' === $provided) {
+            return 'token_absent_from_request';
+        }
+        $expected = is_array($stored) && isset($stored['token']) ? (string) $stored['token'] : '';
+        if ('' === $expected) {
+            return 'token_missing';
+        }
+        if (! isset($stored['expires_at']) || time() > (int) $stored['expires_at']) {
+            return 'token_expired';
         }
 
-        return hash_equals($expected, $provided);
+        return hash_equals($expected, $provided) ? true : 'token_mismatch';
     }
 
     /**
@@ -901,6 +1058,7 @@ class WP2AI_Admin
                 'curl_errno'     => null,
                 'http_status'    => null,
                 'api_error_code' => null,
+                'reason'         => null,
             ),
             $failure,
             array(
@@ -910,7 +1068,7 @@ class WP2AI_Admin
             )
         );
 
-        set_transient(self::PAIRING_FAILURE_TRANSIENT_PREFIX . get_current_user_id(), $report, self::PAIRING_FAILURE_TTL);
+        update_option(self::PAIRING_FAILURE_OPTION_PREFIX . get_current_user_id(), array('report' => $report, 'expires_at' => time() + self::PAIRING_FAILURE_TTL), false);
     }
 
     /**
@@ -927,14 +1085,19 @@ class WP2AI_Admin
      */
     private function enqueue_pairing_failure_report()
     {
-        $key    = self::PAIRING_FAILURE_TRANSIENT_PREFIX . get_current_user_id();
-        $report = get_transient($key);
+        $key  = self::PAIRING_FAILURE_OPTION_PREFIX . get_current_user_id();
+        $kept = get_option($key);
 
-        if (! is_array($report)) {
+        if (false === $kept) {
             return;
         }
 
-        delete_transient($key);
+        delete_option($key);
+
+        if (! is_array($kept) || ! isset($kept['report']) || ! is_array($kept['report']) || time() > (int) ($kept['expires_at'] ?? 0)) {
+            return;
+        }
+        $report = $kept['report'];
 
         // No API base URL: there is nowhere to report to.
         if (! $this->api->is_configured()) {
