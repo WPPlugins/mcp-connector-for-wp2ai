@@ -59,6 +59,14 @@ class WP2AI_Plugin
     private function __construct()
     {
         add_action('plugins_loaded', array($this, 'init'));
+
+        // The connector's own read of one of its pages, carrying a read pass,
+        // goes through a covered maintenance or coming-soon page: set before
+        // any of them decides (on wp, template_redirect or template_include at
+        // the earliest). A no-op on every other request.
+        require_once WP2AI_CONNECTOR_PATH . 'includes/class-wp2ai-maintenance.php';
+        require_once WP2AI_CONNECTOR_PATH . 'includes/class-wp2ai-read-pass.php';
+        add_action('plugins_loaded', array('WP2AI_Read_Pass', 'honor_request'), 0);
     }
 
     /**

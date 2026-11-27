@@ -4,7 +4,7 @@ Tags: ai, mcp, content, woocommerce, seo
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.6.143
+Stable tag: 0.6.144
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -85,6 +85,11 @@ The connection credentials and plugin settings are removed from your site. Data 
 2. Once connected, with the plugin page confirming the link.
 
 == Changelog ==
+
+= 0.6.144 =
+* New: pages of a site in maintenance or coming-soon mode are analyzed too
+* Fixed: post-sync processing now completes correctly
+* Fixed: deactivating or uninstalling the plugin now removes all its scheduled tasks
 
 = 0.6.143 =
 * New: WooCommerce compatibility

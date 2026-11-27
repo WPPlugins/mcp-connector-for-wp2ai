@@ -1723,15 +1723,14 @@ class WP2AI_Core
     /**
      * Clears the cron schedule on plugin deactivation.
      *
+     * Every occurrence of the polling event goes, not only the next one: two
+     * requests that both find it missing can each schedule one.
+     *
      * @return void
      */
     public static function unschedule_cron()
     {
-        $timestamp = wp_next_scheduled(self::CRON_HOOK);
-
-        if ($timestamp) {
-            wp_unschedule_event($timestamp, self::CRON_HOOK);
-        }
+        wp_unschedule_hook(self::CRON_HOOK);
     }
 
     /**

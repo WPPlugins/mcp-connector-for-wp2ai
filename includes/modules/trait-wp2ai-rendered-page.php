@@ -48,46 +48,74 @@ trait WP2AI_Rendered_Page_Module
         // The site's cache itself is never purged: other visitors keep it.
         $url = add_query_arg( 'wp2ai_fresh', wp_generate_uuid4(), $url );
 
+        // A maintenance or coming-soon page the site shows to visitors
+        // (WP2AI_Maintenance). One the connector does not cover cannot be
+        // lifted: the page is not read, and wp2ai is told which one it is.
+        $solutions = WP2AI_Maintenance::active();
+        $uncovered = array_values( array_filter( $solutions, function ( $s ) { return ! $s['covered']; } ) );
+        if ( ! empty( $uncovered ) ) {
+            return $this->page_read_failed( 'maintenance', null, sprintf( '%s active: not lifted by the connector', implode( ', ', array_column( $uncovered, 'id' ) ) ), $page_url,
+                $this->maintenance_facts( $solutions, 'none', array() ) );
+        }
+
+        $headers = array(
+            'Cache-Control' => 'no-cache, no-store, max-age=0',
+            'Pragma'        => 'no-cache',
+        );
+        // A covered one is lifted for this read alone, by a read pass
+        // (WP2AI_Read_Pass): single-use, bound to this address, valid for
+        // this read's time. Never logged, never sent to wp2ai.
+        $pass = empty( $solutions ) ? null : WP2AI_Read_Pass::issue( $url, $timeout );
+        if ( null !== $pass ) {
+            $headers[ WP2AI_Read_Pass::HEADER ] = $pass['token'];
+        }
+
         $response = wp_remote_get( $url, array(
             'timeout'    => max( 1, (int) $timeout ),
             'user-agent' => 'wp2ai-scraper/1.0 (+https://app.wp2ai.io)',
-            'headers'    => array(
-                'Cache-Control' => 'no-cache, no-store, max-age=0',
-                'Pragma'        => 'no-cache',
-            ),
+            'headers'    => $headers,
         ) );
+        unset( $headers[ WP2AI_Read_Pass::HEADER ] );
+
+        $seen  = null !== $pass ? WP2AI_Read_Pass::settle( $pass ) : array( 'honored' => false, 'consulted' => array() );
+        $facts = empty( $solutions ) ? null : $this->maintenance_facts(
+            $solutions,
+            null === $pass ? 'unavailable' : ( $seen['honored'] ? 'honored' : 'not_received' ),
+            $seen['consulted']
+        );
 
         if ( is_wp_error( $response ) ) {
             $message = (string) $response->get_error_message();
             // cURL error 28 / "Operation timed out": the site did not answer in time.
             $cause = preg_match( '/timed out|cURL error 28\b/i', $message ) ? 'timeout' : 'transport';
-            return $this->page_read_failed( $cause, null, $response->get_error_code() . ': ' . $message, $page_url );
+            return $this->page_read_failed( $cause, null, $response->get_error_code() . ': ' . $message, $page_url, $facts );
         }
 
         $status = (int) wp_remote_retrieve_response_code( $response );
         $html   = (string) wp_remote_retrieve_body( $response );
 
-        if ( $status < 200 || $status >= 300 ) {
-            // WordPress core's own maintenance mode, and Elementor's, answer
-            // 503 with a Retry-After header.
-            $maintenance = 503 === $status && (
-                '' !== (string) wp_remote_retrieve_header( $response, 'retry-after' )
-                || false !== stripos( $html, 'Briefly unavailable for scheduled maintenance' )
-            );
-            return $maintenance
-                ? $this->page_read_failed( 'maintenance', $status, 'maintenance page served (HTTP 503 with Retry-After)', $page_url )
-                : $this->page_read_failed( 'http_' . $status, $status, 'HTTP ' . $status, $page_url );
+        // A maintenance or coming-soon page answers in place of the post
+        // (with a 503, or a 200): reading it would record that page's title
+        // and description as the post's.
+        $served = WP2AI_Maintenance::served_by( $status, $html, (string) wp_remote_retrieve_header( $response, 'retry-after' ) );
+        if ( null !== $served ) {
+            return $this->page_read_failed( 'maintenance', $status, sprintf( 'maintenance or coming-soon page served (%s, HTTP %d)', $served, $status ), $page_url,
+                null !== $facts ? $facts : $this->maintenance_facts( array( array( 'id' => $served, 'mode' => null, 'covered' => false ) ), 'none', array() ) );
         }
 
-        // A coming-soon page answers 200 in place of the post: reading it would
-        // record that page's title and description as the post's. Elementor
-        // marks its maintenance and coming-soon page with this body class.
-        if ( preg_match( '/<body\b[^>]*\bclass=["\'][^"\']*\belementor-maintenance-mode\b/i', $html ) ) {
-            return $this->page_read_failed( 'maintenance', $status, 'Elementor maintenance or coming-soon page served (HTTP ' . $status . ')', $page_url );
+        // A covered solution is active but the pass never reached WordPress
+        // (a page or host cache answered, a proxy dropped the header): what
+        // came back cannot be taken for the post.
+        if ( null !== $facts && ! $seen['honored'] ) {
+            return $this->page_read_failed( 'maintenance', $status, sprintf( '%s active: the read pass did not reach WordPress (%s)', implode( ', ', array_column( $solutions, 'id' ) ), $facts['pass'] ), $page_url, $facts );
+        }
+
+        if ( $status < 200 || $status >= 300 ) {
+            return $this->page_read_failed( 'http_' . $status, $status, 'HTTP ' . $status, $page_url, $facts );
         }
 
         if ( '' === $html ) {
-            return $this->page_read_failed( 'empty_body', $status, 'HTTP ' . $status . ' with an empty body', $page_url );
+            return $this->page_read_failed( 'empty_body', $status, 'HTTP ' . $status . ' with an empty body', $page_url, $facts );
         }
 
         // Extract <title>
@@ -121,6 +149,12 @@ trait WP2AI_Rendered_Page_Module
         // facts read from this same HTML, null when they cannot be read with
         // certainty. Never a reason for the read above to fail.
         $signals = $this->rendered_page_signals( $html, $page_url, (int) $wp_post_id );
+
+        // Read while a maintenance or coming-soon page is active: which one,
+        // and whether this read lifted it. Absent on a site without one.
+        if ( null !== $facts ) {
+            $signals['page_read'] = array( 'maintenance' => $facts );
+        }
 
         return array_merge( array(
             'wp_post_id'               => (int) $wp_post_id,
@@ -167,9 +201,11 @@ trait WP2AI_Rendered_Page_Module
      * @param int|null $http_status Status of the answer, when there was one.
      * @param string   $detail      What happened, for the log.
      * @param string   $url         Permalink read, without the cache-busting parameter.
+     * @param array|null $maintenance maintenance_facts(), when a maintenance or
+     *                                coming-soon page was active or served.
      * @return null
      */
-    private function page_read_failed( $cause, $http_status, $detail, $url )
+    private function page_read_failed( $cause, $http_status, $detail, $url, $maintenance = null )
     {
         $this->page_read_failure = array(
             'cause'       => (string) $cause,
@@ -177,7 +213,34 @@ trait WP2AI_Rendered_Page_Module
             'detail'      => substr( (string) $detail, 0, 500 ),
             'url'         => (string) $url,
         );
+        if ( null !== $maintenance ) {
+            $this->page_read_failure['maintenance'] = $maintenance;
+        }
         return null;
+    }
+
+    /**
+     * What wp2ai is told of a maintenance or coming-soon page met by a read:
+     * facts only, wp2ai decides what they mean.
+     *
+     * @param array[]  $solutions Active solutions (WP2AI_Maintenance::active()),
+     *                            each { id, mode, covered }.
+     * @param string   $pass      none (no pass: no covered solution), unavailable
+     *                            (none could be issued), honored (it reached
+     *                            WordPress and let the request through),
+     *                            not_received (it never reached WordPress).
+     * @param string[] $lifted    Solutions that asked and were answered to let
+     *                            the read through.
+     * @return array { solutions, pass, lifted, bypassed }
+     */
+    private function maintenance_facts( array $solutions, $pass, array $lifted )
+    {
+        return array(
+            'solutions' => array_values( $solutions ),
+            'pass'      => (string) $pass,
+            'lifted'    => array_values( $lifted ),
+            'bypassed'  => ! empty( $lifted ),
+        );
     }
 
     /**

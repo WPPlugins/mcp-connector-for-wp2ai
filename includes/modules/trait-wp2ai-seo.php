@@ -731,11 +731,16 @@ trait WP2AI_Seo_Module
      * read again after its own backoff (note_page_read_failure()), while the
      * other pages go on.
      *
-     * Called automatically by poll_and_execute_events() on every cron tick.
+     * Called automatically by poll_and_execute_events() on every cron tick,
+     * and by WordPress as the callback of the wp2ai_scrape_seo_immediate cron
+     * event a full sync schedules when it ends. Public for that reason: the
+     * hook is registered on WP2AI_Core, whose __call() can only forward to an
+     * engine method callable from its scope; a private one fails there with
+     * "Call to undefined method".
      *
      * @return void
      */
-    private function scrape_seo_batch()
+    public function scrape_seo_batch()
     {
         // Its option reads and writes run option filters any plugin can hook:
         // a throw ends this tick's scrape, logged; the queue is read again on

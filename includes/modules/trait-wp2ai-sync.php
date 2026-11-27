@@ -2778,11 +2778,11 @@ trait WP2AI_Sync_Module
                 'scraped'   => false,
                 'code'      => 'scrape_failed',
                 'reason'    => 'scrape_failed',
-                'page_read' => array(
+                'page_read' => array_merge(array(
                     'cause'       => $failure['cause'],
                     'http_status' => $failure['http_status'],
                     'detail'      => $failure['detail'],
-                ),
+                ), isset($failure['maintenance']) ? array('maintenance' => $failure['maintenance']) : array()),
             ), 200);
         }
         if (!$is_draft) {
@@ -2831,7 +2831,9 @@ trait WP2AI_Sync_Module
             ), 200);
         }
 
-        return new WP_REST_Response(array(
+        // page_read on a read made while a maintenance or coming-soon page was
+        // active: { maintenance } only, no cause (the page was read).
+        return new WP_REST_Response(array_merge(array(
             'synced'          => true,
             'scraped'         => true,
             'wp_post_id'      => $post_id,
@@ -2839,6 +2841,6 @@ trait WP2AI_Sync_Module
             'seo_description' => $seo_data['seo_description'],
             'canonical'       => isset($seo_data['canonical']) ? $seo_data['canonical'] : null,
             'robots'          => isset($seo_data['robots']) ? $seo_data['robots'] : null,
-        ), 200);
+        ), isset($seo_data['page_read']) ? array('page_read' => $seo_data['page_read']) : array()), 200);
     }
 }

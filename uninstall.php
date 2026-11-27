@@ -103,6 +103,18 @@ foreach ((array) $wp2ai_pairing_options as $wp2ai_option) {
     delete_option($wp2ai_option);
 }
 
+// Read passes no request presented (WP2AI_Read_Pass), and what a request let
+// through saw, kept as a transient.
+// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall: names of wp2ai's own options, by prefix.
+$wp2ai_read_passes = $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like('wp2ai_read_pass_') . '%', $wpdb->esc_like('_transient_wp2ai_read_seen_') . '%'));
+foreach ((array) $wp2ai_read_passes as $wp2ai_option) {
+    if (0 === strpos($wp2ai_option, '_transient_')) {
+        delete_transient(substr($wp2ai_option, strlen('_transient_')));
+    } else {
+        delete_option($wp2ai_option);
+    }
+}
+
 // The product backups, kept on each product under _wp2ai_pbk_<id> and listed
 // by _wp2ai_pbk_index.
 $wp2ai_backed_up = get_posts(array(
@@ -131,3 +143,8 @@ wp_clear_scheduled_hook('wp2ai_sync_walk_step');
 wp_clear_scheduled_hook('wp2ai_scrape_seo_immediate');
 wp_clear_scheduled_hook('wp2ai_flush_post_processing');
 wp_clear_scheduled_hook('wp2ai_flush_template_changes');
+
+// The polling event too, every occurrence of it: deactivation removes it, but
+// a duplicate scheduled by two concurrent requests, or an event left by a
+// version whose deactivation removed only the next one, would otherwise stay.
+wp_unschedule_hook('wp2ai_poll_events');
