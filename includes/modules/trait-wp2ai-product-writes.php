@@ -43,6 +43,9 @@ trait WP2AI_Product_Writes_Module
         if ('product' !== $post->post_type) {
             return $this->error_response('not_a_product', sprintf('Content %d is a %s, not a product: the product routes write WooCommerce products only. Nothing was changed.', (int) $post_id, $post->post_type), 422, array('details' => array('post_id' => (int) $post_id, 'post_type' => (string) $post->post_type)));
         }
+        // Duplicated metas left by 0.6.143 or 0.6.144 removed first: loading
+        // a product holding thousands of them exhausts PHP's memory.
+        WP2AI_Product_Meta_Repair::before_product_load((int) $post_id);
         try {
             $product = wc_get_product((int) $post_id);
         } catch (\Throwable $e) {
@@ -393,15 +396,19 @@ trait WP2AI_Product_Writes_Module
         }
         $confirm = ! empty($body['confirm_delete_variations']);
 
-        // Planned on a copy: $product keeps the values before, for before.
-        $plan = $this->plan_product_update(clone $product, $fields, $confirm);
-        if (is_wp_error($plan)) {
-            return $this->refusal_response($plan);
-        }
-
+        // Values before, read first: the plan then sets the fields on this
+        // same object. Never on a clone: cloning a WC_Data object duplicates
+        // it (WC_Data::__clone() clears the ids of its metas), and saving the
+        // clone would add every meta of the product a second time. Only the
+        // writable fields are read; any other one refuses the plan below.
         $before = array();
         foreach (array_keys($fields) as $field) {
-            $before[$field] = $this->product_field_value($product, $field);
+            $before[$field] = in_array($field, self::PRODUCT_WRITABLE_FIELDS, true) ? $this->product_field_value($product, $field) : null;
+        }
+
+        $plan = $this->plan_product_update($product, $fields, $confirm);
+        if (is_wp_error($plan)) {
+            return $this->refusal_response($plan);
         }
 
         $backup_id = $this->take_product_backup($product_id);

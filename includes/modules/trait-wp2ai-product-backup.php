@@ -145,6 +145,7 @@ trait WP2AI_Product_Backup_Module
         if ('product' !== $post->post_type) {
             return $this->error_response('not_a_product', sprintf('Content %d is a %s, not a product. Nothing was restored.', $product_id, $post->post_type), 422);
         }
+        WP2AI_Product_Meta_Repair::before_product_load($product_id);
         $backup = $this->get_product_backup($product_id, $backup_id);
         if (null === $backup || (int) $backup['product_id'] !== $product_id) {
             return $this->error_response('backup_not_found', sprintf('Backup %s of product %d does not exist (or is no longer kept). Nothing was restored.', $backup_id, $product_id), 404);

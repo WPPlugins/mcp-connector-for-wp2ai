@@ -81,6 +81,9 @@ delete_option('wp2ai_post_processing_abandons');
 delete_option('wp2ai_template_changes');
 delete_option('wp2ai_pending_revocation');
 delete_option('wp2ai_revocation_unconfirmed');
+// The state of the one-time repair of duplicated product metas.
+delete_option('wp2ai_product_meta_repair');
+delete_transient('wp2ai_product_meta_repair_lock');
 delete_transient('wp2ai_admin_notice');
 delete_transient('wp2ai_sync_cooldown');
 

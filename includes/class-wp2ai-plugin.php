@@ -67,6 +67,11 @@ class WP2AI_Plugin
         require_once WP2AI_CONNECTOR_PATH . 'includes/class-wp2ai-maintenance.php';
         require_once WP2AI_CONNECTOR_PATH . 'includes/class-wp2ai-read-pass.php';
         add_action('plugins_loaded', array('WP2AI_Read_Pass', 'honor_request'), 0);
+
+        // Products whose metas a write of 0.6.143 or 0.6.144 duplicated:
+        // cleaned on init, before anything loads them, until all are.
+        require_once WP2AI_CONNECTOR_PATH . 'includes/class-wp2ai-product-meta-repair.php';
+        add_action('init', array('WP2AI_Product_Meta_Repair', 'maybe_run'), 0);
     }
 
     /**
