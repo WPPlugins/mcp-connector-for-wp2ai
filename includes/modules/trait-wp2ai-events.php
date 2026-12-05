@@ -112,6 +112,10 @@ trait WP2AI_Events_Module
 
         $body = json_decode(wp_remote_retrieve_body($response), true);
 
+        // The landmark list wp2ai keeps for the page reads, when it sends one:
+        // taken before the events, so this poll's reads already use it.
+        $this->accept_rendered_landmarks($body);
+
         if (! is_array($body) || empty($body['events'])) {
             // No pending events — still process the SEO scrape queue.
             $this->scrape_seo_batch();

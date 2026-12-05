@@ -228,7 +228,7 @@ trait WP2AI_Sync_Module
             $unreadable = array_keys($unsent);
             $synced     = is_wp_error($result) ? array() : array_values(array_diff($found, $unreadable));
 
-            return new WP_REST_Response(array(
+            return new WP_REST_Response(array_merge(array(
                 'triggered'      => true,
                 'count'          => count($synced),
                 'error'          => is_wp_error($result) ? $result->get_error_message() : null,
@@ -238,7 +238,7 @@ trait WP2AI_Sync_Module
                 'unreadable_ids' => $unreadable,
                 // With each one's cause, for the sync_post event.
                 'unreadable'     => $this->unsent_posts_list($unsent),
-            ), 200);
+            ), $this->push_answer_fields($result)), 200);
         }
 
         $offset = isset($body['offset']) ? max(0, (int) $body['offset']) : 0;
@@ -253,6 +253,12 @@ trait WP2AI_Sync_Module
         }
 
         $walk = $this->open_site_walk_page($offset, $limit);
+
+        // A walk carries site_environment once: from its first page on, every
+        // site-scope request offers it until one that held it is confirmed.
+        // A page with nothing to push (every post unreadable) passes it on to
+        // the next page in the walk's record, the walk end report included.
+        $this->site_environment_due = !empty($walk['site_environment_pending']);
 
         // Fetch the requested page of posts ordered by ID for stable pagination.
         // A query that throws (a WP_Query filter) cannot be walked past: the
@@ -317,7 +323,7 @@ trait WP2AI_Sync_Module
 
         $error_data = is_wp_error($result) ? $result->get_error_data() : null;
 
-        return new WP_REST_Response(array(
+        $answer = array_merge(array(
             'triggered'       => true,
             // Posts read, left-out ones included: the walk paginates on it (a
             // short batch is the last one), and subtracts 'unreadable'.
@@ -330,7 +336,82 @@ trait WP2AI_Sync_Module
             // true when the wp2ai API refused the batch in a way worth retrying
             // later (transport error, 429, 5xx): see run_sync_walk_step().
             'error_transient' => is_array($error_data) && !empty($error_data['api_transient']),
-        ), 200);
+        ), $this->push_answer_fields($result));
+
+        $this->keep_late_loopback_answer($request, $answer);
+
+        return new WP_REST_Response($answer, 200);
+    }
+
+    /**
+     * Keeps the answer of a cron walk's page that outlasted the walk's wait
+     * (LOOPBACK_WAIT_HEADER), for the walk to collect at its next step
+     * (take_awaited_loopback_page()). A page answered in time, or a request
+     * that is not the walk's loopback, keeps nothing.
+     *
+     * @param WP_REST_Request $request The trigger-sync request.
+     * @param array           $answer  Its answer.
+     * @return void
+     */
+    private function keep_late_loopback_answer($request, array $answer)
+    {
+        $loopback_id = (string) $request->get_header(self::LOOPBACK_ID_HEADER);
+        $wait        = (int) $request->get_header(self::LOOPBACK_WAIT_HEADER);
+
+        if ($wait <= 0 || !wp_is_uuid($loopback_id, 4)) {
+            return;
+        }
+        if (microtime(true) - $this->push_request_start() < $wait - self::LOOPBACK_LATE_MARGIN) {
+            return;
+        }
+
+        // set_transient() runs filters any plugin can hook.
+        try {
+            set_transient(self::LOOPBACK_ANSWER_TRANSIENT_PREFIX . md5($loopback_id), $answer, HOUR_IN_SECONDS);
+        } catch (\Throwable $e) {
+            // The walk then gives the page up after SYNC_WALK_AWAIT_MAX, as
+            // when its loopback timed out before this change.
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the answer of a sync page that outlasted the walk\'s wait could not be kept — %s: %s in %s:%d.', get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+        }
+    }
+
+    /**
+     * The fields trigger-sync adds to its answer about the push, a contract
+     * for wp2ai-mcp (new fields only):
+     *
+     *   split_resends, split_min_piece_posts  whenever the push resent posts
+     *       in smaller pieces after a transport failure (push_split_chunk()),
+     *       success or failure alike: the upsert_wp_posts requests sent as
+     *       pieces, and the fewest posts of a piece that passed (null when
+     *       none did).
+     *   the facts of transport_failure_facts() (documented there)  when the
+     *       push failed in transport: those of the last request that failed.
+     *
+     * Nothing otherwise: the answer is then exactly what it was.
+     *
+     * @param true|WP_Error $result What push_posts() returned.
+     * @return array
+     */
+    private function push_answer_fields($result)
+    {
+        $fields = array();
+        if ($this->push_split['resends'] > 0) {
+            $fields['split_resends']         = (int) $this->push_split['resends'];
+            $fields['split_min_piece_posts'] = $this->push_split['min_piece_posts'];
+        }
+
+        if (!is_wp_error($result)) {
+            return $fields;
+        }
+        $data = $result->get_error_data();
+        if (!is_array($data) || !isset($data['api_status']) || 0 !== (int) $data['api_status'] || !array_key_exists('transport_code', $data)) {
+            return $fields;
+        }
+        foreach (array('transport_code', 'transport_errno', 'failed_chunk_bytes', 'failed_chunk_posts', 'failed_upload_bytes', 'failed_elapsed_ms', 'failed_started_ms', 'failed_timeout_s', 'failed_connect_ms', 'failed_tls_ms', 'http_transport', 'http_version', 'curl_version', 'proxy_constant', 'proxy_env', 'http_hook_plugins') as $key) {
+            $fields[$key] = array_key_exists($key, $data) ? $data[$key] : null;
+        }
+        return $fields;
     }
 
     /**
@@ -389,6 +470,9 @@ trait WP2AI_Sync_Module
                         // The endpoint's own permission_callback, verify_connector_secret().
                         'Authorization' => 'Bearer ' . hash('sha256', $connector_secret),
                         self::LOOPBACK_ID_HEADER => $loopback_id,
+                        // How long this walk waits: a page still running
+                        // past it keeps its answer (keep_late_loopback_answer()).
+                        self::LOOPBACK_WAIT_HEADER => (string) (int) $timeout,
                     ),
                     'body'      => wp_json_encode($body),
                 )
@@ -400,10 +484,16 @@ trait WP2AI_Sync_Module
         if (is_wp_error($response)) {
             // A timeout can still have been ended by a fatal on the other side.
             $fatal = $this->take_loopback_fatal($loopback_id);
+            // A plain timeout: the page may still be running, and keeps its
+            // answer for the walk (keep_late_loopback_answer()).
+            $data = null === $fatal && false !== stripos($response->get_error_message(), 'timed out')
+                ? array('loopback_timed_out' => true, 'loopback_id' => $loopback_id)
+                : '';
             return new WP_Error(
                 'loopback_failed',
                 'Loopback to trigger-sync failed: ' . $response->get_error_message()
-                    . (null !== $fatal ? '; ' . $this->format_loopback_fatal($fatal) : '')
+                    . (null !== $fatal ? '; ' . $this->format_loopback_fatal($fatal) : ''),
+                $data
             );
         }
 
@@ -439,6 +529,18 @@ trait WP2AI_Sync_Module
             );
         }
 
+        return $this->loopback_page_result($decoded);
+    }
+
+    /**
+     * Turns the decoded answer of a trigger-sync page, received or kept by a
+     * late page (take_awaited_loopback_page()), into the walk's result.
+     *
+     * @param array $decoded The page's answer.
+     * @return array|WP_Error The answer, or the error it reports.
+     */
+    private function loopback_page_result(array $decoded)
+    {
         if (!empty($decoded['error'])) {
             return new WP_Error('loopback_sync_error', (string) $decoded['error'], array(
                 'api_transient' => !empty($decoded['error_transient']),
@@ -512,12 +614,7 @@ trait WP2AI_Sync_Module
      */
     private function take_loopback_fatal($loopback_id)
     {
-        wp_cache_delete(self::LOOPBACK_FATAL_OPTION, 'options');
-        $notoptions = wp_cache_get('notoptions', 'options');
-        if (is_array($notoptions) && isset($notoptions[self::LOOPBACK_FATAL_OPTION])) {
-            unset($notoptions[self::LOOPBACK_FATAL_OPTION]);
-            wp_cache_set('notoptions', $notoptions, 'options');
-        }
+        $this->forget_cached_option(self::LOOPBACK_FATAL_OPTION);
 
         $stored = get_option(self::LOOPBACK_FATAL_OPTION);
 
@@ -528,6 +625,53 @@ trait WP2AI_Sync_Module
         delete_option(self::LOOPBACK_FATAL_OPTION);
 
         return $stored;
+    }
+
+    /**
+     * Drops this request's runtime cache of an option written by another PHP
+     * process — a 'notoptions' entry left by an earlier miss in the same cron
+     * run included — so the next read goes to the database.
+     *
+     * @param string $option Option name.
+     * @return void
+     */
+    private function forget_cached_option($option)
+    {
+        wp_cache_delete($option, 'options');
+        $notoptions = wp_cache_get('notoptions', 'options');
+        if (is_array($notoptions) && isset($notoptions[$option])) {
+            unset($notoptions[$option]);
+            wp_cache_set('notoptions', $notoptions, 'options');
+        }
+    }
+
+    /**
+     * Collects the answer of the page a walk is awaiting: one whose loopback
+     * timed out while the page kept running (keep_late_loopback_answer()).
+     *
+     * @param array $awaiting The walk's awaiting_page: loopback_id, offset, since.
+     * @return array|WP_Error|null The page's result as dispatch_loopback_sync()
+     *                             gives it; null while it has not answered.
+     */
+    private function take_awaited_loopback_page(array $awaiting)
+    {
+        $loopback_id = isset($awaiting['loopback_id']) ? (string) $awaiting['loopback_id'] : '';
+
+        $fatal = $this->take_loopback_fatal($loopback_id);
+        if (null !== $fatal) {
+            return new WP_Error('loopback_failed', 'Loopback to trigger-sync failed after the walk stopped waiting: ' . $this->format_loopback_fatal($fatal));
+        }
+
+        $name = self::LOOPBACK_ANSWER_TRANSIENT_PREFIX . md5($loopback_id);
+        $this->forget_cached_option('_transient_' . $name);
+        $this->forget_cached_option('_transient_timeout_' . $name);
+        $answer = get_transient($name);
+        if (!is_array($answer)) {
+            return null;
+        }
+        delete_transient($name);
+
+        return $this->loopback_page_result($answer);
     }
 
     /**
@@ -800,24 +944,82 @@ trait WP2AI_Sync_Module
                 return;
             }
 
-            // Read the clock, every time. Whole seconds, rounded down, so the
-            // arithmetic below can never hand out a fraction of a second more than
-            // the budget actually has left.
-            $left = (int) floor($deadline - microtime(true));
+            if (!empty($state['awaiting_page']) && is_array($state['awaiting_page'])) {
+                // The page at this position outlasted the loopback's wait (see
+                // below): its answer, once it gave one, stands for the batch,
+                // which is never dispatched a second time. Serving it again
+                // would walk the same page twice.
+                $awaiting = $state['awaiting_page'];
+                $page     = $this->take_awaited_loopback_page($awaiting);
+                if (null === $page) {
+                    $since = isset($awaiting['since']) ? (int) $awaiting['since'] : 0;
+                    if (time() < $since + self::SYNC_WALK_AWAIT_MAX) {
+                        $state['updated_at'] = time();
+                        update_option(self::SYNC_WALK_OPTION, $state, false);
+                        wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
+                        wp_schedule_single_event(time() + self::SYNC_WALK_AWAIT_RECHECK, self::SYNC_WALK_STEP_HOOK);
+                        return;
+                    }
+                    $page = new WP_Error(
+                        'loopback_failed',
+                        sprintf(
+                            'Loopback to trigger-sync gave no answer within %ds: %s',
+                            self::SYNC_WALK_AWAIT_MAX,
+                            isset($state['last_error']) ? (string) $state['last_error'] : ''
+                        )
+                    );
+                }
+                unset($state['awaiting_page']);
+            } else {
+                // Read the clock, every time. Whole seconds, rounded down, so the
+                // arithmetic below can never hand out a fraction of a second more than
+                // the budget actually has left.
+                $left = (int) floor($deadline - microtime(true));
 
-            if ($left < self::SYNC_WALK_MIN_BATCH_BUDGET) {
-                // Not enough budget left to start another batch and still be certain
-                // of returning before the deadline. Save the position and let a step
-                // take over — mid-site is a perfectly good place to stop.
-                $this->hand_off_sync_walk($state);
-                return;
+                if ($left < self::SYNC_WALK_MIN_BATCH_BUDGET) {
+                    // Not enough budget left to start another batch and still be certain
+                    // of returning before the deadline. Save the position and let a step
+                    // take over — mid-site is a perfectly good place to stop.
+                    $this->hand_off_sync_walk($state);
+                    return;
+                }
+
+                $dispatched_at = time();
+                $page          = $this->dispatch_loopback_sync(
+                    array('offset' => (int) $state['offset'], 'limit' => self::SYNC_WALK_BATCH),
+                    $connector_secret,
+                    min(self::SYNC_WALK_TIMEOUT, $left)
+                );
+
+                $timed_out = is_wp_error($page) ? $page->get_error_data() : null;
+                if (is_array($timed_out) && !empty($timed_out['loopback_timed_out'])) {
+                    // The page outlasted this execution's wait, and may still
+                    // be pushing: a host whose pushes are split
+                    // (push_split_chunk()) takes up to PUSH_SPLIT_DEADLINE
+                    // seconds. A late page keeps its answer
+                    // (keep_late_loopback_answer()), collected by a step once
+                    // the page is due, then every SYNC_WALK_AWAIT_RECHECK
+                    // seconds until SYNC_WALK_AWAIT_MAX.
+                    $state['awaiting_page'] = array(
+                        'loopback_id' => (string) $timed_out['loopback_id'],
+                        'offset'      => (int) $state['offset'],
+                        'since'       => $dispatched_at,
+                    );
+                    $state['last_error']    = $page->get_error_message();
+                    $state['updated_at']    = time();
+                    update_option(self::SYNC_WALK_OPTION, $state, false);
+                    wp_clear_scheduled_hook(self::SYNC_WALK_STEP_HOOK);
+                    wp_schedule_single_event(max(time() + self::SYNC_WALK_AWAIT_RECHECK, $dispatched_at + self::PUSH_SPLIT_DEADLINE + 5), self::SYNC_WALK_STEP_HOOK);
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf(
+                        'wp2ai: full sync batch at offset %d outlasted the walk\'s wait — %s. Its answer is awaited, up to %ds.',
+                        (int) $state['offset'],
+                        $page->get_error_message(),
+                        self::SYNC_WALK_AWAIT_MAX
+                    ));
+                    return;
+                }
             }
-
-            $page = $this->dispatch_loopback_sync(
-                array('offset' => (int) $state['offset'], 'limit' => self::SYNC_WALK_BATCH),
-                $connector_secret,
-                min(self::SYNC_WALK_TIMEOUT, $left)
-            );
 
             $error_data = is_wp_error($page) ? $page->get_error_data() : null;
 
@@ -1196,6 +1398,8 @@ trait WP2AI_Sync_Module
                 'contiguous'   => true,
                 'started_at'   => time(),
                 'connector_id' => $connector_id,
+                // Not sent yet this walk (handle_trigger_sync()).
+                'site_environment_pending' => true,
             );
         }
 
@@ -1222,6 +1426,10 @@ trait WP2AI_Sync_Module
             && time() - (int) $walk['started_at'] <= self::SYNC_WALK_MAX_AGE;
 
         $walk['contiguous'] = $follows_on;
+        // site_environment still owed belongs to this connection's walk only.
+        if (isset($walk['connector_id']) && (string) $walk['connector_id'] !== $connector_id) {
+            unset($walk['site_environment_pending']);
+        }
 
         return $walk;
     }
@@ -1247,6 +1455,9 @@ trait WP2AI_Sync_Module
      */
     private function close_site_walk_page(array $walk, $offset, $limit, $count, $unsent = 0)
     {
+        // Still owed when no request of the page carrying it was confirmed.
+        $walk['site_environment_pending'] = $this->site_environment_due;
+
         if (null !== $count && $count < $limit) {
             delete_option(self::SITE_WALK_REPORT_OPTION);
             return;
@@ -1740,17 +1951,42 @@ trait WP2AI_Sync_Module
      *                                    own when that chunk has nothing to send.
      *                                    Null everywhere else: a single-post save
      *                                    never sends it.
-     * @return true|WP_Error             true on success, WP_Error on failure.
+     * @param int|null  $split_budget     Scope 'post' only: seconds from now the
+     *                                    transport split (push_split_chunk()) may
+     *                                    take, a single post that fails not stopping
+     *                                    the others. Null: no split. A site-scope
+     *                                    push always splits, by PUSH_SPLIT_DEADLINE
+     *                                    from the request's start, and stops at the
+     *                                    first post that fails alone.
+     * @return true|WP_Error             true on success, WP_Error on failure. Which
+     *                                    posts were confirmed or failed is in
+     *                                    push_sent_ids / push_failed_ids.
      */
-    private function push_posts($posts, $connector_id, $connector_secret, $sync_scope, $timeout = null, $enqueue_seo_scrape = true, $walk_end = null)
+    private function push_posts($posts, $connector_id, $connector_secret, $sync_scope, $timeout = null, $enqueue_seo_scrape = true, $walk_end = null, $split_budget = null)
     {
-        $this->unsent_posts = array();
+        $this->unsent_posts       = array();
+        $this->push_split         = array('resends' => 0, 'min_piece_posts' => null);
+        $this->push_split_tier    = null;
+        $this->push_split_failure = null;
+        $this->push_sent_ids      = array();
+        $this->push_failed_ids    = array();
+        if ('site' === $sync_scope) {
+            $this->push_split_deadline       = $this->push_request_start() + self::PUSH_SPLIT_DEADLINE;
+            $this->push_split_stop_on_single = true;
+        } elseif (null !== $split_budget) {
+            $this->push_split_deadline       = microtime(true) + (int) $split_budget;
+            $this->push_split_stop_on_single = false;
+        } else {
+            $this->push_split_deadline       = null;
+            $this->push_split_stop_on_single = true;
+        }
 
         if (empty($posts) && null === $walk_end) {
             return true;
         }
 
-        $secret_hash = hash('sha256', $connector_secret);
+        $secret_hash   = hash('sha256', $connector_secret);
+        $chunk_failure = null;
 
         // Send posts in chunks of 25 (WP Cron path) or 15 (Flutter trigger path)
         $chunks     = array_chunk($posts, 25);
@@ -1984,6 +2220,11 @@ trait WP2AI_Sync_Module
 
             // The default categories, against which category_not_set reads
             // a post's (and a product's) categories.
+            // What the site runs, on the first request of a full sync.
+            if ('site' === $sync_scope) {
+                $body = $this->with_site_environment($body);
+            }
+
             $default_category = $this->default_category_facts();
             if (!empty($default_category)) {
                 $body['default_category'] = $default_category;
@@ -2004,88 +2245,29 @@ trait WP2AI_Sync_Module
                 $walk_end              = null;
             }
 
-            // The HTTP API runs filters of its own (pre_http_request,
-            // http_request_args...): a throw there is a transport failure,
-            // retried as one, never an exception out of the sync.
-            try {
-                $response = wp_remote_post(
-                    trailingslashit(WP2AI_API_BASE_URL) . 'upsert_wp_posts',
-                    array(
-                        // Blocking push: waits for Supabase confirmation.
-                        // Timeout defaults to 25s — sufficient for 15-post batches on shared hosting.
-                        'timeout'  => null === $timeout ? 25 : (int) $timeout,
-                        'blocking' => true,
-                        'headers'  => array('Content-Type' => 'application/json'),
-                        'body'     => wp_json_encode($body),
-                    )
-                );
-            } catch (\Throwable $e) {
-                $response = new WP_Error('http_request_failed', sprintf('The HTTP request to upsert_wp_posts threw %s: %s', get_class($e), $e->getMessage()));
-            }
+            // Timeout defaults to 25s — sufficient for 25-post batches on shared hosting.
+            $request_timeout = null === $timeout ? 25 : (int) $timeout;
 
-            // api_status / api_transient in the error data let a caller that can
-            // wait — the sync walk — retry a refusal worth retrying.
-            if (is_wp_error($response)) {
-                return new WP_Error($response->get_error_code(), $response->get_error_message(), array(
-                    'api_status'    => 0,
-                    'api_transient' => true,
-                ));
-            }
-
-            $status = (int) wp_remote_retrieve_response_code($response);
-            if ($status < 200 || $status >= 300) {
-                $failure = $this->api_response_failure($response);
-                $msg     = '' !== $failure['message'] ? $failure['message'] : 'upsert_wp_posts API error';
-                return new WP_Error('supabase_upsert_error', $msg, array(
-                    'api_status'    => $status,
-                    'api_transient' => $failure['transient'],
-                ));
-            }
-
-            $response_body = json_decode(wp_remote_retrieve_body($response), true);
-
-            // The server answers seo_warnings: {stored, rejected, dropped} when
-            // seo_read_warnings was sent. Anything not stored is lost for the app,
-            // so it is at least kept in the local log.
-            if (!empty($seo_read_warnings) && isset($response_body['data']['seo_warnings']) && is_array($response_body['data']['seo_warnings'])) {
-                $seo_warnings_result = $response_body['data']['seo_warnings'];
-                $rejected            = isset($seo_warnings_result['rejected']) ? (int) $seo_warnings_result['rejected'] : 0;
-                $dropped             = isset($seo_warnings_result['dropped']) ? (int) $seo_warnings_result['dropped'] : 0;
-                if ($rejected > 0 || $dropped > 0) {
-                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-                    error_log(sprintf(
-                        'wp2ai: upsert_wp_posts kept %d of %d SEO read warnings (rejected %d, dropped %d).',
-                        isset($seo_warnings_result['stored']) ? (int) $seo_warnings_result['stored'] : 0,
-                        count($seo_read_warnings),
-                        $rejected,
-                        $dropped
-                    ));
+            if (null === $this->push_split_deadline) {
+                $result = $this->send_upsert_piece($body, wp_json_encode($body), $request_timeout, $enqueue_seo_scrape);
+            } else {
+                // A chunk after the first does not outlast the deadline the
+                // caller is waiting on (a fast push is not affected: it only
+                // binds once the request is near its deadline).
+                if ($chunk_index > 0) {
+                    $left            = (int) floor($this->push_split_deadline - microtime(true));
+                    $request_timeout = max(self::PUSH_SPLIT_MIN_BUDGET, min($request_timeout, $left));
                 }
+                $result = $this->push_split_chunk($body, $request_timeout, $enqueue_seo_scrape);
             }
-
-            // Enqueue only posts that actually need SEO scraping (seo_scraped = false).
-            // The EF returns seo_post_ids — the wp_post_ids it reset to false.
-            // This avoids sweeping all 108 posts into the queue when only 3 changed.
-            //
-            // Skipped when the caller scrapes what it just pushed, in this same
-            // execution. The EF's answer is not wrong there — seo_scraped really is
-            // false at this instant, because the scrape has not run yet — it is
-            // simply about to stop being true, so acting on it only buys the next
-            // cron tick a wasted round trip. See handle_sync_and_scrape().
-            if ($enqueue_seo_scrape) {
-                $seo_post_ids  = isset($response_body['data']['seo_post_ids'])
-                    ? array_map('intval', (array) $response_body['data']['seo_post_ids'])
-                    : array();
-                if (!empty($seo_post_ids)) {
-                    // The push is confirmed: a queue that cannot be written
-                    // leaves these posts to the next template or sync change.
-                    try {
-                        $this->enqueue_seo_scrape($seo_post_ids);
-                    } catch (\Throwable $e) {
-                        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
-                        error_log(sprintf('wp2ai: SEO scrape queue not updated for %d posts after a confirmed sync — %s: %s in %s:%d.', count($seo_post_ids), get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
-                    }
+            if (is_wp_error($result)) {
+                // Independent posts (the retry queue): the next chunk
+                // is still sent; the call answers the failure at its end.
+                if (!$this->push_split_stop_on_single && null !== $this->push_split_deadline) {
+                    $chunk_failure = $result;
+                    continue;
                 }
+                return $result;
             }
         }
 
@@ -2097,7 +2279,723 @@ trait WP2AI_Sync_Module
             $this->push_sync_walk_end($connector_id, $secret_hash, $walk_end);
         }
 
+        return null !== $chunk_failure ? $chunk_failure : true;
+    }
+
+    /**
+     * Sends the seo_only push of a cron SEO pass (run_seo_scrape_batch()) with
+     * the transport split of push_posts(): one request as before, and only
+     * when it fails in transport (no HTTP answer), its pages again in pieces
+     * of PUSH_SPLIT_TIERS, resent as raw UTF-8, within
+     * SEO_SCRAPE_PUSH_BUDGET seconds from now. Pages are independent: a page
+     * that fails alone does not stop the others. An HTTP refusal is never
+     * split. Which pages wp2ai confirmed is in push_sent_ids.
+     *
+     * @param array $body    {connector_id, connector_secret_hash, seo_only, seo_data}.
+     * @param int   $timeout HTTP timeout of the first request.
+     * @return true|WP_Error The transport failure carries transport_failure_facts().
+     */
+    private function push_seo_data(array $body, $timeout)
+    {
+        $this->push_split                = array('resends' => 0, 'min_piece_posts' => null);
+        $this->push_split_tier           = null;
+        $this->push_split_failure        = null;
+        $this->push_sent_ids             = array();
+        $this->push_failed_ids           = array();
+        $this->push_split_deadline       = microtime(true) + self::SEO_SCRAPE_PUSH_BUDGET;
+        $this->push_split_stop_on_single = false;
+        $this->push_items_key            = 'seo_data';
+        try {
+            return $this->push_split_chunk($body, (int) $timeout, false);
+        } finally {
+            $this->push_items_key = 'posts';
+        }
+    }
+
+    /**
+     * The transport facts of a failed push (transport_failure_facts()), for a
+     * PHP log line: " (transport curl_28, errno 28, …)", or '' when the error
+     * is not a transport failure.
+     *
+     * @param mixed $result What a push returned.
+     * @return string
+     */
+    private function describe_push_transport_facts($result)
+    {
+        $data = is_wp_error($result) ? $result->get_error_data() : null;
+        if (!is_array($data) || !isset($data['transport_code'])) {
+            return '';
+        }
+        return sprintf(
+            ' (transport %s, errno %s, %d bytes, %d items, uploaded %s, %d ms of %d s, started at %d ms, plugins hooked on HTTP: %s)',
+            $data['transport_code'],
+            null === $data['transport_errno'] ? '-' : (int) $data['transport_errno'],
+            (int) $data['failed_chunk_bytes'],
+            (int) $data['failed_chunk_posts'],
+            null === $data['failed_upload_bytes'] ? '-' : (int) $data['failed_upload_bytes'],
+            (int) $data['failed_elapsed_ms'],
+            (int) $data['failed_timeout_s'],
+            (int) $data['failed_started_ms'],
+            empty($data['http_hook_plugins']) ? 'none' : implode(', ', (array) $data['http_hook_plugins'])
+        );
+    }
+
+    /**
+     * Sends one chunk of push_posts() and, when it fails in transport, sends
+     * its posts again in smaller pieces (PUSH_SPLIT_TIERS), in order, each
+     * piece that fails in transport split again, down to one post.
+     *
+     * Observed on two sites hosted in Iran: every chunk of 25 posts failed in
+     * transport and never reached wp2ai, while pushes of one post arrived. A
+     * push whose chunk passes sends exactly the request it always sent.
+     *
+     * - An HTTP refusal (a status from upsert_wp_posts) is never split nor
+     *   resent: it is returned as it always was.
+     * - No resend starts past push_split_deadline: the call then answers the
+     *   last transport failure, before its caller gives up.
+     * - sync_walk_end goes only on the piece that serves the chunk's last
+     *   post (split_piece_body()), so a walk is reported once its last posts
+     *   are confirmed. Resending a piece upsert_wp_posts already received is
+     *   harmless: it upserts.
+     * - Once a split has served a chunk, the next chunks of the same call
+     *   start at the size that passed.
+     *
+     * @param array $body               The chunk's request body.
+     * @param int   $timeout            Its HTTP timeout.
+     * @param bool  $enqueue_seo_scrape See push_posts().
+     * @return true|WP_Error
+     */
+    private function push_split_chunk(array $body, $timeout, $enqueue_seo_scrape)
+    {
+        $items = array_keys((array) $body[$this->push_items_key]);
+
+        if (null === $this->push_split_tier) {
+            $result = $this->send_upsert_piece($body, wp_json_encode($body), $timeout, $enqueue_seo_scrape);
+            if (!$this->is_push_transport_failure($result)) {
+                return $result;
+            }
+            $this->push_split_failure = $result;
+            $tier = $this->next_split_tier(count($items), 1);
+            if (null === $tier) {
+                return $result;
+            }
+            return $this->push_split_pieces($body, $items, $tier, $enqueue_seo_scrape);
+        }
+
+        // A split served an earlier chunk of this call: start at its size
+        // (a chunk no bigger than that goes as one piece).
+        return $this->push_split_pieces($body, $items, $this->push_split_tier, $enqueue_seo_scrape);
+    }
+
+    /**
+     * Sends the posts $items of $body in pieces of PUSH_SPLIT_TIERS[$tier]
+     * posts, in order: see push_split_chunk().
+     *
+     * @param array $body               The chunk's request body.
+     * @param int[] $items              Indexes in $body['posts'] to send.
+     * @param int   $tier               Index in PUSH_SPLIT_TIERS.
+     * @param bool  $enqueue_seo_scrape See push_posts().
+     * @return true|WP_Error
+     */
+    private function push_split_pieces(array $body, array $items, $tier, $enqueue_seo_scrape)
+    {
+        $failure = null;
+        $passed  = false;
+
+        foreach (array_chunk($items, self::PUSH_SPLIT_TIERS[$tier]) as $piece) {
+            $left = (int) floor($this->push_split_deadline - microtime(true));
+            if ($left < self::PUSH_SPLIT_MIN_BUDGET) {
+                // Out of time: the last transport failure is the answer.
+                return $this->push_split_failure;
+            }
+
+            $piece_body = $this->split_piece_body($body, $piece);
+            $this->push_split['resends']++;
+            // A resent piece carries non-ASCII text as raw UTF-8 rather than
+            // \u escapes: up to three times fewer bytes for Persian or Arabic
+            // text, on a host already known to fail on large requests.
+            // upsert_wp_posts reads the body with req.json() only (UTF-8
+            // decode, JSON.parse), so both forms give the same data. The first
+            // try of a chunk keeps the escaped form, byte for byte as before.
+            $result = $this->send_upsert_piece(
+                $piece_body,
+                wp_json_encode($piece_body, JSON_UNESCAPED_UNICODE),
+                min(self::PUSH_SPLIT_TIMEOUTS[$tier], $left),
+                $enqueue_seo_scrape
+            );
+
+            if (true === $result) {
+                $this->push_split['min_piece_posts'] = null === $this->push_split['min_piece_posts']
+                    ? count($piece)
+                    : min($this->push_split['min_piece_posts'], count($piece));
+                $passed = true;
+                continue;
+            }
+            if (!$this->is_push_transport_failure($result)) {
+                return $result;
+            }
+            $this->push_split_failure = $result;
+
+            $next = $this->next_split_tier(count($piece), $tier + 1);
+            if (null !== $next) {
+                $result = $this->push_split_pieces($body, $piece, $next, $enqueue_seo_scrape);
+                if (true === $result) {
+                    continue;
+                }
+            }
+            // A post that fails alone: a walk's page stops on it; independent
+            // posts go on with the next piece.
+            if ($this->push_split_stop_on_single || !$this->is_push_transport_failure($result)) {
+                return $result;
+            }
+            $failure = $result;
+        }
+
+        if (null !== $failure) {
+            return $failure;
+        }
+
+        // Every post passed: the next chunks of this call start at the
+        // largest size that passed as is (a smaller one set by the pieces
+        // split further, when none of this size did).
+        if ($passed && (null === $this->push_split_tier || $tier < $this->push_split_tier)) {
+            $this->push_split_tier = $tier;
+        }
         return true;
+    }
+
+    /**
+     * The first index of PUSH_SPLIT_TIERS, from $from on, whose pieces are
+     * smaller than $count posts; null when there is none.
+     *
+     * @param int $count Posts to split.
+     * @param int $from  First index to consider.
+     * @return int|null
+     */
+    private function next_split_tier($count, $from)
+    {
+        for ($i = max(0, (int) $from), $n = count(self::PUSH_SPLIT_TIERS); $i < $n; $i++) {
+            if (self::PUSH_SPLIT_TIERS[$i] < (int) $count) {
+                return $i;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The request body of a piece of a chunk: the chunk's own body with only
+     * the posts $items; its SEO read warnings on the piece holding the post
+     * each one names (one naming no post of the chunk on the first piece);
+     * sync_walk_end only on the piece holding the chunk's last post;
+     * site_environment only on the piece holding its first post.
+     *
+     * @param array $body  The chunk's request body.
+     * @param int[] $items Indexes in $body['posts'], in order.
+     * @return array
+     */
+    private function split_piece_body(array $body, array $items)
+    {
+        $piece          = $body;
+        $key            = $this->push_items_key;
+        $piece[$key]    = array();
+        $ids            = array();
+        foreach ($items as $i) {
+            $piece[$key][] = $body[$key][$i];
+            $ids[(int) $body[$key][$i]['wp_post_id']] = true;
+        }
+
+        if (isset($body['seo_read_warnings'])) {
+            $chunk_ids = array();
+            foreach ((array) $body['posts'] as $post) {
+                $chunk_ids[(int) $post['wp_post_id']] = true;
+            }
+            $first    = in_array(0, $items, true);
+            $warnings = array();
+            foreach ((array) $body['seo_read_warnings'] as $warning) {
+                $id = isset($warning['wp_post_id']) ? (int) $warning['wp_post_id'] : 0;
+                if (isset($ids[$id]) || ($first && !isset($chunk_ids[$id]))) {
+                    $warnings[] = $warning;
+                }
+            }
+            unset($piece['seo_read_warnings']);
+            if (!empty($warnings)) {
+                $piece['seo_read_warnings'] = $warnings;
+            }
+        }
+
+        if (isset($piece['sync_walk_end']) && !in_array(count((array) $body['posts']) - 1, $items, true)) {
+            unset($piece['sync_walk_end']);
+        }
+
+        // site_environment only on the piece holding the chunk's first post.
+        if (isset($piece['site_environment']) && !in_array(0, $items, true)) {
+            unset($piece['site_environment']);
+        }
+
+        return $piece;
+    }
+
+    /**
+     * send_upsert_request(), keeping which posts it confirmed or failed
+     * (push_sent_ids, push_failed_ids).
+     *
+     * @param array  $body               The request body.
+     * @param string $encoded            Its JSON, as sent.
+     * @param int    $timeout            HTTP timeout in seconds.
+     * @param bool   $enqueue_seo_scrape See push_posts().
+     * @return true|WP_Error
+     */
+    private function send_upsert_piece(array $body, $encoded, $timeout, $enqueue_seo_scrape)
+    {
+        $result = $this->send_upsert_request($body, $encoded, $timeout, $enqueue_seo_scrape);
+
+        $ids = array();
+        foreach ((array) $body[$this->push_items_key] as $post) {
+            $ids[] = (int) $post['wp_post_id'];
+        }
+        if (true === $result) {
+            $this->site_environment_confirmed($body);
+            foreach ($ids as $id) {
+                $this->push_sent_ids[$id] = true;
+            }
+        } elseif (!$this->is_push_transport_failure($result) || 1 === count($ids)) {
+            foreach ($ids as $id) {
+                $this->push_failed_ids[$id] = true;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Whether a push result is a transport failure (no HTTP answer).
+     *
+     * @param mixed $result What send_upsert_request() returned.
+     * @return bool
+     */
+    private function is_push_transport_failure($result)
+    {
+        if (!is_wp_error($result)) {
+            return false;
+        }
+        $data = $result->get_error_data();
+        return is_array($data) && isset($data['api_status']) && 0 === (int) $data['api_status'];
+    }
+
+    /**
+     * Sends one upsert_wp_posts request of push_posts() and handles its answer.
+     *
+     * $encoded is sent as is: the caller encodes $body, so the bytes on the
+     * wire are exactly the ones it chose.
+     *
+     * A transport failure — no HTTP answer at all — is returned with
+     * api_status 0, api_transient true and the facts transport_failure_facts()
+     * gathers about the failed request. An HTTP refusal is returned with its
+     * status, as it always was.
+     *
+     * @param array  $body               The request body.
+     * @param string $encoded            Its JSON, as sent.
+     * @param int    $timeout            HTTP timeout in seconds.
+     * @param bool   $enqueue_seo_scrape See push_posts().
+     * @return true|WP_Error
+     */
+    private function send_upsert_request(array $body, $encoded, $timeout, $enqueue_seo_scrape)
+    {
+        $url     = trailingslashit(WP2AI_API_BASE_URL) . 'upsert_wp_posts';
+        $probe   = $this->open_http_probe($url);
+        $started = microtime(true);
+        $threw   = false;
+
+        // The HTTP API runs filters of its own (pre_http_request,
+        // http_request_args...): a throw there is a transport failure,
+        // retried as one, never an exception out of the sync.
+        try {
+            $response = wp_remote_post(
+                $url,
+                array(
+                    // Blocking push: waits for Supabase confirmation.
+                    'timeout'  => (int) $timeout,
+                    'blocking' => true,
+                    'headers'  => array('Content-Type' => 'application/json'),
+                    'body'     => $encoded,
+                )
+            );
+        } catch (\Throwable $e) {
+            $threw    = true;
+            $response = new WP_Error('http_request_failed', sprintf('The HTTP request to upsert_wp_posts threw %s: %s', get_class($e), $e->getMessage()));
+        }
+
+        $elapsed = microtime(true) - $started;
+        $this->close_http_probe($probe);
+
+        // api_status / api_transient in the error data let a caller that can
+        // wait — the sync walk — retry a refusal worth retrying.
+        if (is_wp_error($response)) {
+            return new WP_Error($response->get_error_code(), $response->get_error_message(), array_merge(
+                array(
+                    'api_status'    => 0,
+                    'api_transient' => true,
+                ),
+                $this->transport_failure_facts($response, $probe, $threw, $started, $elapsed, (string) $encoded, isset($body[$this->push_items_key]) ? count((array) $body[$this->push_items_key]) : 0, $timeout)
+            ));
+        }
+
+        $status = (int) wp_remote_retrieve_response_code($response);
+        if ($status < 200 || $status >= 300) {
+            $failure = $this->api_response_failure($response);
+            $msg     = '' !== $failure['message'] ? $failure['message'] : 'upsert_wp_posts API error';
+            return new WP_Error('supabase_upsert_error', $msg, array(
+                'api_status'    => $status,
+                'api_transient' => $failure['transient'],
+                'api_code'      => $failure['code'],
+            ));
+        }
+
+        $response_body     = json_decode(wp_remote_retrieve_body($response), true);
+        $seo_read_warnings = isset($body['seo_read_warnings']) ? (array) $body['seo_read_warnings'] : array();
+
+        // The server answers seo_warnings: {stored, rejected, dropped} when
+        // seo_read_warnings was sent. Anything not stored is lost for the app,
+        // so it is at least kept in the local log.
+        if (!empty($seo_read_warnings) && isset($response_body['data']['seo_warnings']) && is_array($response_body['data']['seo_warnings'])) {
+            $seo_warnings_result = $response_body['data']['seo_warnings'];
+            $rejected            = isset($seo_warnings_result['rejected']) ? (int) $seo_warnings_result['rejected'] : 0;
+            $dropped             = isset($seo_warnings_result['dropped']) ? (int) $seo_warnings_result['dropped'] : 0;
+            if ($rejected > 0 || $dropped > 0) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf(
+                    'wp2ai: upsert_wp_posts kept %d of %d SEO read warnings (rejected %d, dropped %d).',
+                    isset($seo_warnings_result['stored']) ? (int) $seo_warnings_result['stored'] : 0,
+                    count($seo_read_warnings),
+                    $rejected,
+                    $dropped
+                ));
+            }
+        }
+
+        // Enqueue only posts that actually need SEO scraping (seo_scraped = false).
+        // The EF returns seo_post_ids — the wp_post_ids it reset to false.
+        // This avoids sweeping all 108 posts into the queue when only 3 changed.
+        //
+        // Skipped when the caller scrapes what it just pushed, in this same
+        // execution. The EF's answer is not wrong there — seo_scraped really is
+        // false at this instant, because the scrape has not run yet — it is
+        // simply about to stop being true, so acting on it only buys the next
+        // cron tick a wasted round trip. See handle_sync_and_scrape().
+        if ($enqueue_seo_scrape) {
+            $seo_post_ids  = isset($response_body['data']['seo_post_ids'])
+                ? array_map('intval', (array) $response_body['data']['seo_post_ids'])
+                : array();
+            if (!empty($seo_post_ids)) {
+                // The push is confirmed: a queue that cannot be written
+                // leaves these posts to the next template or sync change.
+                try {
+                    $this->enqueue_seo_scrape($seo_post_ids);
+                } catch (\Throwable $e) {
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf('wp2ai: SEO scrape queue not updated for %d posts after a confirmed sync — %s: %s in %s:%d.', count($seo_post_ids), get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Watches one request of the WordPress HTTP API, without changing it, for
+     * transport_failure_facts(): the timeout it was finally sent with and
+     * whether a pre_http_request filter answered in its place (read by a
+     * filter at the last priority), which transport carried it, and cURL's
+     * own figures for it (read on the handle right after curl_exec(), before
+     * Requests turns a cURL error into an exception).
+     *
+     * The hooks are added for this request only and removed by
+     * close_http_probe().
+     *
+     * @param string $url The request's URL.
+     * @return object The probe, filled while the request runs.
+     */
+    private function open_http_probe($url)
+    {
+        $probe = (object) array(
+            'url'           => (string) $url,
+            'timeout'       => null,
+            'short_circuit' => false,
+            'transport'     => null,
+            'handle'        => null,
+            'info'          => null,
+            'errno'         => 0,
+            'hooks'         => array(),
+        );
+
+        $probe->hooks['pre_http_request'] = function ($pre, $args, $url) use ($probe) {
+            if ((string) $url === $probe->url) {
+                $probe->timeout       = isset($args['timeout']) ? (float) $args['timeout'] : null;
+                $probe->short_circuit = false !== $pre;
+            }
+            return $pre;
+        };
+        $probe->hooks['http_api_curl'] = function ($handle, $args = array(), $url = '') use ($probe) {
+            if ((string) $url === $probe->url && null === $probe->handle) {
+                $probe->transport = 'curl';
+                $probe->handle    = $handle;
+            }
+        };
+        $probe->hooks['requests-curl.after_send'] = function () use ($probe) {
+            if (null !== $probe->handle && null === $probe->info && function_exists('curl_getinfo')) {
+                // Read-only, on the handle WordPress opened for this request.
+                $info         = curl_getinfo($probe->handle); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_getinfo
+                $probe->info  = is_array($info) ? $info : array();
+                $probe->errno = (int) curl_errno($probe->handle); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_errno
+            }
+        };
+        $probe->hooks['requests-fsockopen.before_send'] = function () use ($probe) {
+            if (null === $probe->transport) {
+                $probe->transport = 'fsockopen';
+            }
+        };
+
+        add_filter('pre_http_request', $probe->hooks['pre_http_request'], PHP_INT_MAX, 3);
+        add_action('http_api_curl', $probe->hooks['http_api_curl'], PHP_INT_MAX, 3);
+        add_action('requests-curl.after_send', $probe->hooks['requests-curl.after_send'], PHP_INT_MAX, 0);
+        add_action('requests-fsockopen.before_send', $probe->hooks['requests-fsockopen.before_send'], PHP_INT_MAX, 0);
+
+        return $probe;
+    }
+
+    /**
+     * Removes the hooks of open_http_probe() and lets go of the cURL handle.
+     *
+     * @param object $probe The probe.
+     * @return void
+     */
+    private function close_http_probe($probe)
+    {
+        remove_filter('pre_http_request', $probe->hooks['pre_http_request'], PHP_INT_MAX);
+        remove_action('http_api_curl', $probe->hooks['http_api_curl'], PHP_INT_MAX);
+        remove_action('requests-curl.after_send', $probe->hooks['requests-curl.after_send'], PHP_INT_MAX);
+        remove_action('requests-fsockopen.before_send', $probe->hooks['requests-fsockopen.before_send'], PHP_INT_MAX);
+        $probe->handle = null;
+        $probe->hooks  = array();
+    }
+
+    /**
+     * What is known of a push request that failed in transport, for wp2ai to
+     * tell the causes apart from the first failure: identifiers and numbers
+     * only, never a message, an address or a secret. Contract for wp2ai-mcp
+     * (trigger-sync's error answer, see push_answer_fields()):
+     *
+     *   transport_code      'curl_<errno>' | 'short_circuit' (a
+     *                       pre_http_request filter answered instead of
+     *                       the transport) | 'threw' (a filter of the HTTP
+     *                       API threw) | 'other'
+     *   transport_errno     cURL errno, from the handle or from the
+     *                       "cURL error N" of the message; null if none
+     *   failed_chunk_bytes  bytes of the request body
+     *   failed_chunk_posts  posts in it
+     *   failed_upload_bytes bytes cURL actually sent; null without cURL
+     *   failed_elapsed_ms   duration of the failed call
+     *   failed_started_ms   time spent in this PHP request before it started
+     *   failed_timeout_s    timeout it was sent with, after every filter
+     *   failed_connect_ms   cURL connect time (0: never connected); null
+     *                       without cURL
+     *   failed_tls_ms       cURL TLS handshake end (0: never reached); null
+     *                       without cURL
+     *   http_transport      'curl' | 'fsockopen' | 'none' (short-circuited)
+     *                       | null (unknown)
+     *   http_version        '1.0' | '1.1' | '2' | '3' as cURL reports it;
+     *                       null when no answer started
+     *   curl_version        "<libcurl>/<TLS library>", null without cURL
+     *   proxy_constant      a WP_PROXY_* proxy applies to the wp2ai API
+     *   proxy_env           an https_proxy / all_proxy environment variable,
+     *                       which libcurl follows, is set
+     *   http_hook_plugins   slugs (at most 10) of the plugins, mu-plugins
+     *                       ('mu:<name>') and themes ('theme:<name>') hooked
+     *                       on pre_http_request, http_request_args or
+     *                       http_api_curl, WordPress and this plugin left out
+     *
+     * @param WP_Error $error     The transport's error.
+     * @param object   $probe     open_http_probe()'s probe.
+     * @param bool     $threw     Whether the HTTP API threw.
+     * @param float    $started   microtime() the call started at.
+     * @param float    $elapsed   Its duration, in seconds.
+     * @param string   $encoded   The body sent.
+     * @param int      $posts     Posts in it.
+     * @param int      $timeout   Timeout the call was given.
+     * @return array
+     */
+    private function transport_failure_facts($error, $probe, $threw, $started, $elapsed, $encoded, $posts, $timeout)
+    {
+        $info  = is_array($probe->info) ? $probe->info : null;
+        $errno = $probe->errno > 0 ? (int) $probe->errno : null;
+        if (null === $errno && preg_match('/cURL error (\d+)/i', (string) $error->get_error_message(), $m)) {
+            $errno = (int) $m[1];
+        }
+
+        if ($probe->short_circuit) {
+            $code = 'short_circuit';
+        } elseif ($threw) {
+            $code = 'threw';
+        } elseif (null !== $errno) {
+            $code = 'curl_' . $errno;
+        } else {
+            $code = 'other';
+        }
+
+        $http_versions = array(1 => '1.0', 2 => '1.1', 3 => '2', 4 => '2', 5 => '2', 30 => '3', 31 => '3');
+        $http_version  = null !== $info && isset($info['http_version']) && isset($http_versions[(int) $info['http_version']]) ? $http_versions[(int) $info['http_version']] : null;
+
+        $curl_version = null;
+        if (function_exists('curl_version')) {
+            $v = curl_version(); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_version
+            if (is_array($v) && isset($v['version'])) {
+                $curl_version = (string) $v['version'] . (isset($v['ssl_version']) && '' !== (string) $v['ssl_version'] ? '/' . (string) $v['ssl_version'] : '');
+            }
+        }
+
+        $proxy_constant = false;
+        try {
+            if (class_exists('WP_HTTP_Proxy')) {
+                $proxy          = new WP_HTTP_Proxy();
+                $proxy_constant = $proxy->is_enabled() && $proxy->send_through_proxy($probe->url);
+            }
+        } catch (\Throwable $e) {
+            $proxy_constant = false;
+        }
+
+        $proxy_env = false;
+        foreach (array('https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY') as $name) {
+            $value = getenv($name);
+            if (false !== $value && '' !== trim((string) $value)) {
+                $proxy_env = true;
+                break;
+            }
+        }
+
+        return array(
+            'transport_code'      => $code,
+            'transport_errno'     => $errno,
+            'failed_chunk_bytes'  => strlen($encoded),
+            'failed_chunk_posts'  => (int) $posts,
+            'failed_upload_bytes' => null !== $info && isset($info['size_upload']) ? (int) $info['size_upload'] : null,
+            'failed_elapsed_ms'   => (int) round($elapsed * 1000),
+            'failed_started_ms'   => (int) max(0, round(($started - $this->push_request_start()) * 1000)),
+            'failed_timeout_s'    => null !== $probe->timeout ? (int) ceil($probe->timeout) : (int) $timeout,
+            'failed_connect_ms'   => null !== $info && isset($info['connect_time']) ? (int) round((float) $info['connect_time'] * 1000) : null,
+            'failed_tls_ms'       => null !== $info && isset($info['appconnect_time_us']) ? (int) round((float) $info['appconnect_time_us'] / 1000) : null,
+            'http_transport'      => $probe->short_circuit ? 'none' : $probe->transport,
+            'http_version'        => $http_version,
+            'curl_version'        => $curl_version,
+            'proxy_constant'      => (bool) $proxy_constant,
+            'proxy_env'           => $proxy_env,
+            'http_hook_plugins'   => $this->http_hook_plugins(),
+        );
+    }
+
+    /**
+     * Slugs of the plugins, mu-plugins and themes hooked on the filters of
+     * the HTTP API that can change or replace an outgoing request
+     * (pre_http_request, http_request_args, http_api_curl), WordPress and
+     * this plugin left out: 'some-plugin', 'mu:some-file', 'theme:some-theme'.
+     * At most 10. Read from the file each callback is declared in.
+     *
+     * @return string[]
+     */
+    private function http_hook_plugins()
+    {
+        global $wp_filter;
+
+        $slugs = array();
+        try {
+            $own     = wp_normalize_path(WP2AI_CONNECTOR_PATH);
+            $plugins = trailingslashit(wp_normalize_path(WP_PLUGIN_DIR));
+            $mu      = trailingslashit(wp_normalize_path(WPMU_PLUGIN_DIR));
+            $themes  = trailingslashit(wp_normalize_path(get_theme_root()));
+
+            foreach (array('pre_http_request', 'http_request_args', 'http_api_curl') as $hook) {
+                if (!isset($wp_filter[$hook]) || !is_object($wp_filter[$hook]) || !isset($wp_filter[$hook]->callbacks)) {
+                    continue;
+                }
+                foreach ((array) $wp_filter[$hook]->callbacks as $callbacks) {
+                    foreach ((array) $callbacks as $callback) {
+                        $file = $this->callback_file(isset($callback['function']) ? $callback['function'] : null);
+                        if (null === $file || 0 === strpos($file, $own)) {
+                            continue;
+                        }
+                        $slug = null;
+                        if (0 === strpos($file, $plugins)) {
+                            $parts = explode('/', substr($file, strlen($plugins)));
+                            $slug  = preg_replace('/\.php$/', '', $parts[0]);
+                        } elseif (0 === strpos($file, $mu)) {
+                            $parts = explode('/', substr($file, strlen($mu)));
+                            $slug  = 'mu:' . preg_replace('/\.php$/', '', $parts[0]);
+                        } elseif (0 === strpos($file, $themes)) {
+                            $parts = explode('/', substr($file, strlen($themes)));
+                            $slug  = 'theme:' . $parts[0];
+                        }
+                        if (null !== $slug && '' !== $slug && !in_array($slug, $slugs, true)) {
+                            $slugs[] = substr($slug, 0, 100);
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            // A partial list is still a list: what was found is kept.
+            unset($e);
+        }
+
+        return array_slice($slugs, 0, 10);
+    }
+
+    /**
+     * The file a hook callback is declared in, path normalised, or null when
+     * it cannot be told (a PHP built-in, an unknown shape).
+     *
+     * @param mixed $callback The callback, as registered.
+     * @return string|null
+     */
+    private function callback_file($callback)
+    {
+        try {
+            if ($callback instanceof \Closure || (is_string($callback) && false === strpos($callback, '::') && function_exists($callback))) {
+                $reflection = new \ReflectionFunction($callback);
+            } elseif (is_string($callback) && false !== strpos($callback, '::')) {
+                $reflection = new \ReflectionMethod($callback);
+            } elseif (is_array($callback) && 2 === count($callback) && isset($callback[0], $callback[1])) {
+                $reflection = new \ReflectionMethod($callback[0], (string) $callback[1]);
+            } elseif (is_object($callback) && method_exists($callback, '__invoke')) {
+                $reflection = new \ReflectionMethod($callback, '__invoke');
+            } else {
+                return null;
+            }
+            $file = $reflection->getFileName();
+        } catch (\Throwable $e) {
+            return null;
+        }
+        return false === $file ? null : wp_normalize_path($file);
+    }
+
+    /**
+     * When the current PHP request started: $_SERVER['REQUEST_TIME_FLOAT']
+     * when it is a plausible start (same check as sync_walk_deadline()),
+     * else now. WP-CLI runs are long-lived: now.
+     *
+     * @return float
+     */
+    private function push_request_start()
+    {
+        $now = microtime(true);
+
+        if (defined('WP_CLI') && WP_CLI) {
+            return $now;
+        }
+
+        $started = isset($_SERVER['REQUEST_TIME_FLOAT']) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : 0.0;
+        if ($started <= 0.0 || $started > $now || ($now - $started) > self::SYNC_WALK_REQUEST_SANITY_AGE) {
+            return $now;
+        }
+
+        return $started;
     }
 
     /**
@@ -2119,6 +3017,140 @@ trait WP2AI_Sync_Module
     }
 
     /**
+     * The site_environment field, sent once per full sync (see
+     * site_environment_due): what the site runs, for wp2ai to tell which
+     * builder or SEO plugin it uses from its own lists. Identifiers only:
+     *   theme    {stylesheet, template}: the active theme's directory slug
+     *            and its parent's (the same when it has none), each null when
+     *            it cannot be read;
+     *   plugins  [{slug, version, source}], sorted by source then slug; null
+     *            when the plugin list cannot be read. slug: the plugin's
+     *            directory, or its main file without .php for a single-file
+     *            plugin; version: its Version header, null when it declares
+     *            none; source: "site" (active on the site), "network"
+     *            (network-activated) or "mu" (must-use);
+     *   plugins_total  how many active plugins were found, before the
+     *            SITE_ENVIRONMENT_* bounds left any out; null with plugins.
+     * At most SITE_ENVIRONMENT_MAX_PLUGINS plugins. A slug longer than
+     * SITE_ENVIRONMENT_SLUG_MAX bytes or outside
+     * SITE_ENVIRONMENT_SLUG_PATTERN leaves its entry out (a theme slug: null),
+     * a version longer than SITE_ENVIRONMENT_VERSION_MAX bytes is sent null:
+     * never cut. Each read is guarded on its own (option and theme filters
+     * any plugin can hook), a failure logged.
+     *
+     * @return array{theme: array{stylesheet: string|null, template: string|null}, plugins: array[]|null, plugins_total: int|null}
+     */
+    private function site_environment_payload()
+    {
+        $slug_ok = function ($slug) {
+            $slug = trim((string) $slug);
+            return ('' !== $slug && strlen($slug) <= self::SITE_ENVIRONMENT_SLUG_MAX && preg_match(self::SITE_ENVIRONMENT_SLUG_PATTERN, $slug)) ? $slug : null;
+        };
+
+        $theme = array('stylesheet' => null, 'template' => null);
+        foreach (array('stylesheet' => 'get_stylesheet', 'template' => 'get_template') as $key => $read) {
+            try {
+                $theme[$key] = $slug_ok(call_user_func($read));
+            } catch (\Throwable $e) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: site environment: the active theme (%s) could not be read — %s: %s in %s:%d. Sent null.', $read, get_class($e), substr((string) $e->getMessage(), 0, 500), $e->getFile(), $e->getLine()));
+            }
+        }
+
+        $found = null;
+        try {
+            if (!function_exists('get_plugins') || !function_exists('get_mu_plugins')) {
+                // A require of a missing file is a fatal error no catch can
+                // stop: checked first, like the blocking diagnostic.
+                $file = ABSPATH . 'wp-admin/includes/plugin.php';
+                if (!file_exists($file)) {
+                    throw new \RuntimeException('wp-admin/includes/plugin.php not found');
+                }
+                require_once $file;
+            }
+            $by_source = array(
+                'site'    => array_fill_keys(array_filter((array) get_option('active_plugins', array()), 'is_string'), true),
+                'network' => is_multisite() ? (array) get_site_option('active_sitewide_plugins', array()) : array(),
+            );
+            $installed = (array) get_plugins();
+            $mu        = (array) get_mu_plugins();
+            $found     = array();
+            foreach (array('site' => $installed, 'network' => $installed, 'mu' => $mu) as $source => $headers) {
+                $files = 'mu' === $source ? array_keys($mu) : array_keys($by_source[$source]);
+                foreach ($files as $file) {
+                    $file = (string) $file;
+                    $slug = false !== strpos($file, '/') ? strstr($file, '/', true) : preg_replace('/\.php$/', '', $file);
+                    $data = isset($headers[$file]) && is_array($headers[$file]) ? $headers[$file] : array();
+                    $ver  = isset($data['Version']) ? trim((string) $data['Version']) : '';
+                    $found[$source . '/' . $slug] = array(
+                        'slug'    => $slug,
+                        'version' => '' === $ver || strlen($ver) > self::SITE_ENVIRONMENT_VERSION_MAX || !preg_match('/^[\x20-\x7E]+$/', $ver) ? null : $ver,
+                        'source'  => $source,
+                    );
+                }
+            }
+        } catch (\Throwable $e) {
+            $found = null;
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: site environment: the plugin list could not be read — %s: %s in %s:%d. plugins sent null.', get_class($e), substr((string) $e->getMessage(), 0, 500), $e->getFile(), $e->getLine()));
+        }
+
+        $plugins = null;
+        if (null !== $found) {
+            $order   = array('site' => 0, 'network' => 1, 'mu' => 2);
+            uasort($found, function ($a, $b) use ($order) {
+                return $order[$a['source']] === $order[$b['source']] ? strcmp($a['slug'], $b['slug']) : $order[$a['source']] - $order[$b['source']];
+            });
+            $plugins = array();
+            foreach ($found as $entry) {
+                if (null === $slug_ok($entry['slug'])) {
+                    continue;
+                }
+                $plugins[] = $entry;
+                if (count($plugins) >= self::SITE_ENVIRONMENT_MAX_PLUGINS) {
+                    break;
+                }
+            }
+        }
+
+        return array(
+            'theme'         => $theme,
+            'plugins'       => $plugins,
+            'plugins_total' => null === $found ? null : count($found),
+        );
+    }
+
+    /**
+     * Adds site_environment to a site-scope request body while it is due
+     * (site_environment_due): until a request that held it is confirmed
+     * (site_environment_confirmed()).
+     *
+     * @param array $body upsert_wp_posts request body.
+     * @return array
+     */
+    private function with_site_environment(array $body)
+    {
+        if ($this->site_environment_due) {
+            $body['site_environment'] = $this->site_environment_payload();
+        }
+        return $body;
+    }
+
+    /**
+     * Records that a request carrying site_environment was confirmed by
+     * upsert_wp_posts: the walk owes it no more.
+     *
+     * @param array $body The request body sent.
+     * @return void
+     */
+    private function site_environment_confirmed(array $body)
+    {
+        if (isset($body['site_environment'])) {
+            $this->site_environment_due = false;
+        }
+    }
+
+    /**
      * Sends a walk's report on its own, with no posts: the last page had
      * nothing to push. Same request as a chunk of push_posts(); a failure is
      * logged, the walk's end then simply not recorded by wp2ai.
@@ -2137,6 +3169,7 @@ trait WP2AI_Sync_Module
             'sync_scope'            => 'site',
             'sync_walk_end'         => $this->sync_walk_end_payload($walk_end),
         ), $this->get_version_payload(), $this->woocommerce_envelope(), $this->blocking_diagnostic_envelope());
+        $body = $this->with_site_environment($body);
 
         try {
             $response = wp_remote_post(
@@ -2160,6 +3193,7 @@ trait WP2AI_Sync_Module
         } else {
             $status = (int) wp_remote_retrieve_response_code($response);
             if ($status >= 200 && $status < 300) {
+                $this->site_environment_confirmed($body);
                 return true;
             }
             $failure = $this->api_response_failure($response);
@@ -2782,7 +3816,8 @@ trait WP2AI_Sync_Module
                     'cause'       => $failure['cause'],
                     'http_status' => $failure['http_status'],
                     'detail'      => $failure['detail'],
-                ), isset($failure['maintenance']) ? array('maintenance' => $failure['maintenance']) : array()),
+                ), isset($failure['maintenance']) ? array('maintenance' => $failure['maintenance']) : array(),
+                    isset($failure['redirect']) ? array('redirect' => $failure['redirect']) : array()),
             ), 200);
         }
         if (!$is_draft) {

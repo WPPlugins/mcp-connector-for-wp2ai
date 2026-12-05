@@ -4,7 +4,7 @@ Tags: ai, mcp, content, woocommerce, seo
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.6.145
+Stable tag: 0.6.146
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -85,6 +85,14 @@ The connection credentials and plugin settings are removed from your site. Data 
 2. Once connected, with the plugin page confirming the link.
 
 == Changelog ==
+
+= 0.6.146 =
+* New: complete content analysis for blog, shop and listing pages
+* Improved: header and footer detection for ElementsKit and Avada
+* Improved: full site sync now completes on more hosts
+* Improved: media totals count only the media your AI can use
+* Improved: faster category and tag lists
+* Fixed: page blocks now work on servers without PHP mbstring
 
 = 0.6.145 =
 * Fixed: errors when editing the same WooCommerce product repeatedly

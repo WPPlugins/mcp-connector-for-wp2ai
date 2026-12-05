@@ -201,6 +201,13 @@ class WP2AI_REST_API extends WP2AI_Core
     const MEDIA_USAGE_LIMIT = 50;
 
     /**
+     * Rows of WordPress's media query read per SQL round trip by
+     * readable_media_walk(): the walk keeps one such chunk in memory at a
+     * time, whatever the size of the library.
+     */
+    const READABLE_MEDIA_CHUNK = 5000;
+
+    /**
      * Floor, in seconds, for the max-age of a token-authenticated image response.
      *
      * A request served a few seconds before the token's window closes would otherwise
@@ -410,6 +417,41 @@ class WP2AI_REST_API extends WP2AI_Core
     const LOOPBACK_ID_HEADER = 'X-WP2AI-Loopback-Id';
 
     /**
+     * Header carrying how many seconds the cron walk waits for its loopback
+     * (dispatch_loopback_sync()). A page still running past that wait, minus
+     * LOOPBACK_LATE_MARGIN, keeps its answer for the walk
+     * (keep_late_loopback_answer()), which collects it at its next step
+     * instead of ending: on a host whose pushes are split (push_split_chunk(),
+     * up to PUSH_SPLIT_DEADLINE seconds), a page can outlast the walk's wait.
+     */
+    const LOOPBACK_WAIT_HEADER = 'X-WP2AI-Loopback-Wait';
+
+    /**
+     * Seconds before the loopback's wait ends from which a page keeps its
+     * answer: the page started a little after the walk began to wait.
+     */
+    const LOOPBACK_LATE_MARGIN = 2;
+
+    /**
+     * Transient prefix of a late page's answer, followed by the md5 of its
+     * loopback id. Kept one hour; deleted once the walk collected it.
+     */
+    const LOOPBACK_ANSWER_TRANSIENT_PREFIX = 'wp2ai_lb_';
+
+    /**
+     * Seconds between two looks of the walk for a late page's answer.
+     */
+    const SYNC_WALK_AWAIT_RECHECK = 15;
+
+    /**
+     * Seconds after its dispatch past which a page that did not answer is
+     * given up: the walk then ends as it did when the loopback timed out.
+     * Above PUSH_SPLIT_DEADLINE, the most a page's pushes may take, with room
+     * for reading its posts.
+     */
+    const SYNC_WALK_AWAIT_MAX = 120;
+
+    /**
      * Loopback id armed for fatal capture in the current request, or '' when this
      * request is not one of dispatch_loopback_sync()'s loopbacks.
      *
@@ -423,6 +465,51 @@ class WP2AI_REST_API extends WP2AI_Core
      * A 45-post batch was measured at 2-3s on webndev.io (2026-07-31).
      */
     const SYNC_WALK_BATCH = 50;
+
+    /**
+     * Posts per upsert_wp_posts request when a push of several posts failed
+     * in transport (push_split_chunk()): the chunk as push_posts() sends it,
+     * then pieces of 5, then single posts. Observed 2026-11-29 to 2026-12-04
+     * on two sites hosted in Iran: every full-sync chunk of 25 posts (an
+     * estimated 60 to 160 KB) failed with http_request_failed and never
+     * reached wp2ai, while single-post pushes of up to 40 KB from the same
+     * hosts arrived. Whether a byte limit or a transfer timer on their way
+     * out, a smaller body passes. A piece of 5 is about a fifth of a chunk,
+     * near the single-post bodies that arrive, and five times fewer requests
+     * than going straight to one post when it passes.
+     */
+    const PUSH_SPLIT_TIERS = array(25, 5, 1);
+
+    /**
+     * HTTP timeout, in seconds, of a resend per tier of PUSH_SPLIT_TIERS (the
+     * first tier is the chunk's own request, with push_posts()'s timeout).
+     * Always also capped by what is left before the split's deadline.
+     */
+    const PUSH_SPLIT_TIMEOUTS = array(25, 15, 10);
+
+    /**
+     * Seconds, from the start of the request, by which a site-scope push
+     * (trigger-sync) stops resending, and which caps the timeout of its
+     * chunks after the first. wp2ai-mcp waits 50 s for a trigger-sync batch,
+     * wp_relay at most 55 s: the answer then has 5 s to reach the slowest
+     * caller before it gives up.
+     */
+    const PUSH_SPLIT_DEADLINE = 45;
+
+    /**
+     * Seconds, from the start of the push, the split of the retry queue may
+     * take (push_posts() with scope 'post' and a budget). It runs in the poll:
+     * no caller waits on it, and this keeps it well inside a ~60 s
+     * max_execution_time even counted in wall-clock time. The save push itself
+     * is never split: under mod_php the visitor's response waits for it.
+     */
+    const PUSH_SPLIT_POST_BUDGET = 30;
+
+    /**
+     * Seconds that must be left before the split's deadline to start a
+     * resend: one given less has little chance to complete.
+     */
+    const PUSH_SPLIT_MIN_BUDGET = 3;
 
     /**
      * Wall-clock seconds an execution may spend walking, measured from the clock.
@@ -704,8 +791,9 @@ class WP2AI_REST_API extends WP2AI_Core
     /**
      * Why the last scrape_rendered_page() call returned null: cause (a
      * snake_case token: timeout, transport, http_<status>, maintenance,
-     * empty_body, no_permalink, exception), http_status (int|null), detail
-     * and url. Null after a successful read.
+     * redirect, empty_body, no_permalink, exception), http_status (int|null),
+     * detail and url, with maintenance (maintenance_facts()) and redirect
+     * (rendered_redirect_fact()) when they apply. Null after a successful read.
      *
      * @var array|null
      */
@@ -763,6 +851,19 @@ class WP2AI_REST_API extends WP2AI_Core
     );
 
     /**
+     * Bounds of site_environment (site_environment_payload()): most plugins
+     * listed, longest slug (theme or plugin) and longest version, in bytes.
+     * A slug past its bound or outside SITE_ENVIRONMENT_SLUG_PATTERN leaves
+     * its plugin out, a version past its bound is sent null: never cut.
+     * 200 plugins of about 60 bytes each stay near 12 KB, sent once per
+     * full sync; a site with 30 plugins sends about 2 KB.
+     */
+    const SITE_ENVIRONMENT_MAX_PLUGINS  = 200;
+    const SITE_ENVIRONMENT_SLUG_MAX     = 100;
+    const SITE_ENVIRONMENT_VERSION_MAX  = 32;
+    const SITE_ENVIRONMENT_SLUG_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9._-]*$/';
+
+    /**
      * Longest heading text sent in rendered_structure, in characters.
      */
     const RENDERED_HEADING_TEXT_MAX = 200;
@@ -812,6 +913,148 @@ class WP2AI_REST_API extends WP2AI_Core
     const RENDERED_ANCHOR_IDS_MAX = 500;
 
     /**
+     * The landmarks that ship with the plugin, each {kind, match, value}:
+     * what marks an element as the site header or footer (see
+     * rendered_content_zone()). match is tag (the element's name), role
+     * (its whole role attribute), id (its id) or class (one of its class
+     * tokens). wp2ai can add rules through the poll (rendered_landmarks,
+     * see accept_rendered_landmarks()); none of these is ever removed.
+     *
+     *   - any theme: <header> / <footer>, role banner / contentinfo;
+     *   - Bricks: #brx-header / #brx-footer;
+     *   - Elementor Theme Builder: elementor-location-header / -footer;
+     *   - ElementsKit header and footer templates:
+     *     ekit-template-content-header / -footer (uberdepolama.com.tr);
+     *   - Avada Layout Builder: fusion-tb-header / fusion-tb-footer, and
+     *     Avada's classic footer, fusion-footer, which wraps its widget and
+     *     copyright <footer> elements (314.com.gr): those become nested
+     *     landmarks, so the page has one top-level footer.
+     */
+    const RENDERED_LANDMARK_RULES = array(
+        array('kind' => 'header', 'match' => 'tag', 'value' => 'header'),
+        array('kind' => 'header', 'match' => 'role', 'value' => 'banner'),
+        array('kind' => 'header', 'match' => 'id', 'value' => 'brx-header'),
+        array('kind' => 'header', 'match' => 'class', 'value' => 'elementor-location-header'),
+        array('kind' => 'header', 'match' => 'class', 'value' => 'ekit-template-content-header'),
+        array('kind' => 'header', 'match' => 'class', 'value' => 'fusion-tb-header'),
+        array('kind' => 'footer', 'match' => 'tag', 'value' => 'footer'),
+        array('kind' => 'footer', 'match' => 'role', 'value' => 'contentinfo'),
+        array('kind' => 'footer', 'match' => 'id', 'value' => 'brx-footer'),
+        array('kind' => 'footer', 'match' => 'class', 'value' => 'elementor-location-footer'),
+        array('kind' => 'footer', 'match' => 'class', 'value' => 'ekit-template-content-footer'),
+        array('kind' => 'footer', 'match' => 'class', 'value' => 'fusion-tb-footer'),
+        array('kind' => 'footer', 'match' => 'class', 'value' => 'fusion-footer'),
+    );
+
+    /**
+     * Option holding the last valid landmark list wp2ai sent in the poll:
+     * {version, rules}. See accept_rendered_landmarks().
+     */
+    const RENDERED_LANDMARKS_OPTION = 'wp2ai_rendered_landmarks';
+
+    /**
+     * Bounds of a landmark list sent by wp2ai: most rules, longest value,
+     * longest version. A list past any of them is ignored whole.
+     */
+    const RENDERED_LANDMARKS_MAX_RULES   = 100;
+    const RENDERED_LANDMARK_VALUE_MAX    = 100;
+    const RENDERED_LANDMARKS_VERSION_MAX = 64;
+
+    /**
+     * What a page whose zone could not be delimited reports of its top and
+     * bottom (rendered_landmark_candidates()): most elements per end, how
+     * deep under <body> they are looked for, most classes per element,
+     * longest identifier.
+     */
+    const RENDERED_CANDIDATES_MAX         = 12;
+    const RENDERED_CANDIDATES_DEPTH       = 4;
+    const RENDERED_CANDIDATE_CLASSES_MAX  = 6;
+    const RENDERED_CANDIDATE_IDENT_MAX    = 64;
+
+    /**
+     * Largest content zone HTML sent with a page read, in bytes of its JSON
+     * encoding as it travels (see rendered_zone_clean_html()). A posts page
+     * of 10 posts with their excerpts weighs about 6 KB once cleaned, a shop
+     * page of 12 products about 5 KB; 32 KB leaves room for a long landing
+     * page with a posts widget, while keeping the seo_only push of one page
+     * within what the slowest hosts sent without failing (push split report,
+     * 05/12). Past it, no HTML is sent and rendered_zone_html_reason says
+     * too_large: never a cut zone.
+     */
+    const RENDERED_ZONE_HTML_MAX_BYTES = 32768;
+
+    /**
+     * Most bytes of zone HTML one cron seo_only push carries: a page is read
+     * only while a zone of RENDERED_ZONE_HTML_MAX_BYTES still fits, the next
+     * pages wait for the next pass. Two full zones.
+     */
+    const SEO_SCRAPE_ZONE_HTML_BUDGET = 65536;
+
+    /**
+     * A page whose display comes from a template rather than its stored
+     * content (Elementor Theme Builder, a block theme template, a Bricks
+     * template) gets its zone HTML, for stored_content_empty: its stored
+     * text (the content_clean the sync sends) holds fewer than
+     * RENDERED_STORED_EMPTY_MAX_CHARS characters while its rendered zone
+     * holds at least RENDERED_ZONE_TEXT_MIN_CHARS. 100 characters is one
+     * sentence: an empty page, a placeholder line or a lone heading. 300
+     * leaves out what any template prints around an empty page (its title,
+     * a breadcrumb, a date: well under 200 characters on the themes tested)
+     * and asks for at least a short paragraph of real content.
+     */
+    const RENDERED_STORED_EMPTY_MAX_CHARS = 100;
+    const RENDERED_ZONE_TEXT_MIN_CHARS    = 300;
+
+    /**
+     * Lists a page's stored content builds at display time, by builder, as
+     * sent in display_lists (display_time_lists()): Elementor widget types
+     * (and the Atomic Editor's collection loop element), block names,
+     * Bricks element names, shortcode tags.
+     */
+    const DISPLAY_LIST_ELEMENTOR_WIDGETS = array(
+        'posts', 'portfolio', 'archive-posts', 'loop-grid', 'loop-carousel', 'sitemap',
+        'woocommerce-products', 'wc-products', 'wc-archive-products', 'woocommerce-archive-products',
+        'woocommerce-product-related', 'woocommerce-product-upsell', 'wc-categories',
+        'wp-widget-recent-posts', 'wp-widget-recent-comments', 'wp-widget-archives',
+        'wp-widget-categories', 'wp-widget-pages', 'wp-widget-rss',
+        'wp-widget-woocommerce_products', 'wp-widget-woocommerce_top_rated_products',
+        'wp-widget-woocommerce_recently_viewed_products', 'wp-widget-woocommerce_recent_reviews',
+    );
+    const DISPLAY_LIST_ELEMENTOR_ELEMENTS = array('e-collection-loop');
+    const DISPLAY_LIST_BLOCKS = array(
+        'core/query', 'core/latest-posts', 'core/latest-comments', 'core/page-list',
+        'core/archives', 'core/categories', 'core/rss',
+        'woocommerce/product-collection', 'woocommerce/all-products', 'woocommerce/product-new',
+        'woocommerce/product-on-sale', 'woocommerce/product-best-sellers', 'woocommerce/product-top-rated',
+        'woocommerce/handpicked-products', 'woocommerce/product-category', 'woocommerce/product-tag',
+        'woocommerce/products-by-attribute', 'woocommerce/product-categories', 'woocommerce/reviews-by-product',
+        'woocommerce/all-reviews', 'woocommerce/legacy-template',
+    );
+    const DISPLAY_LIST_BRICKS_ELEMENTS = array(
+        'posts', 'related-posts', 'woocommerce-products', 'product-related', 'product-upsells',
+    );
+    const DISPLAY_LIST_SHORTCODES = array(
+        'products', 'recent_products', 'featured_products', 'sale_products', 'best_selling_products',
+        'top_rated_products', 'product_category', 'product_categories', 'product_attribute',
+        'related_products', 'display-posts', 'catlist', 'ajax_load_more',
+    );
+
+    /**
+     * Deepest nesting of blocks, Elementor elements and Bricks elements
+     * display_time_lists() walks, and most reusable blocks it follows.
+     */
+    const DISPLAY_LIST_MAX_DEPTH = 32;
+    const DISPLAY_LIST_MAX_REFS  = 20;
+
+    /**
+     * The landmark rules in force for this request, built once by
+     * rendered_landmark_rules(): {version, by_match}. Null until first used.
+     *
+     * @var array|null
+     */
+    private $rendered_landmark_rules = null;
+
+    /**
      * Most SEO read warnings sent with one upsert_wp_posts request.
      *
      * The server stores at most this many per request and counts the rest as
@@ -843,6 +1086,17 @@ class WP2AI_REST_API extends WP2AI_Core
      * Failed attempts in a row after which a scrape batch is dropped.
      */
     const SEO_SCRAPE_MAX_ATTEMPTS = 5;
+
+    /**
+     * Seconds, from the start of the seo_only push of a cron pass, its
+     * transport split may take (push_seo_data()), its first try included.
+     * Same budget as the retry queue's split (PUSH_SPLIT_POST_BUDGET): no
+     * caller waits on the cron pass, and its SEO_SCRAPE_READ_BUDGET of reads
+     * plus this stays near 50 s, inside a ~60 s max_execution_time even
+     * counted in wall-clock time. A pass whose push succeeds at once spends
+     * no more than before.
+     */
+    const SEO_SCRAPE_PUSH_BUDGET = 30;
 
     /**
      * Option holding the published pages whose read failed, post ID =>
@@ -923,6 +1177,91 @@ class WP2AI_REST_API extends WP2AI_Core
      * @var array<int, string>
      */
     private $unsent_posts = array();
+
+    /**
+     * Whether the next site-scope push of this request carries
+     * site_environment: set by handle_trigger_sync() for the first page of a
+     * walk (offset 0), cleared once a request body holds it, so a full sync
+     * sends it once.
+     *
+     * @var bool
+     */
+    private $site_environment_due = false;
+
+    /**
+     * The transport split of the last push_posts() call (see
+     * push_split_chunk()): the upsert_wp_posts requests sent as smaller
+     * pieces after a transport failure, and the fewest posts of a piece that
+     * passed (null when none did). Reset by every push_posts() call; read by
+     * handle_trigger_sync() for its answer.
+     *
+     * @var array{resends: int, min_piece_posts: int|null}
+     */
+    private $push_split = array('resends' => 0, 'min_piece_posts' => null);
+
+    /**
+     * Index in PUSH_SPLIT_TIERS the next chunk of the current push_posts()
+     * call starts at: null until a split has served a chunk, then the largest
+     * piece size that passed, so the following chunk does not resend a size
+     * that just failed.
+     *
+     * @var int|null
+     */
+    private $push_split_tier = null;
+
+    /**
+     * microtime() past which the current push_posts() call starts no resend,
+     * or null when it does not split (see push_posts()).
+     *
+     * @var float|null
+     */
+    private $push_split_deadline = null;
+
+    /**
+     * Whether a single post that fails in transport stops the current
+     * push_posts() call (a site walk's page, all or nothing) or only itself,
+     * the next pieces still sent (the retry queue, whose
+     * posts are independent).
+     *
+     * @var bool
+     */
+    private $push_split_stop_on_single = true;
+
+    /**
+     * The last transport failure of the current push_posts() call, as
+     * send_upsert_request() returned it: what the call answers when its
+     * deadline stops the split.
+     *
+     * @var WP_Error|null
+     */
+    private $push_split_failure = null;
+
+    /**
+     * Posts of the last push_posts() call upsert_wp_posts confirmed with a
+     * 2xx, wp_post_id => true.
+     *
+     * @var array<int, bool>
+     */
+    private $push_sent_ids = array();
+
+    /**
+     * Posts of the last push_posts() call that count as failed: in a request
+     * upsert_wp_posts refused with an HTTP status, or sent alone and failed in
+     * transport. A post whose request failed in transport while it was not
+     * alone is in neither list: a smaller piece might have passed.
+     *
+     * @var array<int, bool>
+     */
+    private $push_failed_ids = array();
+
+    /**
+     * Key of the items the transport split cuts into pieces in the request
+     * being pushed: 'posts' for push_posts(), 'seo_data' for push_seo_data().
+     * Each item carries its wp_post_id.
+     *
+     * @var string
+     */
+    private $push_items_key = 'posts';
 
     /**
      * Whether a read of the seo_settings being built threw (the value was sent

@@ -833,7 +833,16 @@ trait WP2AI_Seo_Module
         $read_ids = array();
         $given_up = array();
         $deadline = microtime( true ) + self::SEO_SCRAPE_READ_BUDGET;
+        // Zone HTML carried so far (rendered_zone_html): a page is read only
+        // while one more zone of the largest size sent
+        // (RENDERED_ZONE_HTML_MAX_BYTES) still fits in
+        // SEO_SCRAPE_ZONE_HTML_BUDGET, so the push below never carries more
+        // than that; the next pages are read on the next pass.
+        $zone_bytes = 0;
         foreach ( $batch as $wp_post_id ) {
+            if ( $zone_bytes > 0 && $zone_bytes + self::RENDERED_ZONE_HTML_MAX_BYTES > self::SEO_SCRAPE_ZONE_HTML_BUDGET ) {
+                break;
+            }
             $remaining = $deadline - microtime( true );
             if ( $remaining < self::SEO_SCRAPE_MIN_READ_TIME ) {
                 break;
@@ -843,6 +852,9 @@ trait WP2AI_Seo_Module
             if ( $result !== null ) {
                 $seo_data[] = $result;
                 $read_ids[] = (int) $wp_post_id;
+                if ( isset( $result['rendered_zone_html'] ) ) {
+                    $zone_bytes += (int) $result['rendered_zone_html_bytes'];
+                }
                 continue;
             }
             $failure = null !== $this->page_read_failure
@@ -876,34 +888,44 @@ trait WP2AI_Seo_Module
             return;
         }
 
-        // Send scraped SEO data to Supabase (seo_only mode). Blocking: the batch
-        // only leaves the queue on the server's confirmation. An HTTP API filter
-        // that throws is a transport failure: the batch is kept and retried.
-        try {
-            $response = wp_remote_post(
-                trailingslashit( WP2AI_API_BASE_URL ) . 'upsert_wp_posts',
-                array(
-                    'timeout'  => 15,
-                    'blocking' => true,
-                    'headers'  => array( 'Content-Type' => 'application/json' ),
-                    'body'     => wp_json_encode( array(
-                        'connector_id'          => $connector_id,
-                        'connector_secret_hash' => hash( 'sha256', $connector_secret ),
-                        'seo_only'              => true,
-                        'seo_data'              => $seo_data,
-                    ) ),
-                )
-            );
-        } catch ( \Throwable $e ) {
-            $response = new WP_Error( 'http_request_failed', sprintf( 'The HTTP request to upsert_wp_posts threw %s: %s', get_class( $e ), $e->getMessage() ) );
-        }
+        // Send scraped SEO data to Supabase (seo_only mode). Blocking: a page
+        // only leaves the queue on the server's confirmation. The request is
+        // the one it always was (escaped JSON, 15 s); only when it fails in
+        // transport are its pages resent in smaller pieces, within
+        // SEO_SCRAPE_PUSH_BUDGET (push_seo_data()), as the sync push is on a
+        // host whose large pushes fail. An HTTP API filter that throws is a
+        // transport failure: the pages are kept and retried.
+        $result = $this->push_seo_data( array(
+            'connector_id'          => $connector_id,
+            'connector_secret_hash' => hash( 'sha256', $connector_secret ),
+            'seo_only'              => true,
+            'seo_data'              => $seo_data,
+        ), 15 );
 
-        $failure = $this->api_response_failure( $response );
-        if ( null === $failure ) {
+        // The pages a piece got through leave the queue, whatever happened
+        // to the others.
+        $sent = array_map( 'intval', array_keys( $this->push_sent_ids ) );
+        if ( true === $result ) {
             $this->remove_from_seo_scrape_queue( $batch );
             delete_option( self::SEO_SCRAPE_RETRY_OPTION );
             return;
         }
+        if ( ! empty( $sent ) ) {
+            $this->remove_from_seo_scrape_queue( $sent );
+        }
+        $batch      = array_values( array_diff( $batch, $sent ) );
+        $data       = $result->get_error_data();
+        $status     = is_array( $data ) && isset( $data['api_status'] ) ? (int) $data['api_status'] : 0;
+        $transport  = $this->describe_push_transport_facts( $result );
+        $resends    = (int) $this->push_split['resends'];
+        $failure    = array(
+            'status'    => $status,
+            'code'      => 0 === $status ? (string) $result->get_error_code() : ( is_array( $data ) && isset( $data['api_code'] ) ? (string) $data['api_code'] : '' ),
+            'message'   => (string) $result->get_error_message(),
+            'transient' => is_array( $data ) && isset( $data['api_transient'] ) ? (bool) $data['api_transient'] : true,
+        );
+        $described  = $this->describe_api_failure( $failure ) . $transport
+            . ( $resends > 0 ? sprintf( ', %d pieces resent, %d of %d pages confirmed', $resends, count( $sent ), count( $sent ) + count( $batch ) ) : '' );
 
         $attempts = ( isset( $retry['attempts'] ) ? (int) $retry['attempts'] : 0 ) + 1;
         if ( $attempts >= self::SEO_SCRAPE_MAX_ATTEMPTS ) {
@@ -914,7 +936,7 @@ trait WP2AI_Seo_Module
                 'wp2ai: SEO scrape batch (post IDs %s) refused by upsert_wp_posts %d times in a row, last: %s. Dropped from the local queue; the posts stay unscraped on the server and the next sync queues them again.',
                 implode( ', ', $batch ),
                 $attempts,
-                $this->describe_api_failure( $failure )
+                $described
             ) );
             return;
         }
@@ -923,13 +945,13 @@ trait WP2AI_Seo_Module
         update_option( self::SEO_SCRAPE_RETRY_OPTION, array(
             'attempts'   => $attempts,
             'next_at'    => time() + $delay,
-            'last_error' => $this->describe_api_failure( $failure ),
+            'last_error' => $described,
         ), false );
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
         error_log( sprintf(
             'wp2ai: SEO scrape batch (post IDs %s) refused by upsert_wp_posts — %s. Kept in the queue, attempt %d of %d, next try in %ds.',
             implode( ', ', $batch ),
-            $this->describe_api_failure( $failure ),
+            $described,
             $attempts,
             self::SEO_SCRAPE_MAX_ATTEMPTS,
             $delay

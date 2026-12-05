@@ -250,20 +250,45 @@ trait WP2AI_Tracking_Module
         // the push simply happens before the request ends.
         $this->finish_response_to_visitor();
 
+        // One attempt, with the short timeout, as always: under mod_php the
+        // visitor's response waits for this push. A push that fails in
+        // transport is not split here; the retry queue, which runs in the
+        // background (retry_failed_post_pushes()), splits it.
         $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post', self::POST_PUSH_TIMEOUT);
 
         if (is_wp_error($result)) {
+            // Only the posts wp2ai did not confirm: those of a chunk that
+            // passed before the failing one are not sent again.
+            $sent = array_map('intval', array_keys($this->push_sent_ids));
+            $kept = array_values(array_diff(array_map('intval', wp_list_pluck($posts, 'ID')), $sent));
+            $data = $result->get_error_data();
             // Records why a push that fails silently by design actually failed,
             // and keeps the posts for retry_failed_post_pushes(): the in-memory
             // list above is already empty, and the next full sync may be far.
+            // A transport failure is described with the same facts trigger-sync
+            // answers (transport_failure_facts()), identifiers and numbers only.
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic, not debug code; see the comment above.
             error_log(sprintf(
-                'wp2ai: save_post push failed for post IDs %s — %s. Kept for a retry by the next poll.',
-                implode(', ', wp_list_pluck($posts, 'ID')),
-                $result->get_error_message()
+                'wp2ai: save_post push failed for post IDs %s — %s%s. Kept for a retry by the next poll.',
+                implode(', ', $kept),
+                $result->get_error_message(),
+                is_array($data) && isset($data['transport_code'])
+                    ? sprintf(
+                        ' (transport %s, errno %s, %d bytes, %d posts, uploaded %s, %d ms of %d s, started at %d ms, plugins hooked on HTTP: %s)',
+                        $data['transport_code'],
+                        null === $data['transport_errno'] ? '-' : (int) $data['transport_errno'],
+                        (int) $data['failed_chunk_bytes'],
+                        (int) $data['failed_chunk_posts'],
+                        null === $data['failed_upload_bytes'] ? '-' : (int) $data['failed_upload_bytes'],
+                        (int) $data['failed_elapsed_ms'],
+                        (int) $data['failed_timeout_s'],
+                        (int) $data['failed_started_ms'],
+                        empty($data['http_hook_plugins']) ? 'none' : implode(', ', (array) $data['http_hook_plugins'])
+                    )
+                    : ''
             ));
-            $this->keep_failed_post_pushes(wp_list_pluck($posts, 'ID'));
-            return array();
+            $this->keep_failed_post_pushes($kept);
+            return array_values(array_diff($sent, array_map('intval', array_keys($this->unsent_posts))));
         }
 
         // A post left out of the batch (unreadable content) was not sent.
@@ -1341,8 +1366,10 @@ trait WP2AI_Tracking_Module
      * A post leaves the list only when upsert_wp_posts confirmed it with a 2xx,
      * or when it no longer is published content, which this push does not send
      * (the full sync indexes the other statuses).
-     * A refusal counts one attempt for each post of the request and holds the
-     * list back for api_retry_delay() — 5 min, doubling, at most 1 h; a post
+     * A push that fails in transport is resent in smaller pieces; the posts of
+     * a piece that passed leave the list. A refusal counts one attempt for
+     * each post of the refused request, a transport failure only for a post
+     * that failed alone, and holds the list back for api_retry_delay() — 5 min, doubling, at most 1 h; a post
      * refused SEO_SCRAPE_MAX_ATTEMPTS times is dropped, logged: the next full
      * sync, or its next edit, pushes it again.
      *
@@ -1373,7 +1400,10 @@ trait WP2AI_Tracking_Module
             return;
         }
 
-        $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post', self::POST_PUSH_TIMEOUT);
+        // A push that fails in transport is resent in smaller pieces
+        // (push_split_chunk()), within PUSH_SPLIT_POST_BUDGET: this runs in
+        // the poll, no caller waits for it.
+        $result = $this->push_posts($posts, $connector_id, $connector_secret, 'post', self::POST_PUSH_TIMEOUT, true, null, self::PUSH_SPLIT_POST_BUDGET);
         if (!is_wp_error($result)) {
             foreach ($posts as $post) {
                 unset($ids[(int) $post->ID]);
@@ -1382,11 +1412,28 @@ trait WP2AI_Tracking_Module
             return;
         }
 
-        $dropped = array();
-        $max     = 0;
+        // A post wp2ai confirmed leaves the list, even when another failed.
+        foreach (array_keys($this->push_sent_ids) as $id) {
+            unset($ids[(int) $id]);
+        }
+
+        // An attempt counts only for a post that was refused (HTTP) or that
+        // failed in transport alone, in a piece of one post: a post whose
+        // larger piece failed and that the budget left untried is never
+        // dropped for it. An error raised before any request (nothing marked
+        // either way, not a transport failure) counts for every post, as
+        // before the split.
+        $count_all = empty($this->push_sent_ids) && empty($this->push_failed_ids) && !$this->is_push_transport_failure($result);
+        $dropped   = array();
+        $max       = 0;
         foreach ($posts as $post) {
-            $id       = (int) $post->ID;
-            $ids[$id] = (int) $ids[$id] + 1;
+            $id = (int) $post->ID;
+            if (!isset($ids[$id])) {
+                continue;
+            }
+            if ($count_all || isset($this->push_failed_ids[$id])) {
+                $ids[$id] = (int) $ids[$id] + 1;
+            }
             if ($ids[$id] >= self::SEO_SCRAPE_MAX_ATTEMPTS) {
                 $dropped[] = $id;
                 unset($ids[$id]);
@@ -1400,7 +1447,7 @@ trait WP2AI_Tracking_Module
         // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
         error_log(sprintf(
             'wp2ai: retried push of post IDs %s refused again — %s.%s%s',
-            implode(', ', wp_list_pluck($posts, 'ID')),
+            implode(', ', array_diff(array_map('intval', wp_list_pluck($posts, 'ID')), array_map('intval', array_keys($this->push_sent_ids)))),
             $result->get_error_message(),
             empty($ids) ? '' : sprintf(' Next try in %ds.', $delay),
             empty($dropped) ? '' : sprintf(' Dropped after %d attempts: %s; the next full sync pushes them again.', self::SEO_SCRAPE_MAX_ATTEMPTS, implode(', ', $dropped))

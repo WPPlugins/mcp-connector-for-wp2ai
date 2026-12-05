@@ -37,10 +37,75 @@ trait WP2AI_Blocks_Module
      *   supported_ops       — array of op names allowed for this builder
      *   builder_constraints — plain-text notes on what is NOT allowed and why
      *
+     * A read that throws — a third-party plugin hooked on the post's meta, a
+     * builder, a page-builder widget — is answered with the plugin's own code,
+     * blocks_unreadable, and the cause, cleaned: never with WordPress's fatal
+     * error handler, which wp2ai reports to the user as a crash of their site.
+     * The answer is the whole list or that error, never part of the list:
+     * Gutenberg IDs are positional (gb-N), and a list missing an entry would
+     * hand out IDs edit_blocks resolves to other blocks.
+     *
      * @param WP_REST_Request $request REST request with post_id route param.
      * @return WP_REST_Response
      */
     public function handle_get_blocks($request)
+    {
+        try {
+            return $this->get_blocks_response($request);
+        } catch (\Throwable $e) {
+            $post_id = (int) $request->get_param('post_id');
+            $cause   = $this->describe_unreadable_blocks($e, $post_id);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: get_blocks could not read the blocks of post %d, nothing was listed — %s', $post_id, $cause));
+            return $this->error_response(
+                'blocks_unreadable',
+                "The blocks of post {$post_id} could not be read: reading them failed inside WordPress ({$cause}). Nothing is listed, since a partial list would give IDs that do not match the content. Nothing was changed on the site.",
+                500,
+                array('cause' => $cause)
+            );
+        }
+    }
+
+    /**
+     * What made GET /blocks fail, as logged and answered: the exception class,
+     * its message and, when it is inside WordPress, the file and line, cleaned
+     * as the sync cleans a post it leaves out (scrub_seo_warning_text(),
+     * scrub_seo_warning_file()): no post title or slug, no e-mail address, no
+     * absolute path. At most 300 characters.
+     *
+     * @param \Throwable $e       What the read threw.
+     * @param int        $post_id Post read.
+     * @return string
+     */
+    private function describe_unreadable_blocks($e, $post_id)
+    {
+        // The title and slug to scrub. Reading the post may be what threw in
+        // the first place: then there is nothing of it to scrub.
+        try {
+            $read = get_post((int) $post_id);
+        } catch (\Throwable $ignored) {
+            $read = null;
+        }
+        $post = (object) array(
+            'post_title' => $read ? (string) $read->post_title : '',
+            'post_name'  => $read ? (string) $read->post_name : '',
+        );
+
+        $cause = get_class($e) . ': ' . $this->scrub_seo_warning_text($e->getMessage(), $post);
+        $file  = $this->scrub_seo_warning_file($e->getFile());
+        if (null !== $file) {
+            $cause .= sprintf(' (%s:%d)', $file, (int) $e->getLine());
+        }
+        return function_exists('mb_substr') ? mb_substr($cause, 0, 300) : substr($cause, 0, 300);
+    }
+
+    /**
+     * Builds the GET /blocks answer; see handle_get_blocks().
+     *
+     * @param WP_REST_Request $request REST request with post_id route param.
+     * @return WP_REST_Response
+     */
+    private function get_blocks_response($request)
     {
         $post_id = (int) $request->get_param('post_id');
         $post    = get_post($post_id);
@@ -1038,7 +1103,7 @@ trait WP2AI_Blocks_Module
 
             case 'core/image':
                 $alt = isset($attrs['alt']) ? trim((string) $attrs['alt']) : '';
-                if (!empty($alt)) return '[image: ' . mb_strimwidth($alt, 0, 80, '...') . ']';
+                if (!empty($alt)) return '[image: ' . $this->block_preview_cut($alt, 80) . ']';
                 $url = isset($attrs['url']) ? (string) $attrs['url'] : '';
                 return '[image' . (!empty($url) ? ': ' . basename($url) : '') . ']';
 
@@ -1063,7 +1128,7 @@ trait WP2AI_Blocks_Module
             case 'core/buttons':
             case 'core/button':
                 $text = trim((string) preg_replace('/\s+/', ' ', wp_strip_all_tags(html_entity_decode($inner_html, ENT_QUOTES | ENT_HTML5, 'UTF-8'))));
-                return '[button' . (!empty($text) ? ': ' . mb_strimwidth($text, 0, 60, '...') : '') . ']';
+                return '[button' . (!empty($text) ? ': ' . $this->block_preview_cut($text, 60) : '') . ']';
         }
 
         // Try text attr keys used by FAQ/accordion/card blocks
@@ -1072,7 +1137,7 @@ trait WP2AI_Blocks_Module
             if (!empty($attrs[$key]) && is_string($attrs[$key])) {
                 $text = wp_strip_all_tags(html_entity_decode($attrs[$key], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
                 if (strlen(trim($text)) >= 3) {
-                    return mb_strimwidth(trim($text), 0, 120, '...');
+                    return $this->block_preview_cut(trim($text), 120);
                 }
             }
         }
@@ -1080,7 +1145,33 @@ trait WP2AI_Blocks_Module
         // Fall back to innerHTML
         $text = wp_strip_all_tags(html_entity_decode($inner_html, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
         $text = (string) preg_replace('/\s+/', ' ', trim($text));
-        return mb_strimwidth($text, 0, 120, '...');
+        return $this->block_preview_cut($text, 120);
+    }
+
+    /**
+     * Cuts a block preview to a display width, '...' included.
+     *
+     * mb_strimwidth() whenever PHP has mbstring, so the previews stay exactly
+     * what they were. Without mbstring — a PHP setting some hosts leave
+     * unchecked, on which WordPress runs normally — mb_strimwidth() does not
+     * exist and WordPress does not polyfill it: calling it was a fatal error on
+     * every GET /blocks. The cut then counts characters with mb_strlen() and
+     * mb_substr(), which WordPress does polyfill (wp-includes/compat.php).
+     *
+     * @param string $text  Plain text.
+     * @param int    $width Maximum width, the trailing '...' included.
+     * @return string
+     */
+    private function block_preview_cut($text, $width)
+    {
+        $text = (string) $text;
+        if (function_exists('mb_strimwidth')) {
+            return mb_strimwidth($text, 0, $width, '...');
+        }
+        if (mb_strlen($text, 'UTF-8') <= $width) {
+            return $text;
+        }
+        return mb_substr($text, 0, max(0, $width - 3), 'UTF-8') . '...';
     }
 
     /**
@@ -1482,9 +1573,9 @@ trait WP2AI_Blocks_Module
                 : $this->el_widget_addressable_fields((string) $el['id'], $widget_type, $el['settings']);
 
             foreach ($entries as $entry) {
-                $preview = mb_strimwidth(
+                $preview = $this->block_preview_cut(
                     (string) preg_replace('/\s+/', ' ', trim(wp_strip_all_tags(html_entity_decode($entry['value'], ENT_QUOTES | ENT_HTML5, 'UTF-8')))),
-                    0, 120, '...'
+                    120
                 );
 
                 $block = array(
@@ -1735,9 +1826,9 @@ trait WP2AI_Blocks_Module
             if ($field === null) continue;
 
             $raw_value = isset($el['settings'][$field]) && is_scalar($el['settings'][$field]) ? (string) $el['settings'][$field] : '';
-            $preview   = mb_strimwidth(
+            $preview   = $this->block_preview_cut(
                 (string) preg_replace('/\s+/', ' ', trim(wp_strip_all_tags(html_entity_decode($raw_value, ENT_QUOTES | ENT_HTML5, 'UTF-8')))),
-                0, 120, '...'
+                120
             );
 
             $block = array(
@@ -1797,9 +1888,9 @@ trait WP2AI_Blocks_Module
             $html    = $m[0];
             $is_h    = !empty($m[2]); // heading match group
             $type    = $is_h ? 'heading' : 'paragraph';
-            $preview = mb_strimwidth(
+            $preview = $this->block_preview_cut(
                 (string) preg_replace('/\s+/', ' ', trim(wp_strip_all_tags(html_entity_decode($html, ENT_QUOTES | ENT_HTML5, 'UTF-8')))),
-                0, 120, '...'
+                120
             );
 
             $entry = array(

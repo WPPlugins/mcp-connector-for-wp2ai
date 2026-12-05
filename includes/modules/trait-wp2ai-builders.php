@@ -593,6 +593,241 @@ trait WP2AI_Builders_Module
     }
 
     /**
+     * How many characters of text a post's stored content holds, read as the
+     * sync reads it for content_clean (detect_builder(),
+     * resolve_content_source(), extract_content_text(), tags stripped),
+     * entities decoded and whitespace collapsed. Null when it cannot be read:
+     * the extraction renders blocks and shortcodes and reads builder data,
+     * third-party code; a throw is logged, never a 0 taken for an empty page.
+     *
+     * @param int $post_id Post ID.
+     * @return int|null
+     */
+    private function stored_content_chars_guarded($post_id)
+    {
+        $post_id = (int) $post_id;
+        try {
+            $post = get_post($post_id);
+            if (!$post instanceof WP_Post) {
+                return null;
+            }
+            $editor = $this->detect_builder($post_id, (string) $post->post_content);
+            $source = $this->resolve_content_source($post_id, $editor);
+            $text   = $this->extract_content_text($post_id, (string) $post->post_content, $editor, $source['json'] ?: null);
+            return $this->text_chars(wp_strip_all_tags((string) $text));
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the stored text of post %d could not be measured — %s: %s in %s:%d. Its zone HTML is sent only for its other reasons.', $post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+            return null;
+        }
+    }
+
+    /**
+     * Characters of a text once its entities are decoded and its whitespace
+     * collapsed (mb_strlen, which WordPress provides when mbstring is
+     * missing).
+     *
+     * @param string $text Text, without tags.
+     * @return int
+     */
+    private function text_chars($text)
+    {
+        $text = html_entity_decode((string) $text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $one  = preg_replace('/\s+/u', ' ', $text);
+        // Invalid UTF-8: preg_replace() gives null; the text is counted as is.
+        $text = trim(null === $one ? $text : $one);
+        return mb_strlen($text, 'UTF-8');
+    }
+
+    /**
+     * display_lists: the lists a post's stored content builds when the page
+     * is displayed, so its text alone does not show what the visitor sees.
+     * Read from what the post's builder renders (detect_builder()):
+     *   elementor  its _elementor_data: widget types in
+     *              DISPLAY_LIST_ELEMENTOR_WIDGETS, elements in
+     *              DISPLAY_LIST_ELEMENTOR_ELEMENTS ("elementor:<type>");
+     *   bricks     its content elements: names in
+     *              DISPLAY_LIST_BRICKS_ELEMENTS ("bricks:<name>"), and any
+     *              element with a query loop ("bricks:query-loop");
+     *   otherwise  post_content's blocks, nested ones and synced patterns
+     *              (core/block) included: names in DISPLAY_LIST_BLOCKS
+     *              ("block:<name>");
+     * and, in each, the shortcodes of DISPLAY_LIST_SHORTCODES it holds
+     * ("shortcode:<tag>"). Identifiers only, sorted, without duplicates; an
+     * empty array when there is none. What is stored is reported, whether
+     * or not the plugin that renders it is active.
+     *
+     * Third-party reads (post meta and block filters any plugin can hook)
+     * are guarded one by one: one that throws makes the whole fact unknown,
+     * null, logged — never a partial list taken for complete.
+     *
+     * @param int $post_id Post ID.
+     * @return string[]|null
+     */
+    private function display_time_lists_guarded($post_id)
+    {
+        $post_id = (int) $post_id;
+        $failed  = false;
+        $read    = function ($what, callable $fn) use ($post_id, &$failed) {
+            if ($failed) {
+                return null;
+            }
+            try {
+                return $fn();
+            } catch (\Throwable $e) {
+                $failed = true;
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: display lists of post %d not read — %s threw %s: %s in %s:%d. display_lists is sent null.', $post_id, $what, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+                return null;
+            }
+        };
+
+        $post = $read('get_post', function () use ($post_id) { return get_post($post_id); });
+        if (!$post instanceof WP_Post) {
+            return null;
+        }
+        $content = (string) $post->post_content;
+        $builder = $read('detect_builder (post meta)', function () use ($post_id, $content) { return $this->detect_builder($post_id, $content); });
+        if ($failed) {
+            return null;
+        }
+
+        $found = array();
+        if ('elementor' === $builder) {
+            $json = (string) $read('get_elementor_json (_elementor_data)', function () use ($post_id) { return $this->get_elementor_json($post_id); });
+            $data = json_decode($json, true);
+            if (is_array($data)) {
+                $this->display_lists_elementor($data, $found, 0);
+            }
+            $this->display_lists_shortcodes($json, $found);
+        } elseif ('bricks' === $builder) {
+            $elements = $read('get_bricks_elements (_bricks_page_content_2)', function () use ($post_id) { return $this->get_bricks_elements($post_id, 'content'); });
+            foreach ((array) $elements as $element) {
+                if (!is_array($element)) {
+                    continue;
+                }
+                $name = isset($element['name']) ? (string) $element['name'] : '';
+                if (in_array($name, self::DISPLAY_LIST_BRICKS_ELEMENTS, true)) {
+                    $found['bricks:' . $name] = true;
+                }
+                if (!empty($element['settings']['hasLoop'])) {
+                    $found['bricks:query-loop'] = true;
+                }
+            }
+            $encoded = wp_json_encode((array) $elements, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            $this->display_lists_shortcodes(is_string($encoded) ? $encoded : '', $found);
+        } else {
+            $this->display_lists_shortcodes($content, $found);
+            if (false !== strpos($content, '<!-- wp:')) {
+                $blocks = $read('parse_blocks', function () use ($content) { return parse_blocks($content); });
+                $refs   = array();
+                $this->display_lists_blocks((array) $blocks, $found, $refs, 0, $read);
+            }
+        }
+        if ($failed) {
+            return null;
+        }
+        $lists = array_keys($found);
+        sort($lists, SORT_STRING);
+        return array_values(array_map('strval', $lists));
+    }
+
+    /**
+     * display_time_lists_guarded() over Elementor elements.
+     *
+     * @param array $elements Elements.
+     * @param array $found    Identifier => true.
+     * @param int   $depth    Nesting depth.
+     * @return void
+     */
+    private function display_lists_elementor(array $elements, array &$found, $depth)
+    {
+        if ($depth > self::DISPLAY_LIST_MAX_DEPTH) {
+            return;
+        }
+        foreach ($elements as $element) {
+            if (!is_array($element)) {
+                continue;
+            }
+            $el_type = isset($element['elType']) ? (string) $element['elType'] : '';
+            $widget  = isset($element['widgetType']) ? (string) $element['widgetType'] : '';
+            if ('widget' === $el_type && in_array($widget, self::DISPLAY_LIST_ELEMENTOR_WIDGETS, true)) {
+                $found['elementor:' . $widget] = true;
+            }
+            if (in_array($el_type, self::DISPLAY_LIST_ELEMENTOR_ELEMENTS, true)) {
+                $found['elementor:' . $el_type] = true;
+            }
+            if (!empty($element['elements']) && is_array($element['elements'])) {
+                $this->display_lists_elementor($element['elements'], $found, $depth + 1);
+            }
+        }
+    }
+
+    /**
+     * display_time_lists_guarded() over parsed blocks, following synced
+     * patterns (core/block) at most DISPLAY_LIST_MAX_REFS times.
+     *
+     * @param array    $blocks Parsed blocks.
+     * @param array    $found  Identifier => true.
+     * @param array    $refs   Synced patterns followed, ID => true.
+     * @param int      $depth  Nesting depth.
+     * @param callable $read   Guard of display_time_lists_guarded().
+     * @return void
+     */
+    private function display_lists_blocks(array $blocks, array &$found, array &$refs, $depth, callable $read)
+    {
+        if ($depth > self::DISPLAY_LIST_MAX_DEPTH) {
+            return;
+        }
+        foreach ($blocks as $block) {
+            if (!is_array($block)) {
+                continue;
+            }
+            $name = isset($block['blockName']) ? (string) $block['blockName'] : '';
+            if (in_array($name, self::DISPLAY_LIST_BLOCKS, true)) {
+                $found['block:' . $name] = true;
+            }
+            if ('core/block' === $name && !empty($block['attrs']['ref']) && count($refs) < self::DISPLAY_LIST_MAX_REFS) {
+                $ref = (int) $block['attrs']['ref'];
+                if ($ref > 0 && !isset($refs[$ref])) {
+                    $refs[$ref] = true;
+                    $pattern = $read('get_post (synced pattern ' . $ref . ')', function () use ($ref) { return get_post($ref); });
+                    if ($pattern instanceof WP_Post && 'wp_block' === $pattern->post_type) {
+                        $inner = (string) $pattern->post_content;
+                        $this->display_lists_shortcodes($inner, $found);
+                        $parsed = $read('parse_blocks (synced pattern ' . $ref . ')', function () use ($inner) { return parse_blocks($inner); });
+                        $this->display_lists_blocks((array) $parsed, $found, $refs, $depth + 1, $read);
+                    }
+                }
+            }
+            if (!empty($block['innerBlocks']) && is_array($block['innerBlocks'])) {
+                $this->display_lists_blocks($block['innerBlocks'], $found, $refs, $depth + 1, $read);
+            }
+        }
+    }
+
+    /**
+     * The DISPLAY_LIST_SHORTCODES a text holds, as "shortcode:<tag>"; an
+     * escaped one ([[tag]]) does not count.
+     *
+     * @param string $text  Stored content, or a builder's data as JSON.
+     * @param array  $found Identifier => true.
+     * @return void
+     */
+    private function display_lists_shortcodes($text, array &$found)
+    {
+        if ('' === (string) $text || false === strpos((string) $text, '[')) {
+            return;
+        }
+        $tags = implode('|', array_map(function ($t) { return preg_quote($t, '/'); }, self::DISPLAY_LIST_SHORTCODES));
+        if (preg_match_all('/(?<!\[)\[(' . $tags . ')(?=[\s\]\/\\\\])/', (string) $text, $m)) {
+            foreach ($m[1] as $tag) {
+                $found['shortcode:' . $tag] = true;
+            }
+        }
+    }
+
+    /**
      * Resolves the actual content source for a post.
      *
      * For most posts the content source is the post itself (source_id = null).

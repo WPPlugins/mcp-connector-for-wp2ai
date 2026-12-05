@@ -458,7 +458,7 @@ trait WP2AI_Patch_Module
                 $h1_count     = preg_match_all('/<h1[\s>]/i', $patched_content);
                 $section_count = preg_match_all('/<h[2-4][\s>]/i', $patched_content);
                 $placeholder_patterns = array('lorem ipsum', 'votre texte', '[content]', '[title]', 'insert text', 'text here', 'title here');
-                $lower_text   = mb_strtolower($plain_text);
+                $lower_text   = $this->text_to_lower($plain_text);
                 $has_placeholder = false;
                 foreach ($placeholder_patterns as $pattern) {
                     if (strpos($lower_text, $pattern) !== false) {
@@ -629,7 +629,68 @@ trait WP2AI_Patch_Module
      */
     private function unit_text($unit)
     {
-        return mb_strtolower($this->normalize_for_matching(serialize_block($unit)), 'UTF-8');
+        return $this->text_to_lower($this->normalize_for_matching(serialize_block($unit)), 'UTF-8');
+    }
+
+    /**
+     * Lower case, as mb_strtolower() gives it.
+     *
+     * mb_strtolower() whenever PHP has mbstring, called exactly as before —
+     * with the encoding when one is given, without it otherwise — so the
+     * result is byte for byte what it was. Without mbstring, a PHP setting
+     * some hosts leave unchecked and on which WordPress runs normally,
+     * mb_strtolower() does not exist and WordPress does not polyfill it:
+     * every patch-content was a fatal error. The text is then lowered without
+     * depending on the locale: ASCII, Latin-1, Latin Extended-A, Greek and
+     * Cyrillic capitals, the scripts site content is written in; any other
+     * character is kept as it is.
+     *
+     * @param string      $text     Text.
+     * @param string|null $encoding Encoding passed to mb_strtolower(), if any.
+     * @return string
+     */
+    private function text_to_lower($text, $encoding = null)
+    {
+        $text = (string) $text;
+        if (function_exists('mb_strtolower')) {
+            return null === $encoding ? mb_strtolower($text) : mb_strtolower($text, $encoding);
+        }
+
+        // ASCII first, independently of setlocale() (strtolower() follows it
+        // before PHP 8.2 and can break UTF-8 bytes under a single-byte locale).
+        $text = strtr($text, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz');
+
+        // Every capital handled below is a two-byte UTF-8 sequence.
+        $lowered = preg_replace_callback('/[\x{00C0}-\x{042F}]/u', function ($m) {
+            $cp = ((ord($m[0][0]) & 0x1F) << 6) | (ord($m[0][1]) & 0x3F);
+            if (($cp >= 0xC0 && $cp <= 0xDE && 0xD7 !== $cp)          // À-Þ, × excepted
+                || ($cp >= 0x391 && $cp <= 0x3A9 && 0x3A2 !== $cp)    // Α-Ω
+                || ($cp >= 0x410 && $cp <= 0x42F)) {                  // А-Я
+                $cp += 0x20;
+            } elseif ($cp >= 0x400 && $cp <= 0x40F) {                 // Ѐ-Џ
+                $cp += 0x50;
+            } elseif (0x130 === $cp) {                                // İ
+                $cp = 0x69;
+            } elseif (0x178 === $cp) {                                // Ÿ
+                $cp = 0xFF;
+            } elseif (($cp >= 0x100 && $cp <= 0x137) || ($cp >= 0x14A && $cp <= 0x177)) {
+                $cp += (0 === $cp % 2) ? 1 : 0;                       // Ā-ķ, Ŋ-ŷ: capital even
+            } elseif (($cp >= 0x139 && $cp <= 0x148) || ($cp >= 0x179 && $cp <= 0x17E)) {
+                $cp += (1 === $cp % 2) ? 1 : 0;                       // Ĺ-ň, Ź-ž: capital odd
+            } elseif (0x386 === $cp) {                                // Ά
+                $cp = 0x3AC;
+            } elseif ($cp >= 0x388 && $cp <= 0x38A) {                 // Έ-Ί
+                $cp += 0x25;
+            } elseif (0x38C === $cp) {                                // Ό
+                $cp = 0x3CC;
+            } elseif (0x38E === $cp || 0x38F === $cp) {               // Ύ, Ώ
+                $cp += 0x3F;
+            }
+            return $cp < 0x80 ? chr($cp) : chr(0xC0 | ($cp >> 6)) . chr(0x80 | ($cp & 0x3F));
+        }, $text);
+
+        // Not valid UTF-8: the ASCII lowering is what can be done.
+        return is_string($lowered) ? $lowered : $text;
     }
 
     /**
@@ -667,7 +728,7 @@ trait WP2AI_Patch_Module
      */
     private function find_anchor_unit(array $units, $anchor, $min_length)
     {
-        $needle = mb_strtolower($this->normalize_for_matching((string) $anchor), 'UTF-8');
+        $needle = $this->text_to_lower($this->normalize_for_matching((string) $anchor), 'UTF-8');
         if (mb_strlen($needle, 'UTF-8') < $min_length) {
             return array('code' => 'anchor_too_short', 'reason' => 'anchor text too short — ambiguity risk');
         }
@@ -764,7 +825,7 @@ trait WP2AI_Patch_Module
             }
             $text = $this->unit_text($units[$i]);
             foreach ($keywords as $kw) {
-                if (false !== strpos($text, mb_strtolower($kw, 'UTF-8'))) {
+                if (false !== strpos($text, $this->text_to_lower($kw, 'UTF-8'))) {
                     return $i;
                 }
             }

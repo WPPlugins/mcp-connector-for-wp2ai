@@ -3,7 +3,7 @@
  * Plugin Name: MCP Connector for wp2ai
  * Plugin URI: https://wp2ai.io
  * Description: The WordPress MCP server that protects your sites from AI mistakes. Nothing is published without your approval. Undo anything in one click.
- * Version: 0.6.145
+ * Version: 0.6.146
  * Author: webNdev
  * Author URI: https://webndev.io
  * License: GPLv2 or later
@@ -18,7 +18,7 @@ if (! defined('ABSPATH')) {
 }
 
 if (! defined('WP2AI_CONNECTOR_VERSION')) {
-    define('WP2AI_CONNECTOR_VERSION', '0.6.145');
+    define('WP2AI_CONNECTOR_VERSION', '0.6.146');
 }
 
 if (! defined('WP2AI_CONNECTOR_PATH')) {

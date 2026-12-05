@@ -62,52 +62,90 @@ trait WP2AI_Rendered_Page_Module
             'Cache-Control' => 'no-cache, no-store, max-age=0',
             'Pragma'        => 'no-cache',
         );
-        // A covered one is lifted for this read alone, by a read pass
-        // (WP2AI_Read_Pass): single-use, bound to this address, valid for
-        // this read's time. Never logged, never sent to wp2ai.
-        $pass = empty( $solutions ) ? null : WP2AI_Read_Pass::issue( $url, $timeout );
-        if ( null !== $pass ) {
-            $headers[ WP2AI_Read_Pass::HEADER ] = $pass['token'];
-        }
 
-        $response = wp_remote_get( $url, array(
-            'timeout'    => max( 1, (int) $timeout ),
-            'user-agent' => 'wp2ai-scraper/1.0 (+https://app.wp2ai.io)',
-            'headers'    => $headers,
-        ) );
-        unset( $headers[ WP2AI_Read_Pass::HEADER ] );
+        // Redirects are never followed by the HTTP client: what another page
+        // answers is never taken for this one (rendered_redirect()). Only a
+        // redirect to this same page under its canonical form is followed
+        // (rendered_redirect_same_page()), at most twice, within the read's
+        // own time.
+        $deadline = microtime( true ) + max( 1, (int) $timeout );
+        $hops     = 0;
+        $facts    = null;
+        while ( true ) {
+            $hop_timeout = 0 === $hops ? max( 1, (int) $timeout ) : (int) ceil( $deadline - microtime( true ) );
+            if ( $hop_timeout < 1 ) {
+                return $this->page_read_failed( 'timeout', null, 'no time left to follow the redirect to the canonical address', $page_url, $facts );
+            }
 
-        $seen  = null !== $pass ? WP2AI_Read_Pass::settle( $pass ) : array( 'honored' => false, 'consulted' => array() );
-        $facts = empty( $solutions ) ? null : $this->maintenance_facts(
-            $solutions,
-            null === $pass ? 'unavailable' : ( $seen['honored'] ? 'honored' : 'not_received' ),
-            $seen['consulted']
-        );
+            // A covered one is lifted for this read alone, by a read pass
+            // (WP2AI_Read_Pass): single-use, bound to this address, valid for
+            // this read's time. Never logged, never sent to wp2ai. A followed
+            // redirect is a new request: it carries a pass of its own.
+            $pass = empty( $solutions ) ? null : WP2AI_Read_Pass::issue( $url, $hop_timeout );
+            if ( null !== $pass ) {
+                $headers[ WP2AI_Read_Pass::HEADER ] = $pass['token'];
+            }
 
-        if ( is_wp_error( $response ) ) {
-            $message = (string) $response->get_error_message();
-            // cURL error 28 / "Operation timed out": the site did not answer in time.
-            $cause = preg_match( '/timed out|cURL error 28\b/i', $message ) ? 'timeout' : 'transport';
-            return $this->page_read_failed( $cause, null, $response->get_error_code() . ': ' . $message, $page_url, $facts );
-        }
+            $response = wp_remote_get( $url, array(
+                'timeout'     => $hop_timeout,
+                'redirection' => 0,
+                'user-agent'  => 'wp2ai-scraper/1.0 (+https://app.wp2ai.io)',
+                'headers'     => $headers,
+            ) );
+            unset( $headers[ WP2AI_Read_Pass::HEADER ] );
 
-        $status = (int) wp_remote_retrieve_response_code( $response );
-        $html   = (string) wp_remote_retrieve_body( $response );
+            $seen  = null !== $pass ? WP2AI_Read_Pass::settle( $pass ) : array( 'honored' => false, 'consulted' => array() );
+            $facts = empty( $solutions ) ? null : $this->maintenance_facts(
+                $solutions,
+                null === $pass ? 'unavailable' : ( $seen['honored'] ? 'honored' : 'not_received' ),
+                $seen['consulted']
+            );
 
-        // A maintenance or coming-soon page answers in place of the post
-        // (with a 503, or a 200): reading it would record that page's title
-        // and description as the post's.
-        $served = WP2AI_Maintenance::served_by( $status, $html, (string) wp_remote_retrieve_header( $response, 'retry-after' ) );
-        if ( null !== $served ) {
-            return $this->page_read_failed( 'maintenance', $status, sprintf( 'maintenance or coming-soon page served (%s, HTTP %d)', $served, $status ), $page_url,
-                null !== $facts ? $facts : $this->maintenance_facts( array( array( 'id' => $served, 'mode' => null, 'covered' => false ) ), 'none', array() ) );
+            if ( is_wp_error( $response ) ) {
+                $message = (string) $response->get_error_message();
+                // cURL error 28 / "Operation timed out": the site did not answer in time.
+                $cause = preg_match( '/timed out|cURL error 28\b/i', $message ) ? 'timeout' : 'transport';
+                return $this->page_read_failed( $cause, null, $response->get_error_code() . ': ' . $message, $page_url, $facts );
+            }
+
+            $status = (int) wp_remote_retrieve_response_code( $response );
+            $html   = (string) wp_remote_retrieve_body( $response );
+
+            // A maintenance or coming-soon page answers in place of the post
+            // (with a 503, or a 200): reading it would record that page's title
+            // and description as the post's.
+            $served = WP2AI_Maintenance::served_by( $status, $html, (string) wp_remote_retrieve_header( $response, 'retry-after' ) );
+            if ( null !== $served ) {
+                return $this->page_read_failed( 'maintenance', $status, sprintf( 'maintenance or coming-soon page served (%s, HTTP %d)', $served, $status ), $page_url,
+                    null !== $facts ? $facts : $this->maintenance_facts( array( array( 'id' => $served, 'mode' => null, 'covered' => false ) ), 'none', array() ) );
+            }
+
+            // The same page under its canonical form (a server or WordPress
+            // redirect that may never reach the plugin, so before the pass
+            // check below): read there.
+            $redirect = $this->rendered_redirect( $response, $status, $url );
+            if ( null !== $redirect && $hops < 2 && $this->rendered_redirect_same_page( $page_url, $redirect['location'] ) ) {
+                $url = add_query_arg( 'wp2ai_fresh', wp_generate_uuid4(), $redirect['location'] );
+                ++$hops;
+                continue;
+            }
+            break;
         }
 
         // A covered solution is active but the pass never reached WordPress
         // (a page or host cache answered, a proxy dropped the header): what
-        // came back cannot be taken for the post.
+        // came back cannot be taken for the post. A redirect that did not go
+        // through WordPress with the pass may be the maintenance page's own.
         if ( null !== $facts && ! $seen['honored'] ) {
             return $this->page_read_failed( 'maintenance', $status, sprintf( '%s active: the read pass did not reach WordPress (%s)', implode( ', ', array_column( $solutions, 'id' ) ), $facts['pass'] ), $page_url, $facts );
+        }
+
+        // The page sends visitors elsewhere (a redirection rule, a moved page,
+        // WooCommerce's checkout with an empty cart): a fact about the page,
+        // reported as such; nothing measured on the destination is sent.
+        if ( null !== $redirect ) {
+            $fact = $this->rendered_redirect_fact( $redirect, $page_url );
+            return $this->page_read_failed( 'redirect', $status, sprintf( 'HTTP %d redirect to %s', $status, $fact['same_site'] ? $fact['path'] . ' on this site' : 'another site' ), $page_url, $facts, $fact );
         }
 
         if ( $status < 200 || $status >= 300 ) {
@@ -148,7 +186,19 @@ trait WP2AI_Rendered_Page_Module
         // rendered_has_media, rendered_action_elements, rendered_anchor_ids:
         // facts read from this same HTML, null when they cannot be read with
         // certainty. Never a reason for the read above to fail.
-        $signals = $this->rendered_page_signals( $html, $page_url, (int) $wp_post_id );
+        // display_lists: the lists the post's stored content builds at
+        // display time, on every read page (an empty array when none, null
+        // when they could not be read); with whether the page is the posts
+        // page or a WooCommerce page, they decide whether its zone is sent
+        // as HTML (rendered_zone_html_reasons()). So does a stored content
+        // nearly empty under a zone that is not (stored_content_empty),
+        // measured only when the zone holds enough text to qualify.
+        $lists   = $this->display_time_lists_guarded( (int) $wp_post_id );
+        $stored  = function () use ( $wp_post_id ) {
+            return $this->stored_content_chars_guarded( (int) $wp_post_id );
+        };
+        $signals = $this->rendered_page_signals( $html, $page_url, (int) $wp_post_id, $this->rendered_zone_html_reasons( (int) $wp_post_id, $lists ), $stored );
+        $signals['display_lists'] = $lists;
 
         // Read while a maintenance or coming-soon page is active: which one,
         // and whether this read lifted it. Absent on a site without one.
@@ -203,9 +253,11 @@ trait WP2AI_Rendered_Page_Module
      * @param string   $url         Permalink read, without the cache-busting parameter.
      * @param array|null $maintenance maintenance_facts(), when a maintenance or
      *                                coming-soon page was active or served.
+     * @param array|null $redirect    rendered_redirect_fact(), when the page
+     *                                answered with a redirect (cause redirect).
      * @return null
      */
-    private function page_read_failed( $cause, $http_status, $detail, $url, $maintenance = null )
+    private function page_read_failed( $cause, $http_status, $detail, $url, $maintenance = null, $redirect = null )
     {
         $this->page_read_failure = array(
             'cause'       => (string) $cause,
@@ -216,7 +268,118 @@ trait WP2AI_Rendered_Page_Module
         if ( null !== $maintenance ) {
             $this->page_read_failure['maintenance'] = $maintenance;
         }
+        if ( null !== $redirect ) {
+            $this->page_read_failure['redirect'] = $redirect;
+        }
         return null;
+    }
+
+    /**
+     * The redirect a page read was answered with, or null when the answer is
+     * not one: a 301, 302, 303, 307 or 308 with a Location header.
+     *
+     * @param array|WP_Error $response    wp_remote_get() answer.
+     * @param int            $status      Its HTTP status.
+     * @param string         $request_url Address that was requested, a relative Location is resolved against it.
+     * @return array|null { status: int, location: string (absolute) }
+     */
+    private function rendered_redirect( $response, $status, $request_url )
+    {
+        if ( ! in_array( (int) $status, array( 301, 302, 303, 307, 308 ), true ) ) {
+            return null;
+        }
+        $location = wp_remote_retrieve_header( $response, 'location' );
+        if ( is_array( $location ) ) {
+            $location = (string) reset( $location );
+        }
+        $location = trim( (string) $location );
+        if ( '' === $location ) {
+            return null;
+        }
+        return array(
+            'status'   => (int) $status,
+            'location' => WP_Http::make_absolute_url( $location, (string) $request_url ),
+        );
+    }
+
+    /**
+     * Whether a redirect leads to the page itself under its canonical form,
+     * the one redirect a read follows: only a trailing slash added or removed,
+     * http turned into https, or www. added to the host. Same port, same path
+     * otherwise, same query (the wp2ai_fresh parameter aside), no credentials.
+     * Never https to http, a host losing www., another path or another query:
+     * those may be another page, or the same page under a weaker address.
+     *
+     * @param string $page_url The post's permalink.
+     * @param string $location Absolute destination of the redirect.
+     * @return bool
+     */
+    private function rendered_redirect_same_page( $page_url, $location )
+    {
+        $from = wp_parse_url( (string) $page_url );
+        $to   = wp_parse_url( (string) $location );
+        if ( ! is_array( $from ) || ! is_array( $to ) || empty( $from['host'] ) || empty( $to['host'] ) || isset( $to['user'] ) || isset( $to['pass'] ) ) {
+            return false;
+        }
+        $from_scheme = strtolower( isset( $from['scheme'] ) ? $from['scheme'] : '' );
+        $to_scheme   = strtolower( isset( $to['scheme'] ) ? $to['scheme'] : '' );
+        if ( $to_scheme !== $from_scheme && ! ( 'http' === $from_scheme && 'https' === $to_scheme ) ) {
+            return false;
+        }
+        $from_host = strtolower( $from['host'] );
+        $to_host   = strtolower( $to['host'] );
+        if ( $to_host !== $from_host && $to_host !== 'www.' . $from_host ) {
+            return false;
+        }
+        if ( ( isset( $from['port'] ) ? (int) $from['port'] : 0 ) !== ( isset( $to['port'] ) ? (int) $to['port'] : 0 ) ) {
+            return false;
+        }
+        $from_path = rtrim( isset( $from['path'] ) ? $from['path'] : '', '/' );
+        $to_path   = rtrim( isset( $to['path'] ) ? $to['path'] : '', '/' );
+        if ( $to_path !== $from_path ) {
+            return false;
+        }
+        $query = function ( array $parts ) {
+            $vars = array();
+            if ( isset( $parts['query'] ) ) {
+                parse_str( $parts['query'], $vars );
+            }
+            unset( $vars['wp2ai_fresh'] );
+            ksort( $vars );
+            return $vars;
+        };
+        return $query( $from ) === $query( $to );
+    }
+
+    /**
+     * What wp2ai is told of a redirect: identifiers only, never the full
+     * destination address of another site nor any query string.
+     *
+     * @param array  $redirect rendered_redirect().
+     * @param string $page_url The post's permalink.
+     * @return array { status: int, same_site: bool, path: string|null }
+     *               path: the destination path on this site (no query, no
+     *               fragment), null when the destination is another site.
+     */
+    private function rendered_redirect_fact( array $redirect, $page_url )
+    {
+        $bare = function ( $host ) {
+            $host = strtolower( (string) $host );
+            return 0 === strpos( $host, 'www.' ) ? substr( $host, 4 ) : $host;
+        };
+        $to        = wp_parse_url( (string) $redirect['location'] );
+        $to        = is_array( $to ) ? $to : array();
+        $same_site = isset( $to['host'] ) && '' !== $to['host'] && $bare( $to['host'] ) === $bare( wp_parse_url( (string) $page_url, PHP_URL_HOST ) );
+        $path      = null;
+        if ( $same_site ) {
+            $path = preg_replace( '/[\x00-\x1F\x7F]/', '', isset( $to['path'] ) && '' !== $to['path'] ? (string) $to['path'] : '/' );
+            $path = substr( $path, 0, 255 );
+        }
+        return array(
+            'status'    => (int) $redirect['status'],
+            'same_site' => $same_site,
+            'path'      => $path,
+        );
     }
 
     /**
@@ -249,6 +412,8 @@ trait WP2AI_Rendered_Page_Module
      * retries (api_retry_delay(): 5 min, doubling, at most 1 h), up to
      * PAGE_READ_MAX_ATTEMPTS failures in a row. Shared by the cron read and
      * sync-and-scrape, so a page failing on both is not hammered by either.
+     * A redirect (cause redirect) is a fact about the page, not a failure that
+     * may pass: the page leaves the local read queue at once, its count reset.
      *
      * Never throws: option filters any plugin can hook are guarded, and a
      * failure to keep the count only loses the backoff, logged.
@@ -257,18 +422,19 @@ trait WP2AI_Rendered_Page_Module
      * @param array $failure    $this->page_read_failure.
      * @param string $path      'cron' | 'sync-and-scrape', for the log.
      * @return bool Whether the page is still to be read (false once
-     *              PAGE_READ_MAX_ATTEMPTS is reached: the count is reset).
+     *              PAGE_READ_MAX_ATTEMPTS is reached, or on a redirect: the count is reset).
      */
     private function note_page_read_failure( $wp_post_id, array $failure, $path )
     {
         $wp_post_id = (int) $wp_post_id;
         $attempts   = 1;
-        $retry      = true;
+        $settled    = 'redirect' === $failure['cause'];
+        $retry      = ! $settled;
         try {
             $failures = (array) get_option( self::PAGE_READ_FAILURES_OPTION, array() );
             $previous = isset( $failures[ $wp_post_id ]['attempts'] ) ? (int) $failures[ $wp_post_id ]['attempts'] : 0;
             $attempts = $previous + 1;
-            if ( $attempts >= self::PAGE_READ_MAX_ATTEMPTS ) {
+            if ( $settled || $attempts >= self::PAGE_READ_MAX_ATTEMPTS ) {
                 unset( $failures[ $wp_post_id ] );
                 $retry = false;
             } else {
@@ -292,9 +458,11 @@ trait WP2AI_Rendered_Page_Module
             $failure['cause'],
             $failure['detail'],
             '' !== $failure['url'] ? ' at ' . $failure['url'] : '',
-            $retry
+            $settled
+                ? 'The page redirects: left out of the local read queue; reported to wp2ai.'
+                : ( $retry
                 ? sprintf( 'Read again in %d min (failure %d of %d); reported to wp2ai.', (int) round( $this->api_retry_delay( $attempts ) / 60 ), $attempts, self::PAGE_READ_MAX_ATTEMPTS )
-                : sprintf( 'Failed %d times in a row: left out of the local read queue; reported to wp2ai, which reads it again later.', $attempts )
+                : sprintf( 'Failed %d times in a row: left out of the local read queue; reported to wp2ai, which reads it again later.', $attempts ) )
         ) );
 
         return $retry;
@@ -491,12 +659,40 @@ trait WP2AI_Rendered_Page_Module
      * null is logged with the URL; an undelimited zone also names the active
      * theme, so its markup can be looked at.
      *
-     * @param string $html       Page HTML.
-     * @param string $url        Permalink read, without the cache-busting parameter.
-     * @param int    $wp_post_id WordPress post ID, for the log.
+     * Then the facts of the read itself (rendered_read_facts()): the landmark
+     * list applied, what the page shows at its top and bottom when no zone
+     * could be delimited, and the zone's HTML for the pages that need it.
+     *
+     * @param string   $html          Page HTML.
+     * @param string   $url           Permalink read, without the cache-busting parameter.
+     * @param int      $wp_post_id    WordPress post ID, for the log.
+     * @param string[] $zone_html_for Why the zone's HTML is sent
+     *                                (rendered_zone_html_reasons()); empty: not sent.
+     * @param callable|null $stored_chars The stored text's length
+     *                                (stored_content_chars_guarded()), measured
+     *                                only when needed; null: not considered.
      * @return array See rendered_page_signals_unknown().
      */
-    private function rendered_page_signals($html, $url, $wp_post_id)
+    private function rendered_page_signals($html, $url, $wp_post_id, array $zone_html_for = array(), $stored_chars = null)
+    {
+        $doc     = null;
+        $zone    = null;
+        $signals = $this->rendered_page_zone_signals($html, $url, $wp_post_id, $doc, $zone);
+        return $this->rendered_read_facts($signals, $doc, $zone, $zone_html_for, $url, $wp_post_id, $stored_chars);
+    }
+
+    /**
+     * The signals of rendered_page_signals(), as they were before the facts
+     * of the read: their values do not depend on them.
+     *
+     * @param string           $html       Page HTML.
+     * @param string           $url        Permalink read.
+     * @param int              $wp_post_id WordPress post ID, for the log.
+     * @param DOMDocument|null $doc        Set to the parsed page, when it parsed.
+     * @param array|null       $zone       Set to rendered_content_zone(), when it ran.
+     * @return array
+     */
+    private function rendered_page_zone_signals($html, $url, $wp_post_id, &$doc, &$zone)
     {
         // rendered_structure and rendered_signals_unknown_reason are sent only
         // for a page that was read. rendered_structure is null when the content
@@ -578,6 +774,485 @@ trait WP2AI_Rendered_Page_Module
             error_log(sprintf('wp2ai: rendered page of post %d: headings not measured — %s: %s in %s:%d, at %s. rendered_structure is sent null; the page read itself stands.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
         }
         return $signals;
+    }
+
+    /**
+     * The facts of a page read, added after its signals:
+     *   rendered_landmarks_version    string|null  the version of wp2ai's
+     *       landmark list the read applied, null when there is none; on
+     *       every read page.
+     *   rendered_landmark_candidates  {top, bottom}  only when no zone could
+     *       be delimited for want of a landmark (no_header_landmark,
+     *       no_footer_landmark, footer_before_header, extra_landmark):
+     *       rendered_landmark_candidates().
+     * And, only when $zone_html_for is not empty:
+     *   rendered_zone_html            string|null  the content zone as
+     *       cleaned HTML (rendered_zone_clean_html()), null when not sent;
+     *   rendered_zone_html_reason     string|null  why it is null: no_zone
+     *       (the zone could not be delimited, rendered_signals_unknown_reason
+     *       says why), too_large (over RENDERED_ZONE_HTML_MAX_BYTES),
+     *       page_too_large, unparsable, exception; null when sent;
+     *   rendered_zone_html_bytes      int|null  its size as sent (JSON), also
+     *       when too_large;
+     *   rendered_zone_html_for        string[]  $zone_html_for, and
+     *       stored_content_empty when the stored text ($stored_chars) holds
+     *       fewer than RENDERED_STORED_EMPTY_MAX_CHARS characters while the
+     *       zone holds at least RENDERED_ZONE_TEXT_MIN_CHARS: a page a
+     *       template renders. Only a delimited zone can qualify.
+     *
+     * Never throws: a part that fails is left out or null, logged.
+     *
+     * @param array            $signals       rendered_page_zone_signals().
+     * @param DOMDocument|null $doc           Parsed page, null when it did not parse.
+     * @param array|null       $zone          rendered_content_zone(), null when it did not run.
+     * @param string[]         $zone_html_for Why the zone's HTML is sent.
+     * @param string           $url           Permalink read, for the log.
+     * @param int              $wp_post_id    WordPress post ID, for the log.
+     * @param callable|null    $stored_chars  See rendered_page_signals().
+     * @return array
+     */
+    private function rendered_read_facts(array $signals, $doc, $zone, array $zone_html_for, $url, $wp_post_id, $stored_chars = null)
+    {
+        $signals['rendered_landmarks_version'] = $this->rendered_landmark_rules()['version'];
+
+        $landmark_codes = array('no_header_landmark', 'no_footer_landmark', 'footer_before_header', 'extra_landmark');
+        if ($doc instanceof DOMDocument && is_array($zone) && null === $zone['zone'] && in_array($zone['code'], $landmark_codes, true)) {
+            try {
+                $signals['rendered_landmark_candidates'] = $this->rendered_landmark_candidates($doc);
+            } catch (\Throwable $e) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: rendered page of post %d: landmark candidates not read — %s: %s in %s:%d, at %s. Not sent.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
+            }
+        }
+
+        // A page a template renders: its zone is cleaned once here, and its
+        // stored text measured only when the zone holds enough text.
+        $clean = null;
+        if (is_callable($stored_chars) && $doc instanceof DOMDocument && is_array($zone) && null !== $zone['zone']) {
+            try {
+                $clean = $this->rendered_zone_clean_html($zone['zone']);
+                if ($this->text_chars(wp_strip_all_tags($clean)) >= self::RENDERED_ZONE_TEXT_MIN_CHARS) {
+                    $chars = call_user_func($stored_chars);
+                    if (null !== $chars && $chars < self::RENDERED_STORED_EMPTY_MAX_CHARS && !in_array('stored_content_empty', $zone_html_for, true)) {
+                        $zone_html_for[] = 'stored_content_empty';
+                    }
+                }
+            } catch (Throwable $e) {
+                $clean = null;
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: rendered page of post %d: whether a template renders it could not be read — %s: %s in %s:%d, at %s. Its zone HTML is sent only for its other reasons.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
+            }
+        }
+
+        if (empty($zone_html_for)) {
+            return $signals;
+        }
+        $html   = null;
+        $bytes  = null;
+        $reason = null;
+        if (!$doc instanceof DOMDocument) {
+            $reason = 'too_large' === $signals['rendered_signals_unknown_reason'] ? 'page_too_large'
+                : ('unparsable' === $signals['rendered_signals_unknown_reason'] ? 'unparsable' : 'exception');
+        } elseif (!is_array($zone)) {
+            $reason = 'exception';
+        } elseif (null === $zone['zone']) {
+            $reason = 'no_zone';
+        } else {
+            try {
+                if (null === $clean) {
+                    $clean = $this->rendered_zone_clean_html($zone['zone']);
+                }
+                $json  = wp_json_encode($clean);
+                if (!is_string($json)) {
+                    $reason = 'exception';
+                    // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                    error_log(sprintf('wp2ai: rendered page of post %d: its zone HTML could not be encoded as JSON, at %s. rendered_zone_html is sent null.', (int) $wp_post_id, $url));
+                } else {
+                    $bytes = strlen($json);
+                    if ($bytes > self::RENDERED_ZONE_HTML_MAX_BYTES) {
+                        $reason = 'too_large';
+                        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                        error_log(sprintf('wp2ai: rendered page of post %d: zone HTML of %d bytes, over the %d-byte limit, at %s. rendered_zone_html is sent null, too_large.', (int) $wp_post_id, $bytes, self::RENDERED_ZONE_HTML_MAX_BYTES, $url));
+                    } else {
+                        $html = $clean;
+                    }
+                }
+            } catch (\Throwable $e) {
+                $reason = 'exception';
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log(sprintf('wp2ai: rendered page of post %d: zone HTML not built — %s: %s in %s:%d, at %s. rendered_zone_html is sent null.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine(), $url));
+            }
+        }
+        $signals['rendered_zone_html']        = $html;
+        $signals['rendered_zone_html_reason'] = $reason;
+        $signals['rendered_zone_html_bytes']  = $bytes;
+        $signals['rendered_zone_html_for']    = array_values($zone_html_for);
+        return $signals;
+    }
+
+    /**
+     * What a page whose zone could not be delimited shows at the top and at
+     * the bottom of its <body>, for wp2ai to recognise a builder's header or
+     * footer: identifiers only, never text.
+     *
+     * The elements at most RENDERED_CANDIDATES_DEPTH levels under <body>
+     * (scripts, styles, icons and other non-containers left out):
+     *   top     the first RENDERED_CANDIDATES_MAX in document order;
+     *   bottom  the RENDERED_CANDIDATES_MAX that end last, the last first —
+     *           so the outermost wrappers of the page's end come before
+     *           what they hold.
+     * Each {depth, tag, id, classes, role}: depth 1 for a child of <body>;
+     * id and role null when absent; at most RENDERED_CANDIDATE_CLASSES_MAX
+     * classes. An identifier longer than RENDERED_CANDIDATE_IDENT_MAX is
+     * left out, never cut.
+     *
+     * @param DOMDocument $doc Parsed page.
+     * @return array{top: array[], bottom: array[]}
+     */
+    private function rendered_landmark_candidates(DOMDocument $doc)
+    {
+        $body = $doc->getElementsByTagName('body')->item(0);
+        if (!$body instanceof DOMElement) {
+            return array('top' => array(), 'bottom' => array());
+        }
+        $skip = array('script', 'style', 'link', 'meta', 'noscript', 'template', 'svg', 'br', 'hr', 'img', 'picture', 'input', 'iframe', 'source');
+        $pre  = array();
+        $post = array();
+        $walk = function (DOMElement $parent, $depth) use (&$walk, &$pre, &$post, $skip) {
+            foreach ($parent->childNodes as $child) {
+                if (!$child instanceof DOMElement || in_array(strtolower($child->nodeName), $skip, true)) {
+                    continue;
+                }
+                $pre[] = array($child, $depth);
+                if ($depth < self::RENDERED_CANDIDATES_DEPTH) {
+                    $walk($child, $depth + 1);
+                }
+                $post[] = array($child, $depth);
+            }
+        };
+        $walk($body, 1);
+
+        $describe = function (array $item) {
+            list($el, $depth) = $item;
+            $ident = function ($value) {
+                $value = trim((string) $value);
+                return ('' === $value || strlen($value) > self::RENDERED_CANDIDATE_IDENT_MAX || !preg_match('//u', $value)) ? null : $value;
+            };
+            $classes = array();
+            foreach ($this->rendered_classes($el) as $class) {
+                $class = $ident($class);
+                if (null !== $class && !in_array($class, $classes, true)) {
+                    $classes[] = $class;
+                    if (count($classes) >= self::RENDERED_CANDIDATE_CLASSES_MAX) {
+                        break;
+                    }
+                }
+            }
+            $role = $ident(strtolower($el->getAttribute('role')));
+            return array(
+                'depth'   => (int) $depth,
+                'tag'     => strtolower($el->nodeName),
+                'id'      => $ident($el->getAttribute('id')),
+                'classes' => $classes,
+                'role'    => $role,
+            );
+        };
+        return array(
+            'top'    => array_map($describe, array_slice($pre, 0, self::RENDERED_CANDIDATES_MAX)),
+            'bottom' => array_map($describe, array_slice(array_reverse($post), 0, self::RENDERED_CANDIDATES_MAX)),
+        );
+    }
+
+    /**
+     * Why a page's content zone is sent as HTML with its read: the facts
+     * that make its display come from more than its own stored content.
+     *   posts_page                 the static posts page (is_static_posts_page());
+     *   woocommerce_page:<role>    a WooCommerce page (detect_woocommerce_page_role());
+     *   display_lists              its stored content builds lists at
+     *                              display time (display_lists not empty);
+     *   display_lists_unknown      they could not be read (display_lists null).
+     * Empty for any other page: nothing is sent. Which pages wp2ai judges
+     * on the zone is wp2ai's decision; these are only the facts.
+     *
+     * Never throws: a fact that cannot be read is left out, logged.
+     *
+     * @param int           $wp_post_id WordPress post ID.
+     * @param string[]|null $lists      display_time_lists_guarded().
+     * @return string[]
+     */
+    private function rendered_zone_html_reasons($wp_post_id, $lists)
+    {
+        $reasons = array();
+        try {
+            $post = get_post((int) $wp_post_id);
+            if ($post instanceof WP_Post) {
+                if ($this->is_static_posts_page($post)) {
+                    $reasons[] = 'posts_page';
+                }
+                $role = $this->detect_woocommerce_page_role($post);
+                if (null !== $role) {
+                    $reasons[] = 'woocommerce_page:' . $role;
+                }
+            }
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: whether post %d is the posts page or a WooCommerce page could not be read — %s: %s in %s:%d. Its zone HTML is sent only if its display lists call for it.', (int) $wp_post_id, get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+        }
+        if (null === $lists) {
+            $reasons[] = 'display_lists_unknown';
+        } elseif (!empty($lists)) {
+            $reasons[] = 'display_lists';
+        }
+        return $reasons;
+    }
+
+    /**
+     * The content zone as cleaned HTML that wp2ai's checks read as they read
+     * a post's content: headings, paragraphs, lists, tables, quotes, figures
+     * and their captions, emphasis, links with their href, images with their
+     * alt (when the page gives one). Nothing else is kept:
+     *   - left out with what they hold: scripts, styles, <noscript>,
+     *     <template>, <svg>, forms and their controls, buttons, embedded
+     *     frames and players, and anything not displayed
+     *     (rendered_is_displayed());
+     *   - unwrapped, their content kept: every other element (<div>,
+     *     <section>, <span>...); the text a container holds outside any
+     *     paragraph becomes a <p>, so no two blocks' words run together;
+     *   - no attribute but href on <a> (javascript: links lose it) and alt
+     *     on <img>.
+     * Whitespace is collapsed; empty elements are dropped.
+     *
+     * @param DOMElement[] $zone rendered_content_zone(), in document order.
+     * @return string
+     */
+    private function rendered_zone_clean_html(array $zone)
+    {
+        $in_zone = new SplObjectStorage();
+        foreach ($zone as $el) {
+            $in_zone->attach($el);
+        }
+        // The zone's roots: its elements whose parent is not in it. All that
+        // a root holds is in the zone (a subtree is contiguous, and an
+        // element holding the footer is never in it).
+        $html = '';
+        $run  = '';
+        foreach ($zone as $el) {
+            if ($el->parentNode instanceof DOMElement && $in_zone->contains($el->parentNode)) {
+                continue;
+            }
+            // A root under an element that is not displayed is not shown.
+            if (!$this->rendered_is_displayed($el)) {
+                continue;
+            }
+            $this->rendered_clean_node($el, false, $html, $run);
+        }
+        $html .= $this->rendered_clean_flush_run($run);
+        $html  = preg_replace(array('/[ ]{2,}/', "/\n{2,}/", "/ ?\n ?/"), array(' ', "\n", "\n"), $html);
+        return trim((string) $html);
+    }
+
+    /**
+     * Elements rendered_zone_clean_html() keeps, and those it leaves out
+     * with all they hold.
+     *
+     * @return array{block: string[], text: string[], inline: string[], drop: string[], unwrap_block: string[]}
+     */
+    private function rendered_clean_tags()
+    {
+        static $tags = null;
+        if (null !== $tags) {
+            return $tags;
+        }
+        return $tags = array(
+            // Kept, their content read as blocks.
+            'block'        => array('ul', 'ol', 'dl', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'blockquote', 'figure'),
+            // Kept, their content read as text.
+            'text'         => array('h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'li', 'dt', 'dd', 'td', 'th', 'caption', 'figcaption', 'pre'),
+            // Kept inside text.
+            'inline'       => array('a', 'strong', 'em', 'b', 'i', 'code', 'br', 'img'),
+            'drop'         => array('script', 'style', 'noscript', 'template', 'svg', 'form', 'button', 'input', 'select', 'textarea', 'option', 'label',
+                'iframe', 'object', 'embed', 'video', 'audio', 'canvas', 'map', 'dialog', 'head', 'link', 'meta'),
+            // Not kept, but they separate what they hold from what is around.
+            'unwrap_block' => array('div', 'section', 'article', 'main', 'header', 'footer', 'aside', 'nav', 'address', 'details', 'summary',
+                'center', 'hgroup', 'fieldset', 'picture', 'search'),
+        );
+    }
+
+    /**
+     * Appends one node to the cleaned HTML (rendered_zone_clean_html()).
+     *
+     * @param DOMNode $node    Node.
+     * @param bool    $in_text Whether it sits inside a kept text element.
+     * @param string  $out     Cleaned HTML so far (blocks).
+     * @param string  $run     Inline content not yet put in a block, outside text.
+     * @return void
+     */
+    private function rendered_clean_node(DOMNode $node, $in_text, &$out, &$run)
+    {
+        if (XML_TEXT_NODE === $node->nodeType || XML_CDATA_SECTION_NODE === $node->nodeType) {
+            $text = $this->rendered_clean_text((string) $node->nodeValue);
+            if ($in_text) {
+                $out .= $text;
+            } else {
+                $run .= $text;
+            }
+            return;
+        }
+        if (!$node instanceof DOMElement) {
+            return;
+        }
+        $tags = $this->rendered_clean_tags();
+        $tag  = strtolower($node->nodeName);
+        if (in_array($tag, $tags['drop'], true) || !$this->rendered_is_displayed_self($node)) {
+            return;
+        }
+
+        if (in_array($tag, $tags['inline'], true)) {
+            $piece = $this->rendered_clean_inline($node);
+            if ($in_text) {
+                $out .= $piece;
+            } else {
+                $run .= $piece;
+            }
+            return;
+        }
+
+        $is_block  = in_array($tag, $tags['block'], true);
+        $is_text   = in_array($tag, $tags['text'], true);
+        $is_unwrap = in_array($tag, $tags['unwrap_block'], true);
+
+        if ($in_text) {
+            // Inside a paragraph, a heading or a list item: only text and
+            // inline elements, blocks set apart by a space.
+            $inner = '';
+            $none  = '';
+            foreach ($node->childNodes as $child) {
+                $this->rendered_clean_node($child, true, $inner, $none);
+            }
+            $out .= ($is_block || $is_text || $is_unwrap) ? ' ' . $inner . ' ' : $inner;
+            return;
+        }
+
+        if (!$is_block && !$is_text && !$is_unwrap) {
+            // An inline element unwrapped (<span>, <small>...): its content
+            // joins the run around it.
+            $none = '';
+            foreach ($node->childNodes as $child) {
+                $this->rendered_clean_node($child, false, $none, $run);
+            }
+            $out .= $none;
+            return;
+        }
+
+        $out .= $this->rendered_clean_flush_run($run);
+        $inner     = '';
+        $inner_run = '';
+        foreach ($node->childNodes as $child) {
+            $this->rendered_clean_node($child, $is_text, $inner, $inner_run);
+        }
+        $inner .= $this->rendered_clean_flush_run($inner_run);
+        if ($is_unwrap) {
+            $out .= $inner;
+            return;
+        }
+        $inner = trim($inner);
+        if ('' === wp_strip_all_tags($inner) && false === strpos($inner, '<img')) {
+            return;
+        }
+        $out .= '<' . $tag . '>' . $inner . '</' . $tag . ">\n";
+    }
+
+    /**
+     * An inline element kept by rendered_zone_clean_html(): <a> with its
+     * href, <img> with its alt, <br>, emphasis and code with their text.
+     *
+     * @param DOMElement $el Element.
+     * @return string
+     */
+    private function rendered_clean_inline(DOMElement $el)
+    {
+        $tag = strtolower($el->nodeName);
+        if ('br' === $tag) {
+            return '<br>';
+        }
+        if ('img' === $tag) {
+            return $el->hasAttribute('alt')
+                ? '<img alt="' . htmlspecialchars(trim(preg_replace('/\s+/', ' ', $el->getAttribute('alt'))), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">'
+                : '<img>';
+        }
+        $inner = '';
+        $none  = '';
+        foreach ($el->childNodes as $child) {
+            $this->rendered_clean_node($child, true, $inner, $none);
+        }
+        if ('a' === $tag) {
+            $href = trim($el->getAttribute('href'));
+            if ('' === $href || preg_match('/^\s*javascript:/i', $href)) {
+                return $inner;
+            }
+            // A link the page built from the address it was read at (an
+            // add-to-cart link, a pagination link) carries this read's
+            // cache-busting parameter: left out, so the zone is the same
+            // from one read to the next.
+            $stripped = preg_replace(array('/([?&])wp2ai_fresh=[^&#]*(?:&|(?=#)|$)/', '/[?&](?=#|$)/'), array('$1', ''), $href);
+            if (is_string($stripped)) {
+                $href = $stripped;
+            }
+            if ('' === wp_strip_all_tags($inner) && false === strpos($inner, '<img')) {
+                $inner = '';
+            }
+            return '<a href="' . htmlspecialchars($href, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '">' . $inner . '</a>';
+        }
+        return '' === trim($inner) ? $inner : '<' . $tag . '>' . $inner . '</' . $tag . '>';
+    }
+
+    /**
+     * Inline content left outside any block, as a paragraph — nothing when
+     * it shows neither text nor an image. Empties the run.
+     *
+     * @param string $run Inline content.
+     * @return string
+     */
+    private function rendered_clean_flush_run(&$run)
+    {
+        $piece = trim($run);
+        $run   = '';
+        if ('' === wp_strip_all_tags($piece) && false === strpos($piece, '<img')) {
+            return '';
+        }
+        return '<p>' . $piece . "</p>\n";
+    }
+
+    /**
+     * A text node's text for the cleaned HTML: escaped, whitespace collapsed
+     * to one space (kept at the ends, so words stay apart).
+     *
+     * @param string $text Text.
+     * @return string
+     */
+    private function rendered_clean_text($text)
+    {
+        // Invalid UTF-8 makes the /u pattern fail: collapse bytewise then.
+        $collapsed = preg_replace('/\s+/u', ' ', $text);
+        if (null === $collapsed) {
+            $collapsed = preg_replace('/\s+/', ' ', $text);
+        }
+        return htmlspecialchars((string) $collapsed, ENT_NOQUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    /**
+     * Whether an element itself is displayed, its ancestors aside: the test
+     * of rendered_is_displayed() on this element alone.
+     *
+     * @param DOMElement $el Element.
+     * @return bool
+     */
+    private function rendered_is_displayed_self(DOMElement $el)
+    {
+        return !(in_array(strtolower($el->nodeName), array('script', 'style', 'svg', 'noscript', 'template'), true)
+            || $el->hasAttribute('hidden')
+            || 'true' === strtolower($el->getAttribute('aria-hidden'))
+            || array_intersect($this->rendered_classes($el), array('screen-reader-text', 'sr-only', 'elementor-screen-only', 'visually-hidden')));
     }
 
     /**
@@ -756,15 +1431,19 @@ trait WP2AI_Rendered_Page_Module
      * the site header and the start of the site footer, in document order,
      * whatever the builder or theme.
      *
-     * The header and footer are found from standard landmarks only:
+     * The header and footer are found from known landmarks only
+     * (rendered_landmark_kind()): the built-in ones (RENDERED_LANDMARK_RULES)
+     * and those wp2ai added (accept_rendered_landmarks()), e.g.
      *   - Elementor Theme Builder: class elementor-location-header / -footer;
      *   - Bricks: id brx-header / brx-footer;
+     *   - ElementsKit: class ekit-template-content-header / -footer;
+     *   - Avada: class fusion-tb-header, fusion-tb-footer / fusion-footer;
      *   - block themes: header / footer template parts, which are <header> /
      *     <footer> elements with class wp-block-template-part;
      *   - any theme: a <header> / <footer> element, or role="banner" /
-     *     role="contentinfo", at the top level — not inside article, aside,
-     *     main, nav or section (an article's own header or footer), nor inside
-     *     another landmark.
+     *     role="contentinfo",
+     * at the top level — not inside article, aside, main, nav or section (an
+     * article's own header or footer), nor inside another landmark.
      *
      * The site header is the first header landmark, the site footer the last
      * footer landmark. Content can itself be rendered in a <header> or
@@ -978,17 +1657,148 @@ trait WP2AI_Rendered_Page_Module
      */
     private function rendered_landmark_kind(DOMElement $el)
     {
-        $tag     = strtolower($el->nodeName);
-        $role    = strtolower(trim($el->getAttribute('role')));
-        $id      = $el->getAttribute('id');
-        $classes = $this->rendered_classes($el);
-        if ('header' === $tag || 'banner' === $role || 'brx-header' === $id || in_array('elementor-location-header', $classes, true)) {
+        $by_match = $this->rendered_landmark_rules()['by_match'];
+        $kinds    = array();
+        $tag      = strtolower($el->nodeName);
+        if (isset($by_match['tag'][$tag])) {
+            $kinds += $by_match['tag'][$tag];
+        }
+        $role = strtolower(trim($el->getAttribute('role')));
+        if ('' !== $role && isset($by_match['role'][$role])) {
+            $kinds += $by_match['role'][$role];
+        }
+        $id = $el->getAttribute('id');
+        if ('' !== $id && isset($by_match['id'][$id])) {
+            $kinds += $by_match['id'][$id];
+        }
+        foreach ($this->rendered_classes($el) as $class) {
+            if (isset($by_match['class'][$class])) {
+                $kinds += $by_match['class'][$class];
+            }
+        }
+        // A header rule wins over a footer rule, as it always has.
+        if (isset($kinds['header'])) {
             return 'header';
         }
-        if ('footer' === $tag || 'contentinfo' === $role || 'brx-footer' === $id || in_array('elementor-location-footer', $classes, true)) {
-            return 'footer';
+        return isset($kinds['footer']) ? 'footer' : null;
+    }
+
+    /**
+     * The landmark rules in force: the built-in ones
+     * (RENDERED_LANDMARK_RULES) and, on top, those of the last valid list
+     * wp2ai sent (RENDERED_LANDMARKS_OPTION). Built once per request.
+     *
+     * A list that cannot be read (an option filter that throws, a value
+     * that does not validate) leaves the built-in rules alone, logged.
+     *
+     * @return array{version: string|null, by_match: array<string, array<string, array<string, true>>>}
+     *         version: the remote list applied, null when none; by_match:
+     *         match => value => kinds.
+     */
+    private function rendered_landmark_rules()
+    {
+        if (null !== $this->rendered_landmark_rules) {
+            return $this->rendered_landmark_rules;
         }
-        return null;
+        $rules   = self::RENDERED_LANDMARK_RULES;
+        $version = null;
+        try {
+            $stored = $this->validate_rendered_landmarks(get_option(self::RENDERED_LANDMARKS_OPTION, null));
+            if (null !== $stored) {
+                $rules   = array_merge($rules, $stored['rules']);
+                $version = $stored['version'];
+            }
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the landmark list from wp2ai could not be read — %s: %s in %s:%d. The built-in landmarks apply alone.', get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+        }
+        $by_match = array('tag' => array(), 'role' => array(), 'id' => array(), 'class' => array());
+        foreach ($rules as $rule) {
+            $by_match[$rule['match']][$rule['value']][$rule['kind']] = true;
+        }
+        $this->rendered_landmark_rules = array('version' => $version, 'by_match' => $by_match);
+        return $this->rendered_landmark_rules;
+    }
+
+    /**
+     * A landmark list as wp2ai sends it in the poll, checked:
+     * {version: string, rules: [{kind, match, value}]}, kind header or
+     * footer, match class, id, tag or role, value an identifier — no
+     * whitespace, at most RENDERED_LANDMARK_VALUE_MAX characters; a tag or
+     * role made of letters, digits and dashes, lowercased, never html, head
+     * or body. At most RENDERED_LANDMARKS_MAX_RULES rules (an empty list is
+     * valid: no rule on top of the built-in ones). Anything else, or one
+     * rule wrong, gives null: the list is taken whole or not at all.
+     *
+     * @param mixed $value Decoded rendered_landmarks.
+     * @return array{version: string, rules: array[]}|null
+     */
+    private function validate_rendered_landmarks($value)
+    {
+        if (!is_array($value) || !isset($value['version'], $value['rules']) || !is_string($value['version']) || !is_array($value['rules'])) {
+            return null;
+        }
+        $version = trim($value['version']);
+        if ('' === $version || strlen($version) > self::RENDERED_LANDMARKS_VERSION_MAX || !preg_match('/^[\x21-\x7e]+$/', $version)) {
+            return null;
+        }
+        if (count($value['rules']) > self::RENDERED_LANDMARKS_MAX_RULES) {
+            return null;
+        }
+        $rules = array();
+        foreach ($value['rules'] as $rule) {
+            if (!is_array($rule) || !isset($rule['kind'], $rule['match'], $rule['value'])
+                || !is_string($rule['kind']) || !is_string($rule['match']) || !is_string($rule['value'])
+                || !in_array($rule['kind'], array('header', 'footer'), true)
+                || !in_array($rule['match'], array('class', 'id', 'tag', 'role'), true)) {
+                return null;
+            }
+            $v = $rule['value'];
+            if ('' === $v || strlen($v) > self::RENDERED_LANDMARK_VALUE_MAX || preg_match('/[\s\x00-\x1f\x7f]/', $v)) {
+                return null;
+            }
+            if (in_array($rule['match'], array('tag', 'role'), true)) {
+                $v = strtolower($v);
+                if (!preg_match('/^[a-z][a-z0-9-]*$/', $v) || ('tag' === $rule['match'] && in_array($v, array('html', 'head', 'body'), true))) {
+                    return null;
+                }
+            }
+            $rules[] = array('kind' => $rule['kind'], 'match' => $rule['match'], 'value' => $v);
+        }
+        return array('version' => $version, 'rules' => $rules);
+    }
+
+    /**
+     * Takes the landmark list of a get_pending_events answer
+     * (rendered_landmarks), when there is one: a valid list replaces the one
+     * kept (RENDERED_LANDMARKS_OPTION), whatever its version — wp2ai owns
+     * it, and the built-in rules stay whatever it says. An absent field
+     * keeps the last list; an invalid one is ignored, logged, and keeps it
+     * too. Never throws: the poll goes on.
+     *
+     * @param mixed $body Decoded poll answer.
+     * @return void
+     */
+    private function accept_rendered_landmarks($body)
+    {
+        if (!is_array($body) || !array_key_exists('rendered_landmarks', $body)) {
+            return;
+        }
+        try {
+            $list = $this->validate_rendered_landmarks($body['rendered_landmarks']);
+            if (null === $list) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+                error_log('wp2ai: the landmark list sent with the poll is not valid; ignored, the last valid one and the built-in landmarks stay in force.');
+                return;
+            }
+            if ($list !== $this->validate_rendered_landmarks(get_option(self::RENDERED_LANDMARKS_OPTION, null))) {
+                update_option(self::RENDERED_LANDMARKS_OPTION, $list, false);
+            }
+            $this->rendered_landmark_rules = null;
+        } catch (\Throwable $e) {
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: the landmark list sent with the poll could not be kept — %s: %s in %s:%d. The last one stays in force.', get_class($e), $e->getMessage(), $e->getFile(), $e->getLine()));
+        }
     }
 
     /**

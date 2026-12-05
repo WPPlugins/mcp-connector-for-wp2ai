@@ -81,6 +81,8 @@ delete_option('wp2ai_post_processing_abandons');
 delete_option('wp2ai_template_changes');
 delete_option('wp2ai_pending_revocation');
 delete_option('wp2ai_revocation_unconfirmed');
+// The landmark list wp2ai sent for the page reads.
+delete_option('wp2ai_rendered_landmarks');
 // The state of the one-time repair of duplicated product metas.
 delete_option('wp2ai_product_meta_repair');
 delete_transient('wp2ai_product_meta_repair_lock');
@@ -107,9 +109,10 @@ foreach ((array) $wp2ai_pairing_options as $wp2ai_option) {
 }
 
 // Read passes no request presented (WP2AI_Read_Pass), and what a request let
-// through saw, kept as a transient.
+// through saw, kept as a transient; and the answer a sync page that outlasted
+// the cron walk's wait kept for it (keep_late_loopback_answer()).
 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall: names of wp2ai's own options, by prefix.
-$wp2ai_read_passes = $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like('wp2ai_read_pass_') . '%', $wpdb->esc_like('_transient_wp2ai_read_seen_') . '%'));
+$wp2ai_read_passes = $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like('wp2ai_read_pass_') . '%', $wpdb->esc_like('_transient_wp2ai_read_seen_') . '%', $wpdb->esc_like('_transient_wp2ai_lb_') . '%'));
 foreach ((array) $wp2ai_read_passes as $wp2ai_option) {
     if (0 === strpos($wp2ai_option, '_transient_')) {
         delete_transient(substr($wp2ai_option, strlen('_transient_')));

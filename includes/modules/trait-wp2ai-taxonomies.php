@@ -98,6 +98,9 @@ trait WP2AI_Taxonomies_Module
             return $this->error_response('invalid_taxonomy', "Taxonomy '{$taxonomy}' does not exist.", 400);
         }
 
+        // Ordered by name, ties broken by term id (order_term_ties_by_id()):
+        // two terms may share a name, and without a total order a walk of the
+        // pages could give one of them twice and skip the other.
         $args = array(
             'taxonomy'   => $taxonomy,
             'hide_empty' => false,
@@ -105,6 +108,13 @@ trait WP2AI_Taxonomies_Module
             'offset'     => ($page - 1) * $per_page,
             'orderby'    => 'name',
             'order'      => 'ASC',
+            'wp2ai_order_ties_by_id' => true,
+            // On a hierarchical taxonomy WordPress would otherwise fetch every
+            // term and slice the page in PHP. With hide_empty false, no
+            // child_of, no parent and no pad_counts, hierarchical only decides
+            // where the page is cut: the terms, their order and the total are
+            // the same, and the page is limited in SQL.
+            'hierarchical'           => false,
         );
 
         if (!empty($search)) {
@@ -112,14 +122,33 @@ trait WP2AI_Taxonomies_Module
         }
 
         // The total counts the same terms as the page: with a search, only
-        // the matching ones, so has_more stops at the last match.
+        // the matching ones, so has_more stops at the last match. A count
+        // query is never hierarchical in WordPress: nothing to pass here.
         $count_args = array('taxonomy' => $taxonomy, 'hide_empty' => false);
         if (!empty($search)) {
             $count_args['search'] = $search;
         }
 
-        $terms = get_terms($args);
-        $total = wp_count_terms($count_args);
+        // Both calls run the term query filters of other plugins: what they
+        // throw is answered as an error, never as a partial list.
+        $tie_break = array($this, 'order_term_ties_by_id');
+        add_filter('terms_clauses', $tie_break, PHP_INT_MAX, 3);
+        try {
+            $terms = get_terms($args);
+            $total = wp_count_terms($count_args);
+        } catch (\Throwable $e) {
+            $cause = $this->describe_term_list_failure($e);
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+            error_log(sprintf('wp2ai: get_taxonomy_terms could not list the terms of taxonomy %s, page %d, nothing was listed — %s', $taxonomy, $page, $cause));
+            return $this->error_response(
+                'terms_unreadable',
+                "The terms of taxonomy '{$taxonomy}' could not be listed: the query failed inside WordPress ({$cause}). Nothing is listed. Nothing was changed on the site.",
+                500,
+                array('cause' => $cause)
+            );
+        } finally {
+            remove_filter('terms_clauses', $tie_break, PHP_INT_MAX);
+        }
 
         if (is_wp_error($terms)) {
             return $this->error_response('query_error', $terms->get_error_message(), 500);
@@ -148,6 +177,60 @@ trait WP2AI_Taxonomies_Module
             'per_page'     => $per_page,
             'has_more'     => (($page - 1) * $per_page + count($terms)) < (int) $total,
         ), 200);
+    }
+
+    /**
+     * terms_clauses filter, added around the get_terms() of
+     * handle_get_taxonomy_terms() only, and acting only on a query carrying
+     * the wp2ai_order_ties_by_id argument: appends the term id to the ORDER
+     * BY, in the same direction, so terms sharing a name come in one fixed
+     * order and the pages never overlap or leave a gap.
+     *
+     * Runs last (PHP_INT_MAX), so it keeps whatever order another plugin set
+     * and only adds the tie-break after it. A query left with no ORDER BY is
+     * not touched.
+     *
+     * @param array $clauses    Query clauses.
+     * @param array $taxonomies Taxonomies queried.
+     * @param array $args       Query vars.
+     * @return array
+     */
+    public function order_term_ties_by_id($clauses, $taxonomies, $args)
+    {
+        if (empty($args['wp2ai_order_ties_by_id']) || !is_array($clauses)) {
+            return $clauses;
+        }
+        $orderby = isset($clauses['orderby']) && is_string($clauses['orderby']) ? trim($clauses['orderby']) : '';
+        if ('' === $orderby) {
+            return $clauses;
+        }
+        $order = isset($clauses['order']) && is_string($clauses['order']) && 'DESC' === strtoupper(trim($clauses['order'])) ? 'DESC' : 'ASC';
+
+        // WordPress joins them as "$orderby $order": the direction moves into
+        // the first key, the tie-break takes the order slot.
+        $clauses['orderby'] = $orderby . ' ' . $order . ', t.term_id';
+        $clauses['order']   = $order;
+        return $clauses;
+    }
+
+    /**
+     * What made a term listing fail, as logged and answered: the exception
+     * class, its message and, when it is inside WordPress, the file and line,
+     * cleaned as describe_unreadable_blocks() cleans it. At most 300
+     * characters.
+     *
+     * @param \Throwable $e What the query threw.
+     * @return string
+     */
+    private function describe_term_list_failure($e)
+    {
+        $none  = (object) array('post_title' => '', 'post_name' => '');
+        $cause = get_class($e) . ': ' . $this->scrub_seo_warning_text($e->getMessage(), $none);
+        $file  = $this->scrub_seo_warning_file($e->getFile());
+        if (null !== $file) {
+            $cause .= sprintf(' (%s:%d)', $file, (int) $e->getLine());
+        }
+        return function_exists('mb_substr') ? mb_substr($cause, 0, 300) : substr($cause, 0, 300);
     }
 
     /**

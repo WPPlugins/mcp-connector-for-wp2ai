@@ -1288,29 +1288,468 @@ trait WP2AI_Media_Module
         return $usage;
     }
 
+    // ─── Endpoint: readable media ─────────────────────────────────────────────
+
+    /**
+     * GET media/readable: the media wp2ai can read, listed and counted on the
+     * same set (04/12/2026, webndev.io: wp/v2/media and media/count said 88,
+     * a walk of every page returned 83).
+     *
+     * The set is exactly what wp/v2/media returns to wp2ai for the same
+     * request, all pages together: wp2ai reads wp/v2/media with the connector
+     * secret, which is not a WordPress user, so WordPress serves it to the
+     * anonymous user (user 0, context view). WP_REST_Posts_Controller::get_items
+     * counts X-WP-Total from its query, then drops from the page every item its
+     * check_read_permission() refuses; here the check runs before the count.
+     * See readable_media_walk() for how the query and the check are WordPress's
+     * own, filters included.
+     *
+     * Parameters, as get_media: per_page (1-100, default 20), page (from 1),
+     * search, media_type (WordPress's own: image, video, audio, text,
+     * application). Order: wp/v2/media's orderby=id order=desc.
+     *
+     * @param WP_REST_Request $request
+     * @return WP_REST_Response
+     */
+    public function handle_get_readable_media($request)
+    {
+        $per_page   = min(100, max(1, (int) ($request->get_param('per_page') ?? 20)));
+        $page       = max(1, (int) ($request->get_param('page') ?? 1));
+        $search     = (string) ($request->get_param('search') ?? '');
+        $media_type = (string) ($request->get_param('media_type') ?? '');
+
+        $walk = $this->readable_media_walk($search, $media_type, ($page - 1) * $per_page, $per_page);
+        if (isset($walk['response'])) {
+            return $walk['response'];
+        }
+
+        $items = array();
+        if (!empty($walk['ids'])) {
+            _prime_post_caches($walk['ids'], false, true);
+            foreach ($walk['ids'] as $id) {
+                $post = get_post($id);
+                if ($post instanceof WP_Post) {
+                    $items[] = $this->format_media_item($post);
+                }
+            }
+        }
+
+        $total       = (int) $walk['total'];
+        $total_pages = max(1, (int) ceil($total / $per_page));
+
+        return new WP_REST_Response(array(
+            'success'             => true,
+            'media'               => $items,
+            'count'               => count($items),
+            'total'               => $total,
+            'page'                => $page,
+            'per_page'            => $per_page,
+            'total_pages'         => $total_pages,
+            'has_more'            => $page < $total_pages,
+            'by_type'             => $walk['by_type'],
+            'total_is_exact'      => $walk['exact'],
+            'media_trash_enabled' => $this->media_trash_enabled(),
+        ), 200);
+    }
+
+    /**
+     * Walks the media wp/v2/media lets wp2ai read, for one search and
+     * media_type, in its order (id descending): counts them, groups them by
+     * top-level MIME type and keeps the IDs of positions [$offset, $offset +
+     * $limit).
+     *
+     * The query is WordPress's own. A GET /wp/v2/media request is dispatched
+     * internally as the anonymous user, with the parameters wp2ai sends to it
+     * (orderby=id, order=desc, search, media_type), so WordPress validates them
+     * and builds its WP_Query exactly as for wp2ai, every filter included
+     * (rest_attachment_query, pre_get_posts, posts_where, the filename search
+     * and media type mapping of WP_REST_Attachments_Controller, which differ
+     * between WordPress versions). That one query is caught as it runs: its
+     * paging is lifted, it selects only ID, post_parent, post_mime_type,
+     * post_status and post_type, and its SQL is taken instead of run, so the
+     * controller prepares no item. The SQL is then read here in chunks of
+     * READABLE_MEDIA_CHUNK rows.
+     *
+     * The check is WordPress's own too: the attachments controller's
+     * check_read_permission(), as the anonymous user. As long as that method is
+     * core's (WP_REST_Posts_Controller, unchanged from WordPress 6.0 to 7.1), an
+     * attachment in status inherit whose post type is shown in REST is readable
+     * when its parent is 0, missing, or itself readable, whatever else the
+     * check would say: its conditions are joined by "or". The parent's
+     * readability is therefore decided once per parent, published parents of a
+     * post type shown in REST from one light SQL read, every other parent by
+     * the controller's own check_read_permission() on the parent. Every other
+     * attachment (parent not readable, another status) goes through the
+     * controller's own check_read_permission() one by one, so a capability
+     * filter (map_meta_cap, user_has_cap) that lets the anonymous user read it
+     * counts exactly as in wp/v2/media. When a plugin replaces the controller
+     * or overrides that method, every row goes through it one by one.
+     *
+     * Cost, for N media matching the request: per chunk of READABLE_MEDIA_CHUNK
+     * rows, one read of the candidates (5 columns), one light read of their
+     * parents not decided yet, and, only when there are some, one read loading
+     * the non-published parents and one loading the attachments whose parent is
+     * not readable, each then checked by the controller. Memory: one chunk of
+     * rows, one boolean per distinct parent and one per ID seen (dedup), and
+     * the posts loaded for a full check; never the other posts. Measured
+     * (media-readable-scale.sh, 10% of attachments on a draft or a type not in
+     * REST): 48,485 candidates, 0.3 s, about 100 queries, +18 MB; 96,970
+     * candidates, 0.7 s, about 130 queries, +30 MB.
+     *
+     * @param string $search     wp/v2/media's search, '' for none.
+     * @param string $media_type wp/v2/media's media_type, '' for none.
+     * @param int    $offset     First position kept.
+     * @param int    $limit      Positions kept, 0 for none (count only).
+     * @return array Either ['response' => WP_REST_Response] (the request could
+     *               not be mirrored), or ['total' => int, 'by_type' => array,
+     *               'ids' => int[], 'exact' => bool].
+     */
+    private function readable_media_walk($search, $media_type, $offset, $limit)
+    {
+        global $wpdb;
+
+        $state = array('armed' => false, 'query' => null, 'sql' => null, 'served' => false);
+
+        // rest_attachment_query fires right before WP_REST_Posts_Controller::get_items
+        // builds and runs its query: the next attachment WP_Query is that one.
+        $arm = function ($args) use (&$state) {
+            if (null === $state['query']) {
+                $state['armed'] = true;
+            }
+            return $args;
+        };
+        $capture = function ($query) use (&$state) {
+            if (!$state['armed'] || null !== $state['query'] || !($query instanceof WP_Query)) {
+                return;
+            }
+            $state['armed'] = false;
+            $state['query'] = $query;
+            // Last on pre_get_posts: every other filter already shaped the query.
+            // Only its paging changes: the walk reads every row, in chunks.
+            $query->set('nopaging', true);
+            $query->set('posts_per_page', -1);
+            $query->set('no_found_rows', true);
+        };
+        $fields = function ($fields_sql, $query) use (&$state, $wpdb) {
+            if ($query !== $state['query']) {
+                return $fields_sql;
+            }
+            return "{$wpdb->posts}.ID, {$wpdb->posts}.post_parent, {$wpdb->posts}.post_mime_type, {$wpdb->posts}.post_status, {$wpdb->posts}.post_type";
+        };
+        $take = function ($posts, $query) use (&$state) {
+            if ($query !== $state['query']) {
+                return $posts;
+            }
+            if (null !== $posts) {
+                // Another plugin answers this query itself (a search engine
+                // plugin): its results are not an SQL this walk can read.
+                $state['served'] = true;
+                return $posts;
+            }
+            $state['sql'] = (string) $query->request;
+            return array();
+        };
+
+        $params = array('orderby' => 'id', 'order' => 'desc', 'page' => 1);
+        if ('' !== $search) {
+            $params['search'] = $search;
+        }
+        if ('' !== $media_type) {
+            $params['media_type'] = $media_type;
+        }
+
+        $previous_user = get_current_user_id();
+        wp_set_current_user(0);
+        try {
+            add_filter('rest_attachment_query', $arm, PHP_INT_MAX);
+            add_action('pre_get_posts', $capture, PHP_INT_MAX);
+            add_filter('posts_fields_request', $fields, PHP_INT_MAX, 2);
+            add_filter('posts_pre_query', $take, PHP_INT_MAX, 2);
+            try {
+                $inner = new WP_REST_Request('GET', '/wp/v2/media');
+                $inner->set_query_params($params);
+                $response = rest_do_request($inner);
+            } catch (\Throwable $e) {
+                $this->log_readable_media_failure('GET /wp/v2/media (internal dispatch)', 0, $e);
+                return array('response' => $this->error_response('readable_media_failed', 'WordPress failed while building the media query.', 500));
+            } finally {
+                remove_filter('rest_attachment_query', $arm, PHP_INT_MAX);
+                remove_action('pre_get_posts', $capture, PHP_INT_MAX);
+                remove_filter('posts_fields_request', $fields, PHP_INT_MAX);
+                remove_filter('posts_pre_query', $take, PHP_INT_MAX);
+            }
+
+            if (null === $state['sql']) {
+                if ($response instanceof WP_REST_Response && $response->is_error()) {
+                    // What wp/v2/media itself answers this request (an invalid
+                    // media_type, the route refused...), passed on as it is.
+                    $data = (array) $response->get_data();
+                    return array('response' => $this->error_response(
+                        isset($data['code']) ? (string) $data['code'] : 'readable_media_failed',
+                        isset($data['message']) ? (string) $data['message'] : 'wp/v2/media refused the request.',
+                        (int) $response->get_status()
+                    ));
+                }
+                return array('response' => $this->error_response(
+                    'readable_media_unmirrored',
+                    $state['served']
+                        ? 'Another plugin answers the media query itself: the readable media cannot be listed from it.'
+                        : 'The media query of wp/v2/media could not be read on this site.',
+                    501
+                ));
+            }
+
+            return $this->readable_media_rows($state['sql'], $offset, $limit);
+        } finally {
+            wp_set_current_user($previous_user);
+        }
+    }
+
+    /**
+     * Second half of readable_media_walk(), run as the anonymous user: reads
+     * the caught SQL in chunks and applies the read check (see there).
+     *
+     * @param string $sql    The SQL of wp/v2/media's query, without paging.
+     * @param int    $offset First position kept.
+     * @param int    $limit  Positions kept.
+     * @return array
+     */
+    private function readable_media_rows($sql, $offset, $limit)
+    {
+        global $wpdb;
+
+        $type_object = get_post_type_object('attachment');
+        $controller  = $type_object ? $type_object->get_rest_controller() : null;
+        if (!($controller instanceof WP_REST_Controller) || !method_exists($controller, 'check_read_permission')) {
+            return array('response' => $this->error_response('readable_media_unmirrored', 'The media REST controller is not available on this site.', 501));
+        }
+
+        $exact    = true;
+        $type_ok  = null;
+        $fast     = false;
+        try {
+            $check_method = new ReflectionMethod($controller, 'check_read_permission');
+            if ($controller instanceof WP_REST_Posts_Controller
+                && 'WP_REST_Posts_Controller' === $check_method->getDeclaringClass()->getName()
+                && method_exists($controller, 'check_is_post_type_allowed')) {
+                $allowed_method = new ReflectionMethod($controller, 'check_is_post_type_allowed');
+                if ('WP_REST_Posts_Controller' === $allowed_method->getDeclaringClass()->getName()) {
+                    $allowed_method->setAccessible(true);
+                    $type_ok = function ($post_type) use ($allowed_method, $controller) {
+                        return (bool) $allowed_method->invoke($controller, $post_type);
+                    };
+                    $fast = $type_ok('attachment');
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->log_readable_media_failure('attachments controller inspection', 0, $e);
+            $fast = false;
+        }
+
+        // The controller's own check, on one post.
+        $check = function ($post_id) use ($controller, &$exact) {
+            $post = get_post((int) $post_id);
+            if (!($post instanceof WP_Post)) {
+                return false;
+            }
+            try {
+                return (bool) $controller->check_read_permission($post);
+            } catch (\Throwable $e) {
+                $this->log_readable_media_failure(get_class($controller) . '::check_read_permission', (int) $post_id, $e);
+                $exact = false;
+                return false;
+            }
+        };
+
+        $parent_ok = array();
+        $seen      = array();
+        $total     = 0;
+        $by_type   = array();
+        $ids       = array();
+        $chunk     = (int) self::READABLE_MEDIA_CHUNK;
+        $sql       = rtrim($sql);
+        // A LIMIT another plugin set on this query is kept: the query is then read once.
+        $chunked   = !preg_match('/\sLIMIT\s+\d+(\s*,\s*\d+)?(\s+OFFSET\s+\d+)?$/i', $sql);
+
+        for ($start = 0; ; $start += $chunk) {
+            $read = $chunked ? $sql . ' LIMIT ' . (int) $start . ', ' . $chunk : $sql;
+            // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter -- $sql is the request WP_Query itself built and prepared for wp/v2/media's query (readable_media_walk()), read in chunks of fixed integers; nothing here comes from the caller.
+            $rows = $wpdb->get_results($read, ARRAY_A);
+            if ('' !== (string) $wpdb->last_error || !is_array($rows)) {
+                return array('response' => $this->error_response('readable_media_failed', 'The media query failed on this site.', 500));
+            }
+
+            if ($fast) {
+                // Parents of this chunk not decided yet, read once, lightly.
+                $pending = array();
+                foreach ($rows as $row) {
+                    $parent = (int) ($row['post_parent'] ?? 0);
+                    if ($parent > 0 && !isset($parent_ok[$parent])) {
+                        $pending[$parent] = true;
+                    }
+                }
+                foreach (array_chunk(array_keys($pending), 1000) as $parents) {
+                    $placeholders = implode(',', array_fill(0, count($parents), '%d'));
+                    // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- $placeholders is a %d list built by array_fill() from a count, never from caller data; every ID goes through prepare().
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- type and status of at most 1000 parents per read, to decide their readability without loading whole posts.
+                    $found = $wpdb->get_results($wpdb->prepare("SELECT ID, post_type, post_status FROM {$wpdb->posts} WHERE ID IN ($placeholders)", $parents), ARRAY_A);
+                    // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+                    $known = array();
+                    foreach ((array) $found as $p) {
+                        $known[(int) $p['ID']] = $p;
+                    }
+                    $full = array();
+                    foreach ($parents as $parent) {
+                        if (!isset($known[$parent])) {
+                            // No such post: check_read_permission() falls through
+                            // to "inherit without a parent", readable.
+                            $parent_ok[$parent] = true;
+                        } elseif ('publish' === $known[$parent]['post_status'] && $type_ok((string) $known[$parent]['post_type'])) {
+                            $parent_ok[$parent] = true;
+                        } else {
+                            $full[] = $parent;
+                        }
+                    }
+                    if ($full) {
+                        _prime_post_caches($full, false, false);
+                        foreach ($full as $parent) {
+                            $parent_ok[$parent] = $check($parent);
+                        }
+                    }
+                }
+            }
+
+            // Decided without loading the attachment (see readable_media_walk()),
+            // or left to the controller's own check, loaded in one read per chunk.
+            $decided = array();
+            $full    = array();
+            foreach ($rows as $index => $row) {
+                $id = (int) ($row['ID'] ?? 0);
+                if ($id <= 0 || isset($seen[$id])) {
+                    continue;
+                }
+                $seen[$id] = true;
+                if ($fast && 'inherit' === ($row['post_status'] ?? '') && 'attachment' === ($row['post_type'] ?? '')) {
+                    $parent = (int) ($row['post_parent'] ?? 0);
+                    if ($parent <= 0 || !empty($parent_ok[$parent])) {
+                        $decided[$index] = true;
+                        continue;
+                    }
+                }
+                $full[$index] = $id;
+            }
+            if ($full) {
+                _prime_post_caches(array_values($full), false, true);
+                foreach ($full as $index => $id) {
+                    $decided[$index] = $check($id);
+                }
+            }
+            ksort($decided);
+
+            foreach ($decided as $index => $readable) {
+                if (!$readable) {
+                    continue;
+                }
+                $id = (int) $rows[$index]['ID'];
+                if ($total >= $offset && $total < $offset + $limit) {
+                    $ids[] = $id;
+                }
+                $total++;
+                $group = $this->media_type_group((string) ($rows[$index]['post_mime_type'] ?? ''));
+                $by_type[$group] = ($by_type[$group] ?? 0) + 1;
+            }
+
+            if (!$chunked || count($rows) < $chunk) {
+                break;
+            }
+        }
+
+        return array('total' => $total, 'by_type' => $by_type, 'ids' => $ids, 'exact' => $exact);
+    }
+
+    /**
+     * The top-level type a media is counted under: 'image/jpeg' → 'image', a
+     * MIME type without a slash as it is, an empty one 'unknown'.
+     *
+     * @param string $mime MIME type.
+     * @return string
+     */
+    private function media_type_group($mime)
+    {
+        $group = strstr($mime, '/', true);
+        if (false === $group) {
+            $group = $mime;
+        }
+        return '' === $group ? 'unknown' : $group;
+    }
+
+    /**
+     * Logs a call into WordPress or third-party code that threw while the
+     * readable media were walked: the call, the media concerned, the exception
+     * class, its cleaned message and file:line.
+     *
+     * @param string     $call    What was called.
+     * @param int        $post_id Post or attachment concerned, 0 for none.
+     * @param \Throwable $e       What it threw.
+     * @return void
+     */
+    private function log_readable_media_failure($call, $post_id, $e)
+    {
+        $file = $this->scrub_seo_warning_file($e->getFile());
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Intentional production diagnostic.
+        error_log(sprintf(
+            'wp2ai: readable media, %s failed for post %d — %s: %s in %s:%d.',
+            $call,
+            (int) $post_id,
+            get_class($e),
+            substr((string) $e->getMessage(), 0, 500),
+            null !== $file ? $file : 'unknown file',
+            (int) $e->getLine()
+        ));
+    }
+
     // ─── Endpoint: count media ────────────────────────────────────────────────
 
     /**
-     * Returns the total count of media attachments, broken down by top-level type
-     * (image, video, audio, application, etc.) using wp_count_attachments().
-     * Called by MCP count_media tool.
+     * Returns the total count of media wp2ai can read, broken down by top-level
+     * type (image, video, audio, application, etc.): the same set as GET
+     * media/readable with no filter (readable_media_walk()), so its total is
+     * that route's, trashed media excluded. Called by MCP count_media tool.
+     *
+     * Shape kept for older MCP versions: total and by_type, plus
+     * total_is_exact. When the readable media cannot be walked on the site, the
+     * total falls back to wp_count_attachments() without the trash, with
+     * total_is_exact false.
      */
     public function handle_count_media( $request ) {
+        $walk = $this->readable_media_walk('', '', 0, 0);
+        if (!isset($walk['response'])) {
+            return new WP_REST_Response( array(
+                'total'          => (int) $walk['total'],
+                'by_type'        => $walk['by_type'],
+                'total_is_exact' => (bool) $walk['exact'],
+            ), 200 );
+        }
+
         $counts  = wp_count_attachments();
         $total   = 0;
         $by_type = array();
 
-        // wp_count_attachments() returns an object with MIME types as properties.
-        // Aggregate by top-level type group (e.g. 'image/jpeg' → 'image').
+        // wp_count_attachments() returns an object with MIME types as properties,
+        // and the trashed media under 'trash': left out.
         foreach ( (array) $counts as $mime => $count ) {
-            $group = strstr( $mime, '/', true ) ?: $mime;
+            if ( 'trash' === $mime ) {
+                continue;
+            }
+            $group = $this->media_type_group( (string) $mime );
             $by_type[ $group ] = ( $by_type[ $group ] ?? 0 ) + (int) $count;
             $total += (int) $count;
         }
 
         return new WP_REST_Response( array(
-            'total'   => $total,
-            'by_type' => $by_type,
+            'total'          => $total,
+            'by_type'        => $by_type,
+            'total_is_exact' => false,
         ), 200 );
     }
 

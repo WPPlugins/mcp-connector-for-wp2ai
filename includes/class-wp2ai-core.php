@@ -782,7 +782,22 @@ class WP2AI_Core
             )
         );
 
-        // Count media attachments grouped by type (image, video, audio, etc.).
+        // Media wp2ai can read, listed and counted on the same set: exactly
+        // what wp/v2/media returns to wp2ai, all pages together, its read
+        // check applied before the count. Accepts ?per_page=, ?page=, ?search=,
+        // ?media_type=. Called by MCP get_media and count_media.
+        register_rest_route(
+            self::NAMESPACE,
+            '/media/readable',
+            array(
+                'methods'             => 'GET',
+                'callback'            => array($this, 'handle_get_readable_media'),
+                'permission_callback' => array($this, 'verify_connector_secret'),
+            )
+        );
+
+        // Count the media wp2ai can read (the set of /media/readable), grouped
+        // by type (image, video, audio, etc.), trash excluded.
         // Returns total + per-type breakdown. Called by MCP count_media tool.
         register_rest_route(
             self::NAMESPACE,
